@@ -6,8 +6,9 @@ import threading
 from desktop_jobs import MODES, ACTIONS, QL_ACTIONS, STATUS_LABELS, build_desktop_job
 
 ROOT=Path(__file__).resolve().parents[1]
-BG='#F8F8F7'; WHITE='#FFFFFF'; INK='#252525'; MUTED='#787872'; LINE='#E8E8E5'
-BLUE='#242424'; NAV='#EFEFED'
+BG='#F3F6FB'; WHITE='#FFFFFF'; INK='#23344D'; MUTED='#687992'; LINE='#DFE6F1'
+BLUE='#4965CF'; NAV='#ECF1F8'; BLUE_SOFT='#E8EDFC'; BLUE_HOVER='#3D55B8'
+MINT='#397E75'; MINT_SOFT='#EAF5F1'; LILAC='#F0EDFA'
 
 
 def explain_task_result(row):
@@ -63,27 +64,36 @@ class Workbench:
             'length':'1800','width':'900','height':'1500'}.items()}
         self.confirmed=tk.BooleanVar();self.flip=tk.BooleanVar();self.inferred=tk.BooleanVar();self.preserve_circle_holes=tk.BooleanVar()
         self.native_open=False;self.advanced_open=False;self.detail_open=False
-        self.report_text='';self.inputs=[];self.nav_buttons={};self.row_ids=[]
+        self.report_text='';self.inputs=[];self.nav_buttons={};self.row_ids=[];self.parameter_entries={}
         self.running_rows=[];self.running_jobs=[];self.queue_running=False;self.last_request=None
         self.settings_open=False;self.chat_cards=[];self.tool_panels=[]
+        self.ai_session=None;self.ai_connections={};self.ai_local_review=False;self.ai_busy=False;self.ai_generation=0
+        self.ai_events=queue.Queue();self.ai_cancel=threading.Event();self.ai_pending_card=None;self.ai_last_submitted=''
+        self.ai_status=tk.StringVar(value='本地审核')
         self.action=tk.StringVar(value='生成计划');self.ql_action=tk.StringVar(value='参数计划')
         self.status=tk.StringVar(value='就绪');self.queue_count=tk.StringVar(value='0 项待运行')
         self.summary=tk.StringVar(value='添加任务后，可在这里查看进度和结果。')
-        root.title('SolidWorks AI · 设计工作台');root.geometry('1200x800');root.minsize(1000,700);root.configure(bg=BG)
+        root.title('SolidWorks AI · 设计工作台');root.geometry('1240x840');root.minsize(1000,700);root.configure(bg=BG)
         families=set(font.families(root));self.family=next((f for f in ('Microsoft YaHei UI','Microsoft YaHei','Segoe UI','Noto Sans CJK SC','Noto Sans CJK JP') if f in families),font.nametofont('TkDefaultFont').actual('family'))
+        self.display_family=next((f for f in ('Bahnschrift','Segoe UI') if f in families),self.family)
+        self.utility_family=next((f for f in ('Consolas','DejaVu Sans Mono') if f in families),self.family)
         root.option_add('*Font',(self.family,10));root.option_add('*TCombobox*Listbox.font',(self.family,10))
+        root.option_add('*Text.background',WHITE);root.option_add('*Text.foreground',INK)
+        root.option_add('*Text.selectBackground',BLUE_SOFT);root.option_add('*Text.selectForeground',INK)
         style=ttk.Style(root);style.theme_use('clam')
         style.configure('.',font=(self.family,10),background=WHITE,foreground=INK)
-        style.configure('TEntry',fieldbackground=WHITE,bordercolor=LINE,lightcolor=LINE,darkcolor=LINE,padding=8)
-        style.map('TEntry',bordercolor=[('focus',BLUE)])
-        style.configure('TCombobox',fieldbackground=WHITE,background=WHITE,bordercolor=LINE,padding=7,arrowsize=12)
-        style.map('TCombobox',fieldbackground=[('readonly',WHITE)],selectbackground=[('readonly',WHITE)],selectforeground=[('readonly',INK)])
-        style.configure('TCheckbutton',background=WHITE,foreground=MUTED,padding=3)
-        style.configure('Treeview',rowheight=36,background=WHITE,fieldbackground=WHITE,borderwidth=0,font=(self.family,10))
-        style.configure('Treeview.Heading',font=(self.family,9),background='#F7F9FC',foreground=MUTED,relief='flat',padding=(12,9))
-        style.map('Treeview',background=[('selected','#EAF1FF')],foreground=[('selected',INK)])
-        style.configure('Vertical.TScrollbar',background='#CDD7E3',troughcolor=WHITE,borderwidth=0,arrowsize=10)
-        style.configure('Horizontal.TProgressbar',background=BLUE,troughcolor=LINE,borderwidth=0,thickness=3)
+        style.configure('TEntry',fieldbackground=WHITE,bordercolor=LINE,lightcolor=LINE,darkcolor=LINE,padding=(10,9))
+        style.map('TEntry',bordercolor=[('focus',BLUE)],fieldbackground=[('disabled',BG)])
+        style.configure('TCombobox',fieldbackground=WHITE,background=WHITE,bordercolor=LINE,padding=(10,8),arrowsize=12)
+        style.map('TCombobox',fieldbackground=[('readonly',WHITE)],selectbackground=[('readonly',WHITE)],selectforeground=[('readonly',INK)],bordercolor=[('focus',BLUE)])
+        style.configure('TCheckbutton',background=WHITE,foreground=MUTED,padding=4)
+        style.map('TCheckbutton',background=[('active',WHITE)],foreground=[('active',INK)])
+        style.configure('Treeview',rowheight=42,background=WHITE,fieldbackground=WHITE,borderwidth=0,font=(self.family,10))
+        style.configure('Treeview.Heading',font=(self.family,9,'bold'),background=BG,foreground=MUTED,relief='flat',padding=(12,11))
+        style.map('Treeview',background=[('selected',BLUE_SOFT)],foreground=[('selected',INK)])
+        style.configure('Vertical.TScrollbar',background=LINE,troughcolor=BG,borderwidth=0,arrowsize=10)
+        style.map('Vertical.TScrollbar',background=[('active',MUTED)])
+        style.configure('Horizontal.TProgressbar',background=BLUE,troughcolor=BLUE_SOFT,borderwidth=0,thickness=3)
         self._layout()
         for var in self.values.values():var.trace_add('write',self._invalidate)
         self.flip.trace_add('write',self._invalidate);self.inferred.trace_add('write',self._invalidate)
@@ -99,48 +109,99 @@ class Workbench:
 
     def button(self,parent,text,command,*,primary=False,dark=False):
         bg=BLUE if primary else NAV if dark else BG
-        return self.tk.Button(parent,text=text,command=command,bg=bg,fg=WHITE if primary or dark else INK,
-            activebackground='#444444' if primary else '#E4E4E0',activeforeground=WHITE if primary else INK,
-            relief='flat',bd=0,highlightthickness=0,padx=16,pady=9,cursor='hand2',font=(self.family,10),disabledforeground='#9BA8B8')
+        foreground=WHITE if primary else INK
+        button=self.tk.Button(parent,text=text,command=command,bg=bg,fg=foreground,
+            activebackground=BLUE_HOVER if primary else BLUE_SOFT,activeforeground=foreground,
+            relief='flat',bd=0,highlightthickness=1,highlightcolor=BLUE,highlightbackground=bg,
+            padx=15,pady=9,cursor='hand2',font=(self.family,10),disabledforeground=MUTED,takefocus=True)
+        self._button_palette(button,bg,foreground,BLUE_HOVER if primary else BLUE_SOFT)
+        def enter(event):
+            if str(button.cget('state'))!='disabled':button.configure(bg=button.hover_bg)
+        def leave(event):button.configure(bg=button.idle_bg)
+        button.bind('<Enter>',enter);button.bind('<Leave>',leave)
+        return button
+
+    def _button_palette(self,button,bg,foreground,hover=None):
+        button.idle_bg=bg;button.hover_bg=hover or BLUE_SOFT
+        button.configure(bg=bg,fg=foreground,highlightbackground=bg,activebackground=button.hover_bg,activeforeground=foreground)
+
+    def _draw_fold_study(self,canvas):
+        canvas.create_oval(16,10,212,196,fill=BLUE_SOFT,outline='')
+        canvas.create_polygon(30,137,121,182,211,137,121,91,fill=WHITE,outline=LINE,width=1)
+        canvas.create_line(44,145,134,99,fill=LINE,dash=(3,4))
+        canvas.create_line(75,160,166,114,fill=LINE,dash=(3,4))
+        canvas.create_polygon(58,115,125,149,190,115,124,82,fill='#CCD7FA',outline=BLUE,width=2)
+        canvas.create_polygon(58,115,58,60,124,27,124,82,fill='#849AE5',outline=BLUE,width=2)
+        canvas.create_polygon(124,82,124,27,190,60,190,115,fill=BLUE_SOFT,outline=BLUE,width=2)
+        canvas.create_line(59,115,124,82,190,115,fill=MINT,width=2,dash=(5,3))
+        for x,y in ((58,115),(124,82),(190,115)):
+            canvas.create_oval(x-3,y-3,x+3,y+3,fill=WHITE,outline=MINT,width=2)
+        canvas.create_text(116,206,text='折板示意 · 非 CAD 结果',fill=MUTED,font=(self.family,8))
+
+    def _fit_workspace(self,width):
+        compact=width<650
+        self.welcome_compact=compact
+        self.title.configure(font=(self.family,23 if compact else 29,'bold'))
+        self.description.configure(wraplength=max(240,width-(50 if compact else 280)))
+        if compact:self.fold_study.grid_remove()
+        else:self.fold_study.grid()
+        for button,title,description in self.quick_buttons:
+            button.configure(text=title if compact else title+'\n'+description,
+                             pady=15 if compact else 18,font=(self.family,10),padx=8 if compact else 13)
+        self.welcome_action.configure(pady=8 if compact else 10)
+        for card in self.chat_cards:
+            for widget in card.winfo_children():
+                if isinstance(widget,self.tk.Label):widget.configure(wraplength=max(220,width-80))
 
     def _layout(self):
         tk,ttk=self.tk,self.ttk
-        self.root.configure(bg=WHITE)
-        nav=tk.Frame(self.root,bg=NAV,width=218);nav.pack(side='left',fill='y');nav.pack_propagate(False)
-        brand=tk.Frame(nav,bg=NAV);brand.pack(fill='x',padx=20,pady=(24,22))
-        self.label(brand,'◈',size=21,bg=NAV,bold=True).pack(side='left',padx=(0,9))
-        self.label(brand,'SolidWorks AI',size=13,bg=NAV,bold=True).pack(side='left')
-        self.button(nav,'＋  新建设计任务',self.new_task).pack(fill='x',padx=12,pady=(0,20))
-        self.label(nav,'设计工作空间',size=9,bg=NAV,color=MUTED).pack(anchor='w',padx=22,pady=(0,8))
+        self.root.configure(bg=BG)
+        nav=tk.Frame(self.root,bg=NAV,width=204);nav.pack(side='left',fill='y');nav.pack_propagate(False)
+        brand=tk.Frame(nav,bg=NAV);brand.pack(fill='x',padx=18,pady=(15,12))
+        mark=tk.Canvas(brand,width=32,height=38,bg=NAV,highlightthickness=0);mark.pack(side='left',padx=(0,9))
+        mark.create_polygon(3,12,16,5,29,12,29,27,16,34,3,27,fill=BLUE_SOFT,outline=BLUE,width=2)
+        mark.create_line(3,12,16,20,29,12,fill=BLUE,width=2);mark.create_line(16,20,16,34,fill=MINT,width=2)
+        wordmark=tk.Frame(brand,bg=NAV);wordmark.pack(side='left')
+        tk.Label(wordmark,text='SolidWorks',bg=NAV,fg=INK,font=(self.display_family,14,'bold')).pack(anchor='w')
+        self.label(wordmark,'AI 设计工作台',size=9,bg=NAV,color=MUTED).pack(anchor='w',pady=(2,0))
+        self.new_task_button=self.button(nav,'＋  新建设计任务',self.new_task,primary=True)
+        self.new_task_button.configure(pady=7)
+        self.new_task_button.pack(fill='x',padx=16,pady=(0,12))
+        self.label(nav,'设计空间',size=9,bg=NAV,color=MUTED).pack(anchor='w',padx=23,pady=(0,5))
         for key,(title,_) in MODES.items():
-            if key in {'roller','turned','parametric'}:continue
-            title={'sheet':'图纸转模型','ql5050px':'整机改型'}.get(key,title)
-            button=self.button(nav,title,lambda k=key:self.switch_mode(k))
-            button.configure(anchor='w',pady=10,padx=16)
-            button.pack(fill='x',padx=12,pady=2);self.nav_buttons[key]=button
-        self.button(nav,'三视图 / BOM',self.open_drawing).pack(fill='x',padx=12,pady=2)
-        self.button(nav,'DXF 图纸概览',self.open_dxf_overview).pack(fill='x',padx=12,pady=2)
-        self.button(nav,'钣金批量预检',self.open_sheet_batch_review).pack(fill='x',padx=12,pady=2)
-        self.button(nav,'尺寸试改预检',self.native_review).pack(fill='x',padx=12,pady=2)
-        tk.Frame(nav,bg=LINE,height=1).pack(fill='x',padx=20,pady=20)
-        self.button(nav,'任务队列',self.show_queue).pack(fill='x',padx=12,pady=2)
-        self.button(nav,'设置',self.show_environment).pack(fill='x',padx=12,pady=2)
-        self.button(nav,'运行记录',self.show_logs).pack(fill='x',padx=12,pady=2)
-        self.label(nav,'V2  ·  本地工作副本',size=9,bg=NAV,color=MUTED).pack(side='bottom',anchor='w',padx=22,pady=24)
-        shell=tk.Frame(self.root,bg=WHITE);shell.pack(side='left',fill='both',expand=True)
-        bar=tk.Frame(shell,bg=WHITE,padx=24,pady=16);bar.pack(fill='x')
-        self.context=tk.StringVar(value='新设计任务')
-        self.tk.Label(bar,textvariable=self.context,bg=WHITE,fg=INK,font=(self.family,11,'bold')).pack(side='left')
-        self.settings_button=self.button(bar,'任务设置',self.toggle_settings);self.settings_button.pack(side='right')
+            if key in {'roller','turned'}:continue
+            title={'sheet':'图纸转模型','ql5050px':'整机改型','parametric':'参数化建模'}.get(key,title)
+            command=self.open_parametric_modeling if key=='parametric' else lambda k=key:self.switch_mode(k)
+            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',pady=7,padx=15)
+            button.pack(fill='x',padx=15,pady=1);self.nav_buttons[key]=button
+        self.label(nav,'检查与输出',size=9,bg=NAV,color=MUTED).pack(anchor='w',padx=23,pady=(15,5))
+        for title,command in (('DXF 图纸概览',self.open_dxf_overview),('钣金批量预检',self.open_sheet_batch_review),
+                              ('尺寸试改预检',self.native_review),('三视图 / BOM',self.open_drawing)):
+            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=6)
+            button.pack(fill='x',padx=15,pady=1)
+        tk.Frame(nav,bg=LINE,height=1).pack(fill='x',padx=23,pady=12)
+        for title,command in (('任务队列',self.show_queue),('项目交付 / 验收',self.open_delivery),
+                              ('AI 连接',self.configure_ai),('设置',self.show_environment),('运行记录',self.show_logs)):
+            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=6)
+            button.pack(fill='x',padx=15,pady=1)
+        self.label(nav,'V2 · 本地工作副本',size=9,bg=NAV,color=MUTED).pack(side='bottom',anchor='w',padx=23,pady=16)
+        shell=tk.Frame(self.root,bg=BG);shell.pack(side='left',fill='both',expand=True)
+        bar=tk.Frame(shell,bg=WHITE,padx=24,pady=14);bar.pack(fill='x')
+        self.settings_button=self.button(bar,'任务参数',self.toggle_settings);self.settings_button.pack(side='right')
         self.queue_button=self.button(bar,'任务队列',self.show_queue);self.queue_button.pack(side='right',padx=8)
-        tk.Frame(shell,bg=LINE,height=1).pack(fill='x')
-        workspace=tk.Frame(shell,bg=WHITE);workspace.pack(fill='both',expand=True)
-        self.settings=tk.Frame(workspace,bg=WHITE,width=350,highlightbackground=LINE,highlightthickness=1)
+        context_group=tk.Frame(bar,bg=WHITE);context_group.pack(side='left',fill='x',expand=True)
+        self.label(context_group,'设计空间 / 当前任务',size=8,color=MUTED).pack(anchor='w')
+        self.context=tk.StringVar(value='新设计任务')
+        self.context_label=tk.Label(context_group,textvariable=self.context,bg=WHITE,fg=INK,font=(self.family,11,'bold'),anchor='w',width=1)
+        self.context_label.pack(fill='x',pady=(3,0))
+        workspace=tk.Frame(shell,bg=BG);workspace.pack(fill='both',expand=True)
+        self.settings=tk.Frame(workspace,bg=WHITE,width=330,highlightbackground=LINE,highlightthickness=1)
         self.settings.pack_propagate(False)
         self._settings_layout(self.settings)
-        center=tk.Frame(workspace,bg=WHITE);center.pack(side='left',fill='both',expand=True,padx=22)
-        feed=tk.Frame(center,bg=WHITE);feed.pack(fill='both',expand=True)
-        self.feed_canvas=tk.Canvas(feed,bg=WHITE,highlightthickness=0)
+        center=tk.Frame(workspace,bg=BG);center.pack(side='left',fill='both',expand=True,padx=20)
+        center.columnconfigure(0,weight=1);center.rowconfigure(0,weight=1)
+        feed=tk.Frame(center,bg=BG);feed.grid(row=0,column=0,sticky='nsew')
+        self.feed_canvas=tk.Canvas(feed,bg=BG,highlightthickness=0)
         self.feed_canvas.pack(side='left',fill='both',expand=True)
         scrollbar=ttk.Scrollbar(feed,orient='vertical',command=self.feed_canvas.yview)
         scrollbar.pack(side='right',fill='y')
@@ -149,48 +210,67 @@ class Workbench:
             if float(first)<=0 and float(last)>=1:scrollbar.pack_forget()
             elif not scrollbar.winfo_manager():scrollbar.pack(side='right',fill='y')
         self.feed_canvas.configure(yscrollcommand=scroll_changed)
-        self.conversation=tk.Frame(self.feed_canvas,bg=WHITE,padx=40,pady=28)
+        self.conversation=tk.Frame(self.feed_canvas,bg=BG,padx=6,pady=24)
         feed_window=self.feed_canvas.create_window((0,0),window=self.conversation,anchor='nw')
         def resize_feed(event):
             self.feed_canvas.itemconfigure(feed_window,width=event.width)
-            if hasattr(self,'description'):self.description.configure(wraplength=max(300,event.width-90))
-            for card in self.chat_cards:
-                for widget in card.winfo_children():
-                    if isinstance(widget,tk.Label):widget.configure(wraplength=max(280,event.width-100))
+            if hasattr(self,'quick_buttons'):self._fit_workspace(event.width)
         self.feed_canvas.bind('<Configure>',resize_feed)
         self.conversation.bind('<Configure>',lambda e:self.feed_canvas.configure(scrollregion=self.feed_canvas.bbox('all')))
-        self.welcome=tk.Frame(self.feed_canvas,bg=WHITE)
-        self.welcome.place(relx=.5,rely=.45,anchor='center')
-        self.label(self.welcome,'◈',size=36,bold=True).pack(pady=(0,16))
-        self.title=self.label(self.welcome,'今天要设计什么？',size=25,bold=True);self.title.pack()
-        self.description=self.label(self.welcome,'描述设计目标，从一份可审核的方案开始。',color=MUTED,wraplength=600)
-        self.description.pack(pady=(12,22))
-        quick=tk.Frame(self.welcome,bg=WHITE);quick.pack()
-        self.button(quick,'选择 DXF 并检查',self.start_dxf_review,primary=True).pack(side='left',padx=5)
-        for text,kind in [('图纸转模型','sheet'),('滚筒改型','roller'),('整机任务','ql5050px')]:
-            self.button(quick,text,lambda k=kind:self.quick_task(k)).pack(side='left',padx=5)
-        composer_wrap=tk.Frame(center,bg=WHITE,padx=28,pady=16);composer_wrap.pack(fill='x',side='bottom')
-        self.composer_panel=tk.Frame(composer_wrap,bg=BG,highlightbackground=LINE,highlightthickness=1,padx=16,pady=12)
+        self.welcome=tk.Frame(self.conversation,bg=BG)
+        self.welcome.pack(fill='x')
+        hero=tk.Frame(self.welcome,bg=WHITE,highlightbackground=LINE,highlightthickness=1)
+        hero.pack(fill='x');hero.columnconfigure(0,weight=1)
+        intro=tk.Frame(hero,bg=WHITE,padx=24,pady=25);intro.grid(row=0,column=0,sticky='nsew')
+        tk.Label(intro,text='DRAWING → DESIGN',bg=WHITE,fg=BLUE,font=(self.utility_family,9)).pack(anchor='w',pady=(0,12))
+        self.title=self.label(intro,'图纸里的想法，\n在这里成形。',size=29,bold=True,justify='left',anchor='w')
+        self.title.pack(anchor='w')
+        self.description=self.label(intro,'选一份图纸，先看清轮廓，再开始设计。',color=MUTED,wraplength=460,justify='left')
+        self.description.pack(anchor='w',pady=(13,18))
+        self.welcome_action=self.button(intro,'选择 DXF 并检查  →',self.start_dxf_review,primary=True)
+        self.welcome_action.pack(anchor='w')
+        self.fold_study=tk.Canvas(hero,width=230,height=230,bg=WHITE,highlightthickness=0)
+        self.fold_study.grid(row=0,column=1,padx=(0,20),pady=22);self._draw_fold_study(self.fold_study)
+        self.label(self.welcome,'也可以从一项设计开始',size=10,bg=BG,color=MUTED).pack(anchor='w',pady=(23,10))
+        quick=tk.Frame(self.welcome,bg=BG);quick.pack(fill='x');self.quick_buttons=[]
+        for column,(title,description,kind,color,ink) in enumerate((
+                ('钣金建模  →','轮廓 · 孔 · 折弯','sheet',BLUE_SOFT,BLUE),
+                ('滚筒改型  →','总长 · 安装接口','roller',MINT_SOFT,MINT),
+                ('整机改型  →','参数 · 结构方案','ql5050px',LILAC,BLUE))):
+            quick.columnconfigure(column,weight=1,uniform='quick')
+            button=self.button(quick,title+'\n'+description,lambda k=kind:self.quick_task(k))
+            button.configure(anchor='w',justify='left',pady=18,padx=13)
+            self._button_palette(button,color,ink,WHITE)
+            button.grid(row=0,column=column,sticky='ew',padx=(0,9) if column<2 else 0)
+            self.quick_buttons.append((button,title,description))
+        self.label(self.welcome,'选图纸  →  核对参数  →  查看结果',size=9,bg=BG,color=MUTED).pack(anchor='w',pady=(20,6))
+        composer_wrap=tk.Frame(center,bg=BG,padx=6,pady=8);composer_wrap.grid(row=1,column=0,sticky='ew')
+        self.composer_panel=tk.Frame(composer_wrap,bg=WHITE,highlightbackground=LINE,highlightthickness=2,padx=16,pady=12)
         self.composer_panel.pack(fill='x')
-        self.composer=tk.Text(self.composer_panel,height=3,wrap='word',relief='flat',bd=0,highlightthickness=0,
-              bg=BG,fg=INK,insertbackground=INK,font=(self.family,11),padx=0,pady=4,undo=True)
+        self.label(self.composer_panel,'和设计助手聊聊',size=10,bold=True,color=INK).pack(anchor='w',pady=(0,5))
+        self.composer=tk.Text(self.composer_panel,height=3,width=1,wrap='word',relief='flat',bd=0,highlightthickness=0,
+              bg=WHITE,fg=INK,insertbackground=BLUE,font=(self.family,11),padx=0,pady=4,undo=True)
         self.composer.pack(fill='x')
-        self.placeholder='描述设计目标，例如：把滚筒总长改成 800 mm，轴径和两端安装结构不变。'
+        self.placeholder='输入问题或设计需求，例如：分析这张图纸，帮我规划钣金建模。'
         self.composer.insert('1.0',self.placeholder);self.composer.configure(fg=MUTED);self.placeholder_visible=True
         self.composer.bind('<FocusIn>',self._composer_focus);self.composer.bind('<FocusOut>',self._composer_blur)
+        self.composer.bind('<Return>',lambda e:self.send_instruction())
+        self.composer.bind('<Shift-Return>',lambda e:None)
         self.composer.bind('<Control-Return>',lambda e:self.send_instruction())
         self.composer.bind('<Command-Return>',lambda e:self.send_instruction())
-        tools=tk.Frame(self.composer_panel,bg=BG);tools.pack(fill='x',pady=(10,0))
-        attach=self.button(tools,'＋ 添加文件',lambda:self.choose('source'));attach.configure(bg=BG);attach.pack(side='left')
+        tools=tk.Frame(self.composer_panel,bg=WHITE);tools.pack(fill='x',pady=(10,0))
+        self.send_button=self.button(tools,'发送  ↑',self.send_instruction,primary=True)
+        self.send_button.configure(padx=15,pady=6);self.send_button.pack(side='right')
+        attach=self.button(tools,'＋ 添加文件',lambda:self.choose('source'));attach.configure(padx=9,pady=6);attach.pack(side='left')
         self.attachment=tk.StringVar(value='')
-        self.tk.Label(tools,textvariable=self.attachment,bg=BG,fg=MUTED,font=(self.family,9)).pack(side='left',padx=8)
-        self.send_button=self.button(tools,'↑',self.send_instruction,primary=True);self.send_button.configure(padx=14,pady=5);self.send_button.pack(side='right')
-        footer=tk.Frame(composer_wrap,bg=WHITE);footer.pack(fill='x',pady=(9,0))
-        self.label(footer,'先审核方案，再执行模型修改。',size=9,color=MUTED).pack(side='left')
-        self.label(footer,'Ctrl + Enter 提交',size=9,color=MUTED).pack(side='right')
-        state_line=tk.Frame(center,bg=WHITE,padx=28,pady=8);state_line.pack(fill='x',side='bottom')
-        self.tk.Label(state_line,textvariable=self.status,bg=WHITE,fg=MUTED,font=(self.family,9)).pack(side='left')
-        self.detail_button=self.button(state_line,'运行详情',self.toggle_details);self.detail_button.pack(side='right')
+        self.attachment_label=tk.Label(tools,textvariable=self.attachment,bg=WHITE,fg=MUTED,font=(self.family,9),width=1,anchor='w')
+        self.attachment_label.pack(side='left',padx=8,fill='x',expand=True)
+        footer=tk.Frame(composer_wrap,bg=BG);footer.pack(fill='x',pady=(9,0))
+        self.label(footer,'先审核方案，再执行模型修改。',size=9,bg=BG,color=MUTED).pack(side='left')
+        self.label(footer,'Enter 发送 · Shift + Enter 换行',size=9,bg=BG,color=MUTED).pack(side='right')
+        state_line=tk.Frame(center,bg=BG,padx=6,pady=5);state_line.grid(row=2,column=0,sticky='ew')
+        self.detail_button=self.button(state_line,'运行详情',self.toggle_details);self.detail_button.configure(pady=5);self.detail_button.pack(side='right')
+        tk.Label(state_line,textvariable=self.status,bg=BG,fg=MUTED,font=(self.family,9),width=1,anchor='w').pack(side='left',fill='x',expand=True)
         self.progress=ttk.Progressbar(center,mode='indeterminate')
         self.detail_window=None;self.log_widget=None
         self._queue_layout()
@@ -199,7 +279,7 @@ class Workbench:
     def _settings_layout(self,parent):
         tk,ttk=self.tk,self.ttk
         heading=tk.Frame(parent,bg=WHITE,padx=18,pady=16);heading.pack(fill='x')
-        self.label(heading,'任务设置',size=12,bold=True).pack(side='left')
+        self.label(heading,'本次任务参数',size=12,bold=True).pack(side='left')
         self.button(heading,'×',self.toggle_settings).pack(side='right')
         self.canvas=tk.Canvas(parent,bg=WHITE,highlightthickness=0)
         self.canvas.pack(side='left',fill='both',expand=True)
@@ -245,7 +325,10 @@ class Workbench:
         self.flip_check=ttk.Checkbutton(self.native,text='反向折弯',variable=self.flip);self.flip_check.grid(row=1,column=0,sticky='w',pady=6)
         ttk.Checkbutton(self.native,text='已核对图纸、索引、尺寸和方向',variable=self.confirmed).grid(row=2,column=0,sticky='w')
         self.label(self.native,'修改输入会取消确认。',size=9,color=MUTED).grid(row=3,column=0,sticky='w',pady=5)
-        controls=tk.Frame(self.form,bg=WHITE);controls.grid(row=10,column=0,sticky='ew',pady=(22,12))
+        controls=tk.Frame(parent,bg=WHITE,padx=16,pady=14)
+        controls.pack(side='bottom',fill='x',before=self.canvas)
+        self.settings_controls=controls
+        self.label(controls,'参数仅用于本次任务，请逐项核对。',size=9,color=MUTED).pack(anchor='w',pady=(0,10))
         self.add_button=self.button(controls,'加入任务队列',self.append,primary=True);self.add_button.pack(fill='x')
         self.run_current_button=self.button(controls,'立即运行当前任务',self.run_current);self.run_current_button.pack(fill='x',pady=(6,0))
         self.native_button=self.button(controls,'尺寸试改预检',self.native_review)
@@ -279,10 +362,14 @@ class Workbench:
         self.inputs.extend([(entry,'normal'),(button,'normal')]);return label
 
     def numeric_row(self,parent,fields):
+        for column in (0,1):parent.columnconfigure(column,weight=1,uniform='fields')
         for i,(key,title) in enumerate(fields):
-            row,column=divmod(i,2);parent.columnconfigure(column,weight=1)
-            self.label(parent,title,size=9,color=MUTED).grid(row=row*2,column=column,sticky='w',padx=(0,8),pady=(8,5))
-            entry=self.ttk.Entry(parent,textvariable=self.values[key],width=10);entry.grid(row=row*2+1,column=column,sticky='ew',padx=(0,8));self.inputs.append((entry,'normal'))
+            row,column=divmod(i,2);span=2 if i==len(fields)-1 and len(fields)%2 else 1
+            self.label(parent,title,size=9,color=MUTED,wraplength=270 if span==2 else 130,justify='left').grid(
+                row=row*2,column=column,columnspan=span,sticky='w',padx=(0,8),pady=(8,5))
+            entry=self.ttk.Entry(parent,textvariable=self.values[key],width=1)
+            entry.grid(row=row*2+1,column=column,columnspan=span,sticky='ew',padx=(0,8));self.inputs.append((entry,'normal'))
+            self.parameter_entries[key]=entry
 
     def _invalidate(self,*_):
         self.confirmed.set(False)
@@ -296,7 +383,10 @@ class Workbench:
         self.values['kind'].set(kind);self.form_title.configure(text=MODES[kind][0]);self.description.configure(text=MODES[kind][1])
         self.part_selector.grid_remove() if kind=='ql5050px' else self.part_selector.grid()
         if kind!='ql5050px':self.part_selector.set({'sheet':'钣金零件','roller':'滚筒零件','turned':'车削零件','parametric':'目标包络'}[kind])
-        for key,b in self.nav_buttons.items():b.configure(bg='#DEDEDA' if key==kind else NAV,fg=INK if key==kind else '#666662')
+        active='sheet' if kind in {'roller','turned'} else kind
+        for key,button in self.nav_buttons.items():
+            self._button_palette(button,WHITE if key==active else NAV,BLUE if key==active else MUTED)
+            button.configure(font=(self.family,10,'bold' if key==active else 'normal'))
         geometry=kind in {'sheet','roller','turned'}
         self.source_label.configure(text='图纸工作副本' if geometry else '项目配置 · JSON')
         self.output_label.configure(text='新零件 · SLDPRT' if geometry else '新输出目录')
@@ -379,7 +469,13 @@ class Workbench:
             return True
         except (OSError,ValueError,KeyError) as exc:
             self.journal.exception('job_validation_failed',exc)
+            missing=next((key for key,label in {'thickness':'板厚','radius':'内半径','angle':'折弯角度','k_factor':'K 因子'}.items()
+                          if str(exc)=='请填写本次任务的'+label),None)
+            if missing:
+                if not self.settings_open:self.toggle_settings()
+                self.status.set(str(exc)+' · 已展开任务设置')
             messagebox.showerror('请检查任务信息',str(exc),parent=self.root)
+            if missing:self.parameter_entries[missing].focus_set()
             return False
 
     def run_current(self):
@@ -393,7 +489,7 @@ class Workbench:
     def _sync_buttons(self):
         busy=self.state['busy'];has_jobs=bool(self.state['jobs'])
         self.queue_button.configure(text=f'任务队列 · {len(self.state["jobs"])}' if has_jobs else '任务队列')
-        self.send_button.configure(state='disabled' if busy else 'normal')
+        self.send_button.configure(state='disabled' if busy else 'normal',text='停止回复  ■' if self.ai_busy else '发送  ↑')
         self.add_button.configure(state='disabled' if busy else 'normal')
         self.run_current_button.configure(state='disabled' if busy else 'normal')
         self.start_button.configure(state='normal' if has_jobs and not busy else 'disabled')
@@ -424,6 +520,7 @@ class Workbench:
         self.stop.set();self.summary.set('已请求停止；等待当前任务结束，不强制关闭 SolidWorks。')
 
     def poll(self):
+        self._poll_ai()
         if getattr(self,'poll_id',None):
             try:self.root.after_cancel(self.poll_id)
             except self.tk.TclError:pass
@@ -443,15 +540,23 @@ class Workbench:
                     self.queue_count.set(f'{len(rows)} 项结果')
                 self.state['busy']=False;self.progress.stop();self.progress.place_forget()
                 translated=STATUS_LABELS.get(report.get('status'),report.get('status','待复核'))
-                self.status.set(translated);self.summary.set('处理结束，请查看结果。' if not report.get('error') else '任务未完成，请查看运行详情。')
+                analysis_only=bool(rows) and all(row.get('status')=='analyzed' for row in rows) and not report.get('error')
+                if analysis_only:translated='识别完成 · 未生成模型'
+                self.status.set(translated);self.summary.set('下一步：查看图纸概览，核对轮廓后填写建模参数。' if analysis_only else '处理结束，请查看结果。' if not report.get('error') else '任务未完成，请查看运行详情。')
                 content='\n\n'.join(explain_task_result(row) for row in rows)
                 overview_source=None
                 for job,row in zip(self.running_jobs,rows):
                     source=job.get('source','')
                     if row.get('status')=='failed' and source and Path(source).suffix.casefold()=='.dxf':
                         overview_source=source;break
+                next_task=None
+                if analysis_only and len(rows)==1 and self.running_jobs:
+                    job=self.running_jobs[0];source=job.get('source','');kind=job.get('kind')
+                    if source and kind in {'sheet','roller','turned'}:
+                        next_task=(kind,source)
+                        if Path(source).suffix.casefold()=='.dxf':overview_source=source
                 self.running_jobs=[]
-                self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source)
+                self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task)
                 if path:self.report_text+='报告位置：'+path+'\n'
                 self._update_log();self._sync_buttons()
         except queue.Empty:pass
@@ -469,7 +574,7 @@ class Workbench:
         self.settings_open=not self.settings_open
         if self.settings_open:self.settings.pack(side='right',fill='y',before=self.settings.master.winfo_children()[-1])
         else:self.settings.pack_forget()
-        self.settings_button.configure(text='收起设置' if self.settings_open else '任务设置')
+        self.settings_button.configure(text='收起参数' if self.settings_open else '任务参数')
 
     def show_queue(self):
         self.queue_window.deiconify();self.queue_window.lift()
@@ -481,35 +586,63 @@ class Workbench:
 
     def new_task(self):
         if self.state['busy']:return
+        self.ai_cancel.set();self.ai_generation+=1;self.ai_busy=False
+        if self.ai_session is not None:
+            from ai_assistant import AssistantSession
+            self.ai_session=AssistantSession(self.ai_session.config)
         for card in self.chat_cards:card.destroy()
-        self.chat_cards=[];self.last_request=None
+        self.chat_cards=[];self.ai_pending_card=None;self.last_request=None
         for key in ('source','output','thickness','radius','angle','k_factor'):self.values[key].set('')
         self.composer.delete('1.0','end');self.placeholder_visible=False;self._composer_blur()
-        self.welcome.place(relx=.5,rely=.45,anchor='center');self.status.set('就绪')
+        self.welcome.pack(fill='x');self.feed_canvas.yview_moveto(0);self.status.set('就绪')
 
     def _composer_focus(self,event=None):
+        self.composer_panel.configure(highlightbackground=BLUE)
         if self.placeholder_visible:
             self.composer.delete('1.0','end');self.composer.configure(fg=INK);self.placeholder_visible=False
 
     def _composer_blur(self,event=None):
+        self.composer_panel.configure(highlightbackground=LINE)
         if not self.composer.get('1.0','end').strip():
             self.composer.insert('1.0',self.placeholder);self.composer.configure(fg=MUTED);self.placeholder_visible=True
 
-    def add_message(self,title,body,*,request=None,overview_source=None):
-        self.welcome.place_forget()
-        card=self.tk.Frame(self.conversation,bg=WHITE,pady=16);card.pack(fill='x',anchor='n')
-        self.chat_cards.append(card)
-        self.label(card,title,size=10,bold=True).pack(anchor='w',pady=(0,10))
-        width=max(340,self.feed_canvas.winfo_width()-130)
-        self.label(card,body,size=11,justify='left',anchor='w',wraplength=width).pack(anchor='w',fill='x')
-        if request is not None:self.button(card,'保存审核请求',lambda:self.save_request(request)).pack(anchor='w',pady=(12,0))
+    def prepare_model_settings(self,kind,source,expected_sha256=None):
+        if self.state['busy']:return
+        if expected_sha256 is not None:
+            import hashlib
+            from tkinter import messagebox
+            try:
+                if hashlib.sha256(Path(source).read_bytes()).hexdigest()!=expected_sha256:raise ValueError('图纸已经变化，请重新分析。')
+            except (OSError,ValueError) as exc:
+                messagebox.showerror('无法打开任务',str(exc),parent=self.root);return
+        self.quick_task(kind);self.values['source'].set(source);self.action.set('生成计划')
+        self.status.set('请填写本次建模参数 · 尚未生成模型')
+
+    def add_message(self,title,body,*,request=None,overview_source=None,next_task=None):
+        self.welcome.pack_forget()
+        background=BLUE_SOFT if title=='你' else WHITE
+        card=self.tk.Frame(self.conversation,bg=background,padx=20,pady=18,highlightbackground=LINE,highlightthickness=1)
+        card.pack(fill='x',anchor='n',pady=(0,12));self.chat_cards.append(card)
+        self.label(card,title,size=10,bold=True,color=BLUE,bg=background).pack(anchor='w',pady=(0,10))
+        width=max(220,self.feed_canvas.winfo_width()-80)
+        self.label(card,body,size=11,bg=background,justify='left',anchor='w',wraplength=width).pack(anchor='w',fill='x')
+        if request is not None:
+            if request.get('parsed',{}).get('part_kind')=='roller':
+                self.button(card,'选择滚筒模型',lambda:self.select_roller_model(request),primary=True).pack(anchor='w',pady=(12,0))
+            self.button(card,'保存审核请求',lambda:self.save_request(request)).pack(anchor='w',pady=(8,0))
         if overview_source:self.button(card,'查看这张图的概览',lambda:self.open_dxf_overview(overview_source)).pack(anchor='w',pady=(12,0))
+        if next_task:self.button(card,'填写建模参数',lambda:self.prepare_model_settings(*next_task),primary=True).pack(anchor='w',pady=(8,0))
         self.root.update_idletasks();self.feed_canvas.yview_moveto(1)
+        return card
 
     def send_instruction(self):
+        if self.ai_busy:
+            self.ai_cancel.set();self.status.set('已请求停止，等待当前 API 调用结束。');return 'break'
         if self.state['busy'] or self.placeholder_visible:return 'break'
         text=self.composer.get('1.0','end').strip()
         if not text:return 'break'
+        if self.ai_session is not None or not self.ai_local_review:
+            self._start_ai(text);return 'break'
         from design_instruction import instruction_request
         from tkinter import messagebox
         try:request=instruction_request({'text':text})
@@ -520,13 +653,171 @@ class Workbench:
         if parsed['part_kind']!='roller' or parsed['target_overall_mm'] is None:
             summary='当前快捷指令支持滚筒总长改型，请写明总长（mm）和需要保持不变的接口。其他任务可在任务设置中选择配置文件。'
         else:
+            # Keep the pending DXF task intact; its sheet controls do not
+            # belong to this separate existing-model review request.
+            if self.settings_open:self.toggle_settings()
             names={'shaft_diameter':'轴径','shaft_end_installation_interfaces':'两端安装结构'}
             protected='、'.join(names[k] for k in parsed['protected_requirements'])
             summary=f'目标总长：{parsed["target_overall_mm"]:g} mm\n'+('保持不变：'+protected+'\n' if protected else '待补充：需要保持不变的接口。\n')
-            summary+='下一步：在真实模型上确认尺寸绑定与修改范围。\n尚未执行模型修改。'
+            summary+='下一步：点击“选择滚筒模型”，将来源模型与本次改型要求一起保存，供尺寸绑定核对。\n原图任务已保留；尚未执行模型修改。'
         self.add_message('方案待审核',summary,request=request)
         self.composer.delete('1.0','end');self._composer_blur();self.status.set('审核请求已生成 · 未执行模型修改')
         return 'break'
+
+    def configure_ai(self):
+        from ai_assistant import AIConfig,AssistantSession,AssistantError
+        from ai_assistant.protocols import LABELS,BASES
+        from ai_assistant.client import scoped_api_key
+        from tkinter import messagebox
+        win=self.tk.Toplevel(self.root);win.title('AI 连接');win.geometry('610x720');win.configure(bg=WHITE)
+        win.columnconfigure(0,weight=1)
+        self.label(win,'连接模型服务',size=18,bold=True).grid(row=0,column=0,sticky='w',padx=24,pady=(20,8))
+        self.label(win,'选择 API 协议与服务地址。只发送对话文字，不自动上传 CAD 附件。',size=9,color=MUTED,wraplength=560,justify='left').grid(row=1,column=0,sticky='w',padx=24,pady=(0,12))
+        try:env=AIConfig.from_env();env.normalized_base()
+        except AssistantError:env=AIConfig(model='',api_key='')
+        current=self.ai_session.config if self.ai_session else env
+        model=self.tk.StringVar(value=current.model);key=self.tk.StringVar()
+        protocol=self.tk.StringVar(value=LABELS[current.protocol]);base=self.tk.StringVar(value=current.normalized_base())
+        use_tools=self.tk.BooleanVar(value=current.enable_tools);token_field=self.tk.StringVar(value=current.token_parameter)
+        presets={'自定义 / 当前配置':None,
+            'OpenAI':('responses',BASES['responses']),
+            'DeepSeek':('chat_completions','https://api.deepseek.com'),
+            'AMD Radeon Cloud':('chat_completions','https://developer.amd.com.cn/radeon/api/v1'),
+            '阿里云百炼（北京）':('chat_completions','https://dashscope.aliyuncs.com/compatible-mode/v1'),
+            'Magpie · 本机':('responses','http://127.0.0.1:3425/v1'),
+            '通用 OpenAI 兼容服务':('chat_completions','https://your-provider.example/v1'),
+            'Claude / Anthropic':('anthropic',BASES['anthropic']),
+            'Gemini / Google':('gemini',BASES['gemini']),
+            'Ollama · 本机':('chat_completions','http://localhost:11434/v1'),
+            'LM Studio · 本机':('chat_completions','http://localhost:1234/v1')}
+        preset=self.tk.StringVar(value='自定义 / 当前配置')
+        for name in self.ai_connections:presets['本次连接 · '+name]=None
+        def caption(row,text):self.label(win,text,size=9,color=MUTED).grid(row=row,column=0,sticky='w',padx=24,pady=(5,4))
+        caption(2,'服务预设')
+        picker=self.ttk.Combobox(win,textvariable=preset,values=tuple(presets),state='readonly');picker.grid(row=3,column=0,sticky='ew',padx=24)
+        caption(4,'接口协议')
+        protocol_picker=self.ttk.Combobox(win,textvariable=protocol,values=tuple(LABELS.values()),state='readonly');protocol_picker.grid(row=5,column=0,sticky='ew',padx=24)
+        caption(6,'API 基础地址 · 例如 https://服务域名/v1')
+        self.ttk.Entry(win,textvariable=base).grid(row=7,column=0,sticky='ew',padx=24)
+        caption(8,'模型名称 · 使用服务商或本机提供的实际名称')
+        self.ttk.Entry(win,textvariable=model).grid(row=9,column=0,sticky='ew',padx=24)
+        caption(10,'API 密钥 · 不跨服务沿用，本机回环服务可留空')
+        self.ttk.Entry(win,textvariable=key,show='*').grid(row=11,column=0,sticky='ew',padx=24)
+        self.ttk.Checkbutton(win,text='启用受控工具（模型不支持时可关闭，仅对话）',variable=use_tools).grid(row=12,column=0,sticky='w',padx=24,pady=(10,4))
+        extra=self.tk.Frame(win,bg=WHITE);extra.grid(row=13,column=0,sticky='ew',padx=24)
+        self.label(extra,'兼容接口的输出额度字段',size=9,color=MUTED).pack(side='left')
+        self.ttk.Combobox(extra,textvariable=token_field,values=('max_tokens','max_completion_tokens'),state='readonly',width=22).pack(side='right')
+        self.label(win,'连接可在本次运行内切换，密钥仅保存在内存中。切换后开始新对话；首次发送时验证连接。',size=9,color=MUTED,wraplength=560,justify='left').grid(row=14,column=0,sticky='w',padx=24,pady=12)
+        actions=self.tk.Frame(win,bg=WHITE);actions.grid(row=15,column=0,sticky='ew',padx=24,pady=6)
+        def choose_preset(event=None):
+            name=preset.get().removeprefix('本次连接 · ')
+            if preset.get().startswith('本次连接 · ') and name in self.ai_connections:
+                saved=self.ai_connections[name].config
+                protocol.set(LABELS[saved.protocol]);base.set(saved.normalized_base());model.set(saved.model);key.set('')
+                use_tools.set(saved.enable_tools);token_field.set(saved.token_parameter);return
+            value=presets[preset.get()]
+            if value:
+                protocol.set(LABELS[value[0]]);base.set(value[1]);model.set('');key.set('')
+        picker.bind('<<ComboboxSelected>>',choose_preset)
+        def activate():
+            if self.ai_busy:messagebox.showinfo('正在回复','请等待当前回复结束后再切换连接。',parent=win);return
+            try:
+                selected=next(k for k,v in LABELS.items() if v==protocol.get())
+                magpie=None
+                if preset.get()=='Magpie · 本机' and selected=='responses' and base.get().strip().rstrip('/')=='http://127.0.0.1:3425/v1' and not key.get().strip():
+                    from ai_assistant.magpie import load_magpie_config
+                    magpie=load_magpie_config(model=model.get().strip() or None)
+                    model.set(magpie.model)
+                probe=AIConfig(model=model.get().strip(),api_key='',protocol=selected,base_url=base.get().strip(),enable_tools=use_tools.get(),token_parameter=token_field.get())
+                chosen=self.ai_connections.get(preset.get().removeprefix('本次连接 · ')) if preset.get().startswith('本次连接 · ') else None
+                candidates=[chosen.config if chosen else None,magpie,self.ai_session.config if self.ai_session else None,env]
+                saved=scoped_api_key(probe,key.get(),tuple(candidates+[item.config for item in self.ai_connections.values()]))
+                config=AIConfig(model=probe.model,api_key=saved,protocol=selected,base_url=probe.base_url,
+                                enable_tools=probe.enable_tools,token_parameter=probe.token_parameter)
+                session=AssistantSession(config)
+            except (AssistantError,StopIteration) as exc:
+                messagebox.showerror('配置未完成',str(exc) or '请选择有效协议。',parent=win);return
+            key.set('');self.ai_local_review=False;self.ai_session=session;self.ai_connections[config.normalized_base()+' · '+config.model]=session;self.ai_generation+=1;self.ai_status.set('本机模型' if config.is_local() else '在线模型')
+            self.status.set('模型服务已配置 · 首次对话验证连接');win.destroy()
+        def local():
+            if self.ai_busy:messagebox.showinfo('正在回复','请先停止或等待当前回复。',parent=win);return
+            key.set('');self.ai_local_review=True;self.ai_session=None;self.ai_generation+=1;self.ai_status.set('本地审核');self.status.set('已切换到本地审核');win.destroy()
+        self.button(actions,'使用本地审核',local).pack(side='left')
+        self.button(actions,'启用连接',activate,primary=True).pack(side='right')
+
+    def _start_ai(self,text):
+        self.ai_cancel=threading.Event();self.ai_generation+=1;token=self.ai_generation
+        session=self.ai_session;cancel=self.ai_cancel
+        selected_drawing=self.values['source'].get().strip()
+        context={'kind':self.values['kind'].get(),'action':self.action.get(),'selected_file':Path(selected_drawing).name if selected_drawing else '',
+                 'parameters':{k:self.values[k].get() for k in ('length','width','height','thickness','radius','angle','k_factor') if self.values[k].get().strip()},
+                 'operator_confirmed':bool(self.confirmed.get())}
+        self.ai_last_submitted=text
+        self.ai_busy=True;self.add_message('你',text);self.ai_pending_card=self.add_message('设计助手','正在思考，请稍候…');self.status.set('正在请求模型服务…')
+        self.composer.delete('1.0','end');self._composer_blur();self._sync_buttons()
+        def worker():
+            from ai_assistant import AssistantError,AssistantSession
+            try:
+                active=session
+                if active is None:
+                    from ai_assistant.magpie import load_magpie_config
+                    active=AssistantSession(load_magpie_config())
+                active.selected_drawing=selected_drawing
+                active.workbench_context=context
+                self.ai_events.put((token,active.chat(text,cancel=cancel),None,active))
+            except AssistantError as exc:self.ai_events.put((token,None,str(exc),None))
+            except Exception:self.ai_events.put((token,None,'AI 回复未完成，请检查 Magpie 是否已启动并配置可用模型。',None))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _poll_ai(self):
+        try:
+            while True:
+                event=self.ai_events.get_nowait()
+                token,report,error=event[:3];active=event[3] if len(event)>3 else None
+                if token!=self.ai_generation:continue
+                if active is not None and error is None:
+                    self.ai_session=active;self.ai_status.set('Magpie · '+active.config.model if active.config.is_local() else '在线模型 · '+active.config.model)
+                self.ai_busy=False
+                if self.ai_pending_card is not None:
+                    self.ai_pending_card.destroy()
+                    if self.ai_pending_card in self.chat_cards:self.chat_cards.remove(self.ai_pending_card)
+                    self.ai_pending_card=None
+                if error:
+                    self.add_message('AI 回复未完成',error+'\n问题已保留在输入框，可修改后重新发送。')
+                    if self.placeholder_visible or not self.composer.get('1.0','end').strip():
+                        self.composer.delete('1.0','end');self.composer.insert('1.0',self.ai_last_submitted)
+                        self.composer.configure(fg=INK);self.placeholder_visible=False
+                    self.status.set('回复未完成 · 检查连接后可重新发送')
+                else:
+                    self.add_message('设计助手',report['text'])
+                    for request in report.get('review_requests',[]):
+                        self.last_request=request;self.add_message('可保存的审核请求','请核对目标尺寸与保护接口，保存请求不会执行模型修改。',request=request)
+                    for draft in report.get('draft_tasks',[]):
+                        source=active.selected_drawing if active else ''
+                        if source:self.add_message('待填写的任务','已准备图纸任务。点击后检查参数，再由你启动；尚未生成模型。',next_task=(draft['kind'],source,draft['source_sha256']))
+                    self.report_text+=json.dumps(report,ensure_ascii=False,indent=2)+'\n\n';self._update_log()
+                    self.status.set('回复未完整 · 可缩小问题后重试' if report.get('incomplete') else 'AI 建议已返回 · 未执行模型修改')
+                self._sync_buttons()
+        except queue.Empty:pass
+
+
+    def select_roller_model(self,request):
+        from tkinter import filedialog,messagebox
+        from copy import deepcopy
+        from cad_checkpoint import digest_file
+        path=filedialog.askopenfilename(parent=self.root,title='选择滚筒来源模型（只读）',
+            filetypes=[('SolidWorks 模型','*.sldprt *.sldasm')])
+        if not path:return
+        try:
+            model=Path(path).resolve(strict=True)
+            if not model.is_file() or model.suffix.lower() not in {'.sldprt','.sldasm'}:
+                raise ValueError('请选择真实的 SolidWorks 零件或装配模型。')
+            bound=deepcopy(request)
+            bound.update(source_model={'path':str(model),'sha256':digest_file(model)},
+                status='pending_native_dimension_mapping',native_write_allowed=False,cad_executed=False)
+            self.save_request(bound)
+        except (OSError,ValueError) as error:
+            messagebox.showerror('未绑定滚筒模型',str(error),parent=self.root)
 
     def save_request(self,request):
         from tkinter import filedialog,messagebox
@@ -629,9 +920,14 @@ class Workbench:
         panel=RepairPanel(win,ROOT);panel.frame.pack(fill='both',expand=True);self.tool_panels.append(panel)
         win.protocol('WM_DELETE_WINDOW',lambda:win.destroy() if not panel.busy else panel.status.set('请等待当前预检结束。'))
 
+    def open_parametric_modeling(self):
+        from parametric_modeling_ui import open_parametric_modeling
+        return open_parametric_modeling(self.root,self.add_message)
+
     def open_drawing(self):
         from drawing_setup import open_drawing_setup
-        open_drawing_setup(self.root,ROOT,self.add_message)
+        open_drawing_setup(self.root,ROOT,self.add_message,context={
+            'assembly':self.values['source'].get(),'sw_exe':self.values['sw_exe'].get()})
 
     def open_sheet_batch_review(self):
         if self.state['busy']:return
@@ -810,11 +1106,16 @@ class Workbench:
             self.label(panel,'图形过多，仅显示部分线条。',color=MUTED,wraplength=190).pack(anchor='w',pady=10)
         canvas.bind('<Configure>',lambda event:draw())
 
+    def open_delivery(self):
+        from delivery_panel import open_delivery
+        open_delivery(self.root)
+
     def close(self):
         from tkinter import messagebox
         if self.state['busy'] or any(panel.busy for panel in self.tool_panels):
             self.stop.set();messagebox.showinfo('等待当前任务结束','已停止后续排队。请等待当前任务结束再关闭，不会强制结束 CAD 进程。',parent=self.root)
         else:
+            self.ai_cancel.set();self.ai_generation+=1
             self.root.after_cancel(self.poll_id);self.root.destroy()
 
 

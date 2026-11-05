@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import sys
+import subprocess
 import threading
 import traceback
 import uuid
@@ -91,7 +92,35 @@ _journal=_NullJournal()
 def get_journal():return _journal
 
 
+def configure_utf8_streams():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and not stream.closed:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def project_version(root):
+    root = Path(root)
+    revision = 'unknown (source metadata unavailable)'
+    if (root / '.git').exists():
+        try:
+            result = subprocess.run(
+                ['git', 'describe', '--always', '--dirty', '--exclude', '*'],
+                cwd=root, capture_output=True, text=True, timeout=5, check=True)
+            revision = result.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    elif (root / 'HANDOFF.json').is_file():
+        try:
+            data = json.loads((root / 'HANDOFF.json').read_text(encoding='utf-8'))
+            if isinstance(data, dict) and isinstance(data.get('revision'), str):
+                revision = data['revision'] + ('-dirty' if data.get('tracked_workspace_dirty') else '') + ' (handoff)'
+        except (OSError, ValueError):
+            pass
+    return 'SolidWorks AI V2 @ ' + revision
+
+
 def bootstrap(root,component='workbench'):
+    configure_utf8_streams()
     global _journal
     if isinstance(_journal,WorkJournal):return _journal
     try:_journal=WorkJournal(Path(root)/'runtime/logs',component)

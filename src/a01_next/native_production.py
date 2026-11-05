@@ -8,11 +8,25 @@ from ..ql5050px.native_machine import read_member
 
 
 def feature_error(feature):
+    """Read IFeature.GetErrorCode2 without early-bind ``int(VARIANT)``.
+
+    gen_py ``_ApplyTypes_`` does ``int()`` on the BYREF BOOL warning and raises
+    ``TypeError: int() argument ... not 'VARIANT'``. Call the late-bound
+    dispatch instead, then unwrap a VARIANT return before converting it.
+    """
     import pythoncom
     from win32com.client import VARIANT
-    warning=VARIANT(pythoncom.VT_BYREF|pythoncom.VT_BOOL,False)
-    result=feature.GetErrorCode2(warning)
-    return int(result[0] if isinstance(result,tuple) else result)
+    from sw_compat.com_access import com_int
+    target = feature
+    module = getattr(type(feature), "__module__", "") or ""
+    ole = getattr(feature, "_oleobj_", None)
+    if "gen_py" in module and ole is not None:
+        from win32com.client import Dispatch
+        target = Dispatch(ole)
+    warning = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_BOOL, False)
+    result = target.GetErrorCode2(warning)
+    code = result[0] if isinstance(result, tuple) else result
+    return com_int(code)
 
 
 def activate_configuration(model, expected):
@@ -44,6 +58,11 @@ def find_named_feature(model, name):
 
 
 class A01ProductionDriver(ManufacturingDriver):
+    requires_pdf_evidence=True
+
+    def edit_transaction(self,edits,copies,root_document=None,configuration=None):
+        from drawing_checkpoint import protect_drawing_edits
+        return protect_drawing_edits(self,edits,copies,root_document,configuration)
     def _save(self,model):
         self.guard()
         self.verify_references(model)
@@ -57,6 +76,12 @@ class A01ProductionDriver(ManufacturingDriver):
             raise RuntimeError('work-copy save unverified')
 
     def apply_mapped_dimensions(self,edits,copies):
+        if not getattr(self,'_drawing_transaction_active',False):
+            with self.edit_transaction(edits,copies):
+                return self._apply_mapped_dimensions(edits,copies)
+        return self._apply_mapped_dimensions(edits,copies)
+
+    def _apply_mapped_dimensions(self,edits,copies):
         from app_logging import get_journal
         journal=get_journal()
         self.guard()
@@ -215,24 +240,56 @@ class A01ProductionDriver(ManufacturingDriver):
         result=super().export_manufacturing(plan,assembly_receipt,destination)
         from .production import sha
         for item in result['results']:
+            from drawing_review import DrawingEvidence
+            evidence=DrawingEvidence.load(item['drawing_evidence'])
             path=Path(item['path']);pdf=path.with_suffix('.pdf')
-            if pdf.exists():raise FileExistsError(pdf)
-            drawing=self.open_document(path)
             try:
-                from ..ql5050px.drawing_verification import export_pdf
-                item['pdf_validation']=export_pdf(self,drawing,pdf)
-            finally:self.close_document(drawing)
+                with evidence.observe_com():
+                    if pdf.exists():raise FileExistsError(pdf)
+                    drawing=self.open_document(path)
+                    try:
+                        from ..ql5050px.drawing_verification import export_pdf
+                        item['pdf_validation']=export_pdf(self,drawing,pdf)
+                    finally:self.close_document(drawing)
+                evidence.artifact('pdf',pdf)
+                evidence.data['pdf_validation']=item['pdf_validation']
+                if evidence.data['requested'].get('pdf_dimension_correlation_required'):
+                    from ..ql5050px.pdf_dimensions import correlate_pdf_dimensions
+                    binding=correlate_pdf_dimensions(pdf,evidence.data)
+                    evidence.data['pdf_dimension_correlation']=binding
+                    item['pdf_dimension_correlation']=binding
+                    evidence.data.setdefault('manufacturing_review',{})['pdf_dimension_text_correlation']=binding['status']
+                evidence.finish()
+            except Exception as error:
+                evidence.fail(error)
+                raise
             item.update(pdf=str(pdf),pdf_sha256=sha(pdf),slddrw_sha256=sha(path),pdf_layout_review='pending')
         return result
 
 
-def run_production(request,sw_exe,output):
+def run_production(request,sw_exe,output,*,state_db=None,idempotency_key=None):
     from .production import prepare_request,execute_request
     prepare_request(request)
     from sw_session import run_on_task_sta,current_lease
     from sw_owned_launch import owned_solidworks
     def job():
         root=Path(output).resolve();root.mkdir(parents=True,exist_ok=False)
-        with owned_solidworks(Path(sw_exe)):
-            return execute_request(request,A01ProductionDriver(current_lease(),root),root)
-    return run_on_task_sta(job,timeout=900,task_name='a01-production-copy')
+        with owned_solidworks(Path(sw_exe)) as binding:
+            from drawing_run import note_drawing_process
+            note_drawing_process(current_lease())
+            driver=A01ProductionDriver(current_lease(),root)
+            try:result=execute_request(request,driver,root)
+            except Exception as error:
+                result={'status':'failed','error':str(error),
+                        'rollback':getattr(driver,'last_drawing_rollback',{'state':'not_confirmed'}),
+                        'manufacturing_approved':False}
+        result['session']=binding.evidence()
+        return result
+    from drawing_run import run_receipted_drawing
+    from cad_checkpoint import digest_file
+    originals={str(Path(p).resolve()):digest_file(p) for p in
+               {request['source_assembly'],*request['document_sha256']}}
+    templates={str(Path(t[k]).resolve()):digest_file(t[k]) for t in request.get('drawing_plan',{}).get('tasks',[])
+               for k in ('template','bom_template','sheet_format') if t.get(k)} if request.get('drawing_plan') else {}
+    return run_receipted_drawing(request['source_assembly'],originals,{'entry':'a01','request':request,'template_sha256':templates},job,
+        timeout=900,task_name='a01-production-copy',state_db=state_db,key=idempotency_key)

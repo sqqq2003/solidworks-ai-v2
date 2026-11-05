@@ -7,6 +7,8 @@ import threading
 
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT),str(ROOT/'src')]
+from app_logging import configure_utf8_streams
+configure_utf8_streams()
 
 
 def job_from_form(values,action,*,confirmed=False,flip=False,allow_inferred=False):
@@ -38,7 +40,7 @@ def main():
     parser=argparse.ArgumentParser(description='SolidWorks AI 项目工作台')
     parser.add_argument('--repair-demo',type=Path)
     parser.add_argument('--smoke-report',type=Path,help='只测试改型预检按钮，不连接 CAD；测试后退出')
-    parser.add_argument('--legacy-ui',action='store_true',help=argparse.SUPPRESS)
+    parser.add_argument('--legacy-ui',action='store_true',help='打开旧版项目工作台；默认使用新版工作台，生成仍需显式参数和确认')
     args=parser.parse_args()
     if args.smoke_report and not args.repair_demo:parser.error('--smoke-report requires --repair-demo')
     if not args.legacy_ui and not args.smoke_report:

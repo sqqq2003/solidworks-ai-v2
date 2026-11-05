@@ -52,6 +52,8 @@ def emit(event: str, **payload: object) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="钣金 / 滚筒零件一键生成（SolidWorks 插件后端）")
+    from app_logging import project_version
+    parser.add_argument("--version", action="version", version=project_version(Path(__file__).resolve().parents[1]))
     parser.add_argument("--mode", choices=("sheet", "roller", "turned"), required=True)
     parser.add_argument("--input", required=True, help="DWG / DXF 图纸路径")
     parser.add_argument("--out", help="输出 .SLDPRT 路径；--analyze-only 时可省略")
@@ -62,9 +64,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", type=int, default=None, help="钣金：轮廓序号（从 1 开始）")
     parser.add_argument("--uniform-scale", type=float, default=None, help="钣金轮廓与孔按比例缩放；板厚不跟随")
     parser.add_argument("--preserve-circle-holes",action='store_true',help="缩放时圆孔大小保持不变，孔心位置随外形缩放")
-    parser.add_argument("--thickness", type=float, default=1.2, help="钣金：板厚 mm")
-    parser.add_argument("--radius", type=float, default=1.2, help="钣金：折弯半径 mm")
-    parser.add_argument("--angle", type=float, default=90.0, help="钣金：折弯角度")
+    parser.add_argument("--thickness", type=float, default=None, help="钣金：板厚 mm；生成时必须显式填写，无默认值")
+    parser.add_argument("--radius", type=float, default=None, help="钣金：折弯半径 mm；生成时必须显式填写，无默认值")
+    parser.add_argument("--angle", type=float, default=None, help="钣金：折弯角度；生成时必须显式填写，无默认值")
     parser.add_argument("--sw-exe", type=Path, default=None,
                         help="启动此 SLDWORKS.exe 并验证新 PID 的独占任务会话")
     parser.add_argument("--k-factor", type=float, default=None,
@@ -95,6 +97,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.set_defaults(auto_bend=True)
     return parser
+
+
+def validate_sheet_generation_parameters(args: argparse.Namespace) -> bool:
+    missing = ['--' + name for name in ('thickness', 'radius', 'angle')
+               if getattr(args, name) is None]
+    if missing:
+        emit('error', message='生成钣金必须显式填写板厚、折弯半径和角度；缺少 '
+             + ', '.join(missing) + '。不再使用历史默认值；可先用 --plan-only 查看待确认项。',
+             cad_executed=False)
+    return not missing
 
 
 def _largest_closed_profile_index(analysis) -> int:
@@ -147,6 +159,8 @@ def describe_drawing(analysis) -> dict[str, object]:
 
 
 def run_sheet(args: argparse.Namespace) -> int:
+    if not args.analyze_only and not args.plan_only and not validate_sheet_generation_parameters(args):
+        return 2
     emit("progress", message="正在识别图纸…")
     analysis = analyze_cad_file(args.input)
 
@@ -236,6 +250,8 @@ def run_sheet(args: argparse.Namespace) -> int:
     emit(
         "done",
         kind="sheet",
+        parameter_source="explicit_operator_inputs",
+        parameter_defaults_applied=[],
         reopen=verification,
         mechanical_acceptance="unverified",
         status="degraded" if result.auto_bend_abandoned else "passed",
@@ -260,6 +276,8 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     一个 JSON 事件。单件失败只标记该件失败并继续下一件，不中断整批；但未知
     原生失败（会话断连等）仍按现有安全策略停止后续 CAD 写入。
     """
+    if not validate_sheet_generation_parameters(args):
+        return 2
     emit("progress", message="正在识别图纸全部钣金轮廓…")
     analysis = analyze_cad_file(args.input)
 
@@ -304,6 +322,8 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     emit(
         "done",
         kind="sheet_batch",
+        parameter_source="explicit_operator_inputs",
+        parameter_defaults_applied=[],
         total=len(results),
         ok=ok,
         failed=len(failed),
@@ -451,6 +471,12 @@ def run_turned(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.batch and (args.mode != 'sheet' or args.plan_only or args.analyze_only):
+        emit('error', message='--batch 仅用于钣金生成，不能与 --plan-only 或 --analyze-only 同用；未执行 CAD。')
+        return 2
+    if args.mode == 'sheet' and not args.plan_only and not args.analyze_only:
+        if not validate_sheet_generation_parameters(args):
+            return 2
     configured = configure_logging()
     if args.verbose:
         stream = logging.StreamHandler(sys.stderr)
@@ -513,8 +539,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    from app_logging import bootstrap
+    from app_logging import bootstrap, configure_utf8_streams
+    configure_utf8_streams()
     bootstrap(Path(__file__).resolve().parents[1],'model-cli')
     sys.exit(main())
-
-

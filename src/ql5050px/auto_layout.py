@@ -8,6 +8,13 @@ to write. This module does not change scale.
 import math
 
 
+class LayoutDoesNotFit(ValueError):
+    def __init__(self,message,*,diagnostic=None,alternatives=None):
+        super().__init__(message)
+        self.diagnostic=diagnostic or {}
+        self.alternatives=alternatives or []
+
+
 def position_for_outline_center(center_mm, anchor_mm):
     """``anchor`` is ``Position - outline center``, both in mm. Translation keeps it."""
     if len(center_mm)!=2 or len(anchor_mm)!=2 or any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in (*center_mm,*anchor_mm)):
@@ -22,7 +29,25 @@ def rectangles_overlap(a, b):
 
 def _refuse(sizes):
     text=','.join(f'{name}:[{sizes[name][0]:.2f},{sizes[name][1]:.2f}]' for name in ('front','top','right'))
-    raise ValueError('layout_does_not_fit_requested_scale; choose a larger sheet or explicitly change scale; sizes_mm={'+text+'}')
+    raise LayoutDoesNotFit('layout_does_not_fit_requested_scale; choose a larger sheet or explicitly change scale; sizes_mm={'+text+'}',diagnostic={'sizes_mm':sizes})
+
+
+def explicit_fit_alternatives(sizes,current_scale,current_sheet):
+    """Paper-space estimates for user choices; never change the live drawing."""
+    ratio=float(current_scale[0])/float(current_scale[1])
+    if not math.isfinite(ratio) or ratio<=0:raise ValueError('positive current scale required')
+    choices=[]
+    for sheet,width,height in [('A2',594,420),('A3',420,297)]:
+        for denominator in (5,10,20):
+            if [width,height]==list(current_sheet) and list(current_scale)==[1,denominator]:continue
+            target=1/denominator
+            scaled={name:[v*target/ratio for v in size] for name,size in sizes.items()}
+            try:centers=first_angle_layout(width,height,scaled)
+            except LayoutDoesNotFit:continue
+            choices.append({'sheet':sheet,'sheet_mm':[width,height],'scale':[1,denominator],
+                'estimated_view_sizes_mm':scaled,'estimated_centers_mm':centers,
+                'explicit_user_choice_required':True,'native_and_visual_review_required':True})
+    return choices
 
 
 def _arranged(sizes, gap, left, bottom):
@@ -54,14 +79,20 @@ def _clean(boxes, width, height):
     return not any(rectangles_overlap(boxes[a], boxes[b]) for i,a in enumerate(names) for b in names[i+1:])
 
 
-def first_angle_layout(width, height, sizes, gap=10):
+def first_angle_layout(width, height, sizes, gap=10, *, centered=False):
     if set(sizes)!={'front','top','right'}:raise ValueError('three standard views required')
     if any(len(v)!=2 or any(not math.isfinite(n) or n<=0 for n in v) for v in sizes.values()):
         raise ValueError('positive finite view sizes required')
     _,group_w,group_h=_arranged(sizes, gap, 0, 0)
     # (30, 15) is the historical bottom-left slot. The later slots clear the
     # GB title block or sit in the rest of the frame. The first clean slot wins.
-    origins=[(30, 15), (30, 60+gap), (25, 10), (25, 60+gap)]
+    origins=[]
+    if centered:
+        # Center the complete aligned group in the usable drawing body,
+        # keeping the requested scale and first-angle relationships intact.
+        origins.extend([((25+width-10-group_w)/2,(60+gap+height-10-group_h)/2),
+                        ((25+width-10-group_w)/2,(10+height-10-group_h)/2)])
+    origins.extend([(30, 15), (30, 60+gap), (25, 10), (25, 60+gap)])
     title_left=width-180
     if group_w+gap<=title_left-25:
         origins.append((25, 10))

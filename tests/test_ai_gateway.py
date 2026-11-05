@@ -4,10 +4,12 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
+from http.client import HTTPConnection
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from http.server import ThreadingHTTPServer
-from src.ai_gateway import Gateway
+from src.ai_gateway import Gateway, TOOLS
 from work.ai_gateway import rpc, stdio, handler
 
 class GatewayTests(unittest.TestCase):
@@ -68,7 +70,7 @@ class GatewayTests(unittest.TestCase):
         responses = [json.loads(line) for line in sink.getvalue().splitlines()]
         self.assertEqual(len(responses),4)
         self.assertEqual(responses[0]['result']['protocolVersion'],'2024-11-05')
-        self.assertEqual(len(responses[1]['result']['tools']),3)
+        self.assertEqual({tool['name'] for tool in responses[1]['result']['tools']}, {tool['name'] for tool in TOOLS})
         self.assertTrue(responses[2]['result']['isError'])
         self.assertFalse(responses[3]['result']['isError'])
     def test_http_real_loopback_auth_and_job(self):
@@ -83,7 +85,7 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(error.exception.code,401)
             request = Request(base+'/v1/tools',headers={'Authorization':'Bearer '+token})
             with urlopen(request) as response:
-                self.assertEqual(len(json.load(response)['tools']),3)
+                self.assertEqual({tool['name'] for tool in json.load(response)['tools']}, {tool['name'] for tool in TOOLS})
             data = {'name':'solidworks_run_job','arguments':{'job':{'kind':'parametric','machine':'GT-ZX','length':100,'width':80,'height':60}}}
             request = Request(base+'/v1/tools/call',data=json.dumps(data).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
             with urlopen(request) as response:
@@ -96,6 +98,51 @@ class GatewayTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+    def test_http_parse_business_and_io_errors_stay_distinct(self):
+        token = 'a'*40
+        server = ThreadingHTTPServer(('127.0.0.1',0),handler(self.gateway,token))
+        thread = threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+
+        def post(body):
+            connection = HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+            try:
+                connection.request('POST', '/v1/tools/call', body=body,
+                                   headers={'Authorization':'Bearer '+token, 'Content-Type':'application/json'})
+                response = connection.getresponse()
+                return response.status, json.loads(response.read().decode('utf-8'))
+            finally:
+                connection.close()
+
+        try:
+            for body in (b'{"name":', b'{"name":"\xff"}'):
+                with self.subTest(body=body), patch.object(self.gateway, 'call') as call:
+                    self.assertEqual(post(body), (400, {'error':'invalid JSON body'}))
+                    call.assert_not_called()
+            cases = [
+                (b'[]', 'expected name and arguments object'),
+                (b'{"name":"unknown"}', 'unknown tool'),
+                (b'{"name":"solidworks_run_job","arguments":[]}', 'arguments must be an object'),
+                (json.dumps({'name':'solidworks_run_job','arguments':{'job':{
+                    'kind':'sheet','source':'../outside.dxf'}}}).encode(), 'path escapes configured workspace')]
+            for body, message in cases:
+                with self.subTest(message=message):
+                    self.assertEqual(post(body), (400, {'error':message}))
+            failure = OSError('server storage failed: C:/private/server/internal-report.json')
+            with patch.object(self.gateway, 'call', side_effect=failure), patch('work.ai_gateway.get_journal') as journal:
+                status, report = post(b'{"name":"solidworks_run_job","arguments":{}}')
+                self.assertEqual((status, report), (500, {'error':'internal server error'}))
+                self.assertNotIn('C:/private', json.dumps(report))
+                journal.return_value.record.assert_called_once_with('http_gateway_io_error', level='ERROR', error_type='OSError')
+            with patch.object(self.gateway, 'call', side_effect=failure):
+                self.assertEqual(post(b'{"name":"solidworks_run_job","arguments":{}}'),
+                                 (500, {'error':'internal server error'}))
+            self.assertFalse(self.calls)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
     def test_parametric_cannot_pretend_native(self):
         with self.assertRaises(ValueError):
             self.gateway.call('solidworks_run_job',{'job':{'kind':'parametric','machine':'GT-ZX','action':'generate'}})

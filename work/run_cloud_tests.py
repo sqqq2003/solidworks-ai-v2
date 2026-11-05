@@ -1,4 +1,5 @@
 """Cloud entrypoint: regression, adversarial boundaries, OS lock, JSON evidence."""
+import argparse
 import ast
 import json
 import os
@@ -10,12 +11,18 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'src')]
+from app_logging import configure_utf8_streams
+configure_utf8_streams()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--output-dir', type=Path, default=ROOT / 'results/cloud',
+                    help='模拟测试证据目录；本地验证建议使用 runtime 下的新目录，避免覆盖归档基线')
+args = parser.parse_args()
+output = args.output_dir.resolve()
 os.chdir(ROOT)
 # This entrypoint runs simulated jobs only: never contend with a live CAD writer.
 import sw_session
 sw_session._WRITER_MUTEX_NAME = 'Local\\A01CloudTests-' + str(os.getpid())
 sw_session._WRITER_LOCK_FILE = Path(__import__('tempfile').gettempdir()) / ('a01-cloud-tests-' + str(os.getpid()) + '.lock')
-output = ROOT / 'results/cloud'
 output.mkdir(parents=True, exist_ok=True)
 suite = unittest.TestLoader().discover(str(ROOT / 'tests'))
 suite.addTests(unittest.TestLoader().discover(str(ROOT / 'work'), pattern='test_review_session_boundaries.py'))
@@ -48,7 +55,7 @@ from project_workbench import capabilities, doctor
 report['whole_project'] = capabilities()
 report['runtime_capabilities'] = doctor()
 (output / 'latest.json').write_text(json.dumps(report, indent=2, ensure_ascii=False)+'\n', encoding='utf-8')
-print(json.dumps(report, indent=2, ensure_ascii=True))
+print(json.dumps(report, indent=2, ensure_ascii=False))
 if not result.wasSuccessful():
     print((output / 'latest.log').read_text(encoding='utf-8')[-16000:])
 raise SystemExit(0 if result.wasSuccessful() and probe.returncode == 0 else 1)

@@ -1,7 +1,11 @@
 """Whole-project job/UI/bundle contracts; no real CAD process or desktop opened."""
 from dataclasses import replace
+import hashlib
 import importlib.util
+import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,7 +17,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT),str(ROOT/'src'),str(ROOT/'work')]
 from project_workbench import build_command, confirm_job, execute_job, run_batch, write_report, capabilities
-from prepare_test_handoff import build_package
+from prepare_test_handoff import build_package, collect
 from verify_test_handoff import verify
 import sw_tool_cli
 from turned_part import TurnedPartPlan
@@ -169,6 +173,33 @@ class ProjectTests(unittest.TestCase):
         (extract/'app.py').write_text('changed')
         self.assertEqual(verify(extract)['status'],'failed')
 
+    def test_bundle_includes_runtime_design_platform_matrix(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)/'source'; source.mkdir()
+            matrix = Path('delivery/design-platform/windows-matrix.json')
+            matrix_path = source/matrix
+            matrix_path.parent.mkdir(parents=True)
+            content = b'{"schema_version":1}\n'
+            matrix_path.write_bytes(content)
+            blob_sha = hashlib.sha1(b'blob '+str(len(content)).encode()+b'\0'+content).hexdigest()
+            source_index = {'files':{matrix.as_posix():blob_sha}}
+            self.assertIn(matrix, collect(source,source_index))
+            package = Path(folder)/'source.zip'
+            build_package(source,package,'synthetic-test-revision',source_index=source_index)
+            with zipfile.ZipFile(package) as bundle:
+                self.assertIn(matrix.as_posix(),bundle.namelist())
+
+    def test_only_registered_synthetic_dxf_fixtures_are_collected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source=Path(folder);files={}
+            for name in ('dxf_extract/examples/flat_pattern.dxf','dxf_extract/customer.dxf'):
+                path=source/name;path.parent.mkdir(parents=True,exist_ok=True)
+                data=b'synthetic fixture';path.write_bytes(data)
+                files[name]=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+            included=collect(source,{'files':files})
+            self.assertIn(Path('dxf_extract/examples/flat_pattern.dxf'),included)
+            self.assertNotIn(Path('dxf_extract/customer.dxf'),included)
+
     def test_app_import_has_no_desktop_or_cad_side_effect(self):
         spec = importlib.util.spec_from_file_location('project_desktop_import_test',ROOT/'app.py')
         module = importlib.util.module_from_spec(spec)
@@ -176,6 +207,133 @@ class ProjectTests(unittest.TestCase):
             spec.loader.exec_module(module)
         process.assert_not_called()
         self.assertTrue(callable(module.main))
+
+
+class HandoffCliTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        work = self.root/'work'
+        work.mkdir()
+        # The verifier must run without src or any other packaged project code.
+        self.verifier = work/'verify_test_handoff.py'
+        self.verifier.write_bytes((ROOT/'work/verify_test_handoff.py').read_bytes())
+
+    def run_verifier(self, folder):
+        result = subprocess.run(
+            [sys.executable, '-B', str(self.verifier), str(folder)], cwd=self.root,
+            env={**os.environ, 'PYTHONIOENCODING':'gbk', 'PYTHONUTF8':'0', 'PYTHONPATH':''},
+            capture_output=True, timeout=15)
+        self.assertEqual(result.stderr, b'')
+        return result.returncode, json.loads(result.stdout.decode('utf-8'))
+
+    def manifest(self):
+        return {'schema_version':1, 'revision':'synthetic-revision',
+                'files':{'app.py':hashlib.sha256(b'fixture').hexdigest()}}
+
+    def test_prepare_help_describes_zip_and_extract_first(self):
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT/'work/prepare_test_handoff.py'), '--help'],
+            cwd=self.root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('.zip', result.stdout)
+        self.assertIn('extract', result.stdout.lower())
+
+    def test_prepare_cli_extends_zip_and_round_trips_tracked_dirty_only(self):
+        import prepare_test_handoff as prepare
+        (self.root/'app.py').write_text('tracked dirty content', encoding='utf-8')
+        (self.root/'untracked.py').write_text('must not be bundled', encoding='utf-8')
+        files = b'app.py\0work/verify_test_handoff.py\0'
+        for name in ('handoff', 'handoff.custom', 'handoff-upper.ZIP'):
+            with self.subTest(name=name):
+                out = self.root/name
+                sink = io.StringIO()
+                with patch.object(prepare, 'ROOT', self.root), patch.object(
+                        sys, 'argv', ['prepare_test_handoff.py', '--out', str(out), '--revision', 'dirty-test']), patch(
+                        'prepare_test_handoff.subprocess.check_output', side_effect=[files, b' M app.py\n']) as git, patch(
+                        'sys.stdout', sink):
+                    prepare.main()
+                report = json.loads(sink.getvalue())
+                expected = out if out.suffix.lower() == '.zip' else out.with_name(out.name+'.zip')
+                self.assertEqual(Path(report['package']), expected)
+                self.assertEqual(report['kind'], 'zip')
+                self.assertIn('Extract', report['extract_then_verify'])
+                self.assertIn('verify_test_handoff.py', report['extract_then_verify'])
+                self.assertEqual(report['sha256'], hashlib.sha256(expected.read_bytes()).hexdigest())
+                self.assertEqual(git.call_args_list[0].args[0], ['git','ls-files','--cached','-z'])
+                self.assertEqual(git.call_args_list[1].args[0], ['git','status','--porcelain','--untracked-files=no'])
+                extract = self.root/(name+'-extracted')
+                with zipfile.ZipFile(expected) as bundle:
+                    self.assertEqual(set(bundle.namelist()), {'app.py','work/verify_test_handoff.py','HANDOFF.json','READ-FIRST.txt'})
+                    self.assertEqual(bundle.read('app.py').decode('utf-8'), 'tracked dirty content')
+                    manifest = json.loads(bundle.read('HANDOFF.json'))
+                    self.assertTrue(manifest['tracked_workspace_dirty'])
+                    self.assertFalse(manifest['untracked_files_included'])
+                    instructions = bundle.read('READ-FIRST.txt').decode('utf-8')
+                    self.assertLess(instructions.lower().index('extract'), instructions.index('1. python'))
+                    bundle.extractall(extract)
+                code, checked = self.run_verifier(extract)
+                self.assertEqual(code, 0)
+                self.assertEqual(checked['status'], 'verified')
+                self.assertEqual(checked['revision'], 'dirty-test')
+
+    def test_malformed_manifests_return_failed_json(self):
+        valid = self.manifest()
+        malformed = [[], None, 1, 'manifest', {},
+                     {**valid, 'schema_version':True}, {**valid, 'schema_version':1.0},
+                     {**valid, 'schema_version':'1'}, {**valid, 'schema_version':2},
+                     {**valid, 'files':[]}, {**valid, 'files':['app.py']},
+                     {**valid, 'files':{}}, {**valid, 'files':None},
+                     {**valid, 'revision':None}, {**valid, 'revision':1},
+                     {**valid, 'revision':[]}, {**valid, 'revision':''},
+                     {'schema_version':1, 'files':valid['files']},
+                     {**valid, 'files':{'app.py':[]}}, {**valid, 'files':{'app.py':1}},
+                     {**valid, 'files':{'app.py':None}}, {**valid, 'files':{'':valid['files']['app.py']}}]
+        for manifest in malformed:
+            with self.subTest(manifest=manifest):
+                (self.root/'HANDOFF.json').write_text(json.dumps(manifest), encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'invalid handoff manifest'):
+                    verify(self.root)
+                code, report = self.run_verifier(self.root)
+                self.assertEqual(code, 1)
+                self.assertEqual(report, {'status':'failed', 'error':'invalid handoff manifest'})
+        # JSON object keys are always strings; check the explicit boundary too.
+        with patch('verify_test_handoff.json.loads', return_value={**valid, 'files':{1:'checksum'}}):
+            with self.assertRaisesRegex(ValueError, 'invalid handoff manifest'):
+                verify(self.root)
+
+    def test_path_escape_is_rejected_without_reading_outside_bundle(self):
+        outside = self.root/'outside.py'
+        outside.write_bytes(b'fixture')
+        bundle = self.root/'bundle'
+        bundle.mkdir()
+        for name in ('../outside.py', str(outside)):
+            with self.subTest(name=name):
+                manifest = self.manifest()
+                manifest['files'] = {name:manifest['files']['app.py']}
+                (bundle/'HANDOFF.json').write_text(json.dumps(manifest), encoding='utf-8')
+                with patch.object(Path, 'read_bytes', side_effect=AssertionError('must not read escaped path')):
+                    report = verify(bundle)
+                self.assertEqual(report['status'], 'failed')
+                self.assertEqual(report['mismatches'], [name])
+                code, report = self.run_verifier(bundle)
+                self.assertEqual(code, 1)
+                self.assertEqual(report['mismatches'], [name])
+
+    def test_zip_misuse_and_missing_folder_emit_utf8_failed_json(self):
+        archive = self.root/'测试包.zip'
+        with zipfile.ZipFile(archive, 'w'):
+            pass
+        for folder in (archive, archive.with_suffix(''), self.root/'missing', self.root):
+            with self.subTest(folder=folder):
+                code, report = self.run_verifier(folder)
+                self.assertEqual(code, 1)
+                self.assertEqual(report['status'], 'failed')
+                self.assertIn('error', report)
+                if folder in (archive, archive.with_suffix('')):
+                    self.assertIn('请先解压', report['error'])
+                    self.assertIn('测试包.zip', report['error'])
 
 
 class SavedPartContractTests(unittest.TestCase):
@@ -219,4 +377,3 @@ class SavedPartContractTests(unittest.TestCase):
             text = path.with_name(path.stem+'-parameters.csv').read_text(encoding='utf-8-sig')
             self.assertIn('chain_pitch,,mm,pending_mapping',text)
             self.assertIn('length,1800,mm',text)
-

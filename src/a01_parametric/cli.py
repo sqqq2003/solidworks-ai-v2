@@ -20,6 +20,8 @@ from src.a01_next.sheet_metal_hook import sheet_metal_hook
 from src.a01_parametric.config import DEFAULT_ENVELOPE_MM
 from src.a01_parametric.solver import solve_spec
 from src.sw_api.apply import dry_run_apply
+from src.app_logging import configure_utf8_streams
+configure_utf8_streams()
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -101,5 +103,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-

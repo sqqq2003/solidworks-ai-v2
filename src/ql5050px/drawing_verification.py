@@ -18,6 +18,66 @@ def view_exceeds_frame(box, frame):
     return box[0]<frame[0]-.1 or box[1]<frame[1]-.1 or box[2]>frame[2]+.1 or box[3]>frame[3]+.1
 
 
+def annotation_evidence(owner, kind, requested):
+    from sw_compat.annotation import resolve_annotation,read_annotation_position
+    from sw_compat.com_access import read_com_member
+    annotation=resolve_annotation(owner)
+    name=str(read_com_member(annotation,'GetName'))
+    position=[float(v)*1000 for v in read_annotation_position(owner)]
+    if not name or len(position)!=3 or not all(math.isfinite(v) for v in position):
+        raise RuntimeError('drawing annotation identity/position unavailable')
+    result={'kind':kind,'name':name,'type':int(read_com_member(annotation,'GetType')),
+            'position_mm':position,'requested':requested}
+    if kind=='note':
+        result['text']=str(read_com_member(owner,'GetText'))
+        if result['text']!=requested['text']:raise RuntimeError('drawing annotation text mismatch')
+    return result
+
+
+def verify_annotation_evidence(drawing,expected):
+    """Require one matching native object; view enumeration may expose it twice."""
+    if not expected:return []
+    from sw_compat.com_access import read_com_member
+    annotations={};view=read_member(drawing,'GetFirstView');seen=set()
+    while view is not None:
+        view_name=str(read_member(view,'GetName2'))
+        if view_name in seen or len(seen)>=4096:raise RuntimeError('drawing view chain cyclic or oversized')
+        seen.add(view_name)
+        for annotation in read_member(view,'GetAnnotations') or []:
+            name=str(read_com_member(annotation,'GetName'))
+            entries=annotations.setdefault(name,[])
+            def same_object(other):
+                if annotation is other:return True
+                if hasattr(annotation,'_oleobj_') and hasattr(other,'_oleobj_'):
+                    import pythoncom
+                    return annotation._oleobj_.QueryInterface(pythoncom.IID_IUnknown)==other._oleobj_.QueryInterface(pythoncom.IID_IUnknown)
+                return False
+            if not any(same_object(other) for other in entries):entries.append(annotation)
+        view=read_member(view,'GetNextView')
+    results=[]
+    for item in expected:
+        candidates=annotations.get(item['name'],[])
+        if not candidates:raise RuntimeError('saved drawing annotation missing: '+item['name'])
+        matches=[]
+        for annotation in candidates:
+            position=[float(v)*1000 for v in read_com_member(annotation,'GetPosition')]
+            if (len(position)!=3 or not all(math.isfinite(v) for v in position) or
+                    int(read_com_member(annotation,'GetType'))!=item['type'] or
+                    any(not math.isclose(a,b,abs_tol=.1) for a,b in zip(position,item['position_mm']))):continue
+            if item['kind']=='note':
+                note=read_com_member(annotation,'GetSpecificAnnotation')
+                if str(read_com_member(note,'GetText'))!=item['text']:continue
+            if item['kind']=='model_dimension':
+                from .model_dimensions import display_dimension_value,dimension_values_match
+                display=read_com_member(annotation,'GetSpecificAnnotation')
+                if not dimension_values_match(display_dimension_value(display),item['model_dimension']):continue
+            matches.append(position)
+        if not matches:raise RuntimeError('saved annotation type/position/text differs: '+item['name'])
+        if len(matches)!=1:raise RuntimeError('ambiguous saved annotation identity: '+item['name'])
+        results.append({**item,'reopened':True,'position_mm':matches[0]})
+    return results
+
+
 def verify_view_layout(drawing, task, views):
     sheet=drawing.GetCurrentSheet()
     properties=read_member(sheet,'GetProperties2')
@@ -100,14 +160,21 @@ def _format_outlines(measured):
 
 
 def _refuse_measured(measured, error=None, task=None):
+    from .auto_layout import LayoutDoesNotFit,explicit_fit_alternatives
+    diagnostic={'sizes_mm':{name:item['size'] for name,item in measured.items()},
+                'outlines_mm':{name:_outline_bounds(item) for name,item in measured.items()}}
+    alternatives=[]
     suffix='; '+_format_outlines(measured)
     if task is not None:
+        diagnostic.update(sheet_mm=[float(task['width_mm']),float(task['height_mm'])],scale=list(task['scale']))
+        alternatives=explicit_fit_alternatives(diagnostic['sizes_mm'],task['scale'],diagnostic['sheet_mm'])
         suffix+=f"; sheet_mm=[{float(task['width_mm']):.2f},{float(task['height_mm']):.2f}]; scale={task['scale'][0]}:{task['scale'][1]}"
     if error is not None and 'layout_does_not_fit' in str(error):
         message=str(error)
         if 'outlines_mm=' not in message:message+=suffix
-        raise ValueError(message) from None
-    raise ValueError('layout_does_not_fit_requested_scale; choose a larger sheet or explicitly change scale'+suffix)
+        raise LayoutDoesNotFit(message,diagnostic=diagnostic,alternatives=alternatives) from None
+    raise LayoutDoesNotFit('layout_does_not_fit_requested_scale; choose a larger sheet or explicitly change scale'+suffix,
+                          diagnostic=diagnostic,alternatives=alternatives)
 
 
 def _centers_moved(before, after):
@@ -162,9 +229,10 @@ def _settle_auto_layout(drawing, task, views):
     from .auto_layout import first_angle_layout
     frame,reserved=_sheet_frame(drawing, task)
     previous=None
+    center_requested=bool(task.get('center_views'))
     for _ in range(12):
         measured=_measure_views(views)
-        if previous is not None and not _centers_moved(previous, measured):
+        if previous is not None and not _centers_moved(previous, measured) and not _boxes_pass(measured,frame,reserved):
             caught=measured
             for _catch in range(3):
                 if not read_member(drawing,'EditRebuild3'):raise RuntimeError('drawing layout rebuild failed')
@@ -173,7 +241,7 @@ def _settle_auto_layout(drawing, task, views):
                     measured=caught
                     break
             else:_refuse_measured(caught, task=task)
-        if _boxes_pass(measured, frame, reserved):
+        if _boxes_pass(measured, frame, reserved) and not center_requested:
             if not read_member(drawing,'EditRebuild3'):raise RuntimeError('drawing layout rebuild failed')
             confirmed=_measure_views(views)
             if _boxes_pass(confirmed, frame, reserved):
@@ -181,11 +249,13 @@ def _settle_auto_layout(drawing, task, views):
                 return
             measured=confirmed
         try:
-            centers=first_angle_layout(task['width_mm'], task['height_mm'], {name:item['size'] for name,item in measured.items()})
+            centers=first_angle_layout(task['width_mm'], task['height_mm'], {name:item['size'] for name,item in measured.items()},
+                                       centered=bool(task.get('center_views')))
         except ValueError as error:
             _refuse_measured(measured, error, task)
         previous=measured
         _apply_outline_centers(task, views, centers, measured)
+        center_requested=False
         if not read_member(drawing,'EditRebuild3'):raise RuntimeError('drawing layout rebuild failed')
     _refuse_measured(_measure_views(views), task=task)
 

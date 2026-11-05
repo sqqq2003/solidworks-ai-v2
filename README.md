@@ -11,6 +11,8 @@ python app.py
 
 app.py 需要桌面与 tkinter。Windows 原生生成另需 pywin32、SolidWorks 与 --sw-exe 正式会话入口。
 
+钣金单件和批量生成必须每单显式提供 `--thickness`、`--radius`、`--angle`，不再填充历史默认值；缺参以退出码 2 拒绝，并且不会启动 SolidWorks。`--plan-only` 可缺参查看 pending，`--analyze-only` 不需要工艺参数；两者不能与 `--batch` 同用。
+
 - [整体项目测试与交接](docs/project-testing.md)：桌面、三类零件、批量任务和测试回传。
 - [钣金实机联调](docs/p0-sheet-metal.md)：独占进程、K因子、展开与p248未解决项。
 - [整机参数预检](docs/a01-parametric.md)：真实OEM未知值保持pending，不冒充整机完成。
@@ -23,7 +25,7 @@ python work/project.py batch runtime/whole-project-smoke/jobs.json
 
 装配配合/干涉/运动、原生工程图目前仍有骨架或未实现部分，工作台如实显示。36项原始pending特征合约不计通过；重开尺寸验证也不等于机械验收。
 
-源码测试包可用 work/prepare_test_handoff.py 创建，校验入口为 work/verify_test_handoff.py。不包含客户CAD、凭据、原生产程序和原生实机通过承诺。请在独立目录测试，不自动覆盖用户D盘程序。
+源码测试包可用 `python work/prepare_test_handoff.py --out <path>.zip --revision <rev>` 创建为 zip 压缩包，解压后通过 `python work/verify_test_handoff.py <解压目录>` 进行完整性校验。不包含客户CAD、凭据、原生产程序和原生实机通过承诺。请在独立目录测试，不自动覆盖用户D盘程序。
 
 ## AI 客户端调用
 

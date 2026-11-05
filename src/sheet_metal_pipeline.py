@@ -46,12 +46,14 @@ def code_hash():
         'sheet_metal_pipeline.py', 'sheet_metal_windows.py', 'cad_analyzer.py',
         'solidworks_generator.py', 'profile_sanitize.py', 'profile_selection.py', 'profile_edit.py',
         'bend_allowance.py', 'sw_session.py', 'sw_owned_launch.py',
-        'bridge_wiring.py')})
+        'bridge_wiring.py', 'owned_document_lifetime.py',
+        'sw_compat/__init__.py', 'sw_compat/dispatch.py', 'sw_compat/typelib.py')})
 
 
 def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
                angle_degrees=None, k_factor=None, flip_direction=None,
-               relief_bend_indices=(), units_confirmed=False, bends_confirmed=False):
+               relief_bend_indices=(), units_confirmed=False, bends_confirmed=False,
+               defaulted_parameters=()):
     if not 0 <= profile_index < len(analysis.profiles):
         raise ValueError('selected profile does not exist')
     if outermost_containing_profile_index(analysis.profiles, profile_index) != profile_index:
@@ -87,6 +89,15 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
             pending.append(key)
         elif type(value) not in (float, int) or not math.isfinite(value):
             raise ValueError(key + ' must be finite numeric')
+    defaults_applied = tuple(dict.fromkeys(defaulted_parameters))
+    unknown = [name for name in defaults_applied
+               if name not in ('thickness_mm', 'radius_mm', 'angle_degrees', 'k_factor')]
+    if unknown:
+        raise ValueError('unknown defaulted parameter: ' + ','.join(unknown))
+    # A value the operator never typed must not let the plan reach ready_for_windows.
+    for key in defaults_applied:
+        if key not in pending:
+            pending.append(key)
     for key in ('thickness_mm', 'radius_mm'):
         if params[key] is not None and params[key] <= 0:
             raise ValueError(key + ' must be positive')
@@ -117,7 +128,9 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
             'profile_index': profile_index, 'hole_indices': list(holes), 'bend_indices': list(bends),
             'relief_bend_indices': list(relief), 'bend_classification_confirmed': bool(bends_confirmed),
             'parameters': params,
-            'parameter_source': 'explicit_operator_inputs', 'bend_allowance': allowance,
+            'parameter_source': 'cli_defaults_applied' if defaults_applied else 'explicit_operator_inputs',
+            'parameter_defaults_applied': list(defaults_applied),
+            'bend_allowance': allowance,
             'relief_rule': relief_rule, 'pending': pending,
             'status': 'pending' if pending else 'ready_for_windows',
             'feature_plan': ['closed_profile_and_holes', 'native_base_flange',
@@ -186,6 +199,8 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
         # A completed destination always wins; any staging left behind is
         # stale by definition, so quarantine everything in that case.
         def _resumable(candidate):
+            if (candidate/'RECOVERY_REQUIRED.json').is_file():
+                raise RuntimeError('native failed staging requires operator review; use a new output root after session review')
             found, _ckpts = validate_checkpoint_chain(
                 candidate / 'ckpt', plan_id=plan_id,
                 code_sha256=plan['code_sha256'], base_dir=candidate)
@@ -442,10 +457,18 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
         if stage is not None:
             try:
                 port.abort(stage)
-                shutil.rmtree(stage)
-                recovery = 'staging_removed'
+                if port.simulated:
+                    shutil.rmtree(stage)
+                    recovery = 'staging_removed'
+                else:
+                    from run_recovery import atomic_write_json
+                    atomic_write_json(Path(stage)/'RECOVERY_REQUIRED.json',{'plan_id':plan_id,'reason':str(exc),'native_acceptance':'pending_windows_validation'})
+                    recovery = 'native_staging_preserved_review_required'
             except Exception as rollback:
                 recovery = 'recovery_required: ' + str(rollback)
+                if not port.simulated and Path(stage).is_dir():
+                    from run_recovery import atomic_write_json
+                    atomic_write_json(Path(stage)/'RECOVERY_REQUIRED.json',{'plan_id':plan_id,'reason':str(exc),'cleanup_error':str(rollback)})
         failure = {'status': 'failed', 'error': str(exc), 'error_kind': type(exc).__name__,
                    'bend_group_attempts': list(getattr(exc, 'bend_group_attempts', ())),
                    'failed_bend_indices': list(getattr(exc, 'bend_indices', ())),
@@ -498,4 +521,3 @@ def diagnose_k_change(*, thickness_mm, radius_mm, angle_degrees, old_k, new_k,
             'status': 'pending_measurement' if observed is None else (
                 'consistent_with_formula' if math.isclose(observed, expected, abs_tol=1e-5) else 'mismatch'),
             'sw_live_verified': False}
-

@@ -9,14 +9,55 @@ a method. This module does not rebind a session, CloseDoc, or call ExitApp.
 """
 
 from part_verification import is_member_not_found
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_MEMBER_OBSERVER = ContextVar('sw_drawing_member_observer', default=None)
+
+
+@contextmanager
+def observe_member_errors(callback):
+    token = _MEMBER_OBSERVER.set(callback)
+    try: yield
+    finally: _MEMBER_OBSERVER.reset(token)
+
+
+def record_member_error(name, error):
+    callback = _MEMBER_OBSERVER.get()
+    if callback is not None and is_member_not_found(error): callback(name, error)
+
+
+def com_int(value, default=0):
+    """Read a COM return as int, unwrapping pywin32 VARIANT before ``int()``.
+
+    Early-bound ``_ApplyTypes_`` and some by-ref returns hand back a VARIANT.
+    ``int(VARIANT)`` raises ``TypeError: int() argument ... not 'VARIANT'``.
+    """
+    current = value
+    for _ in range(4):
+        if isinstance(current, bool):
+            return int(current)
+        if isinstance(current, int):
+            return current
+        if isinstance(current, float):
+            if current != current:
+                raise TypeError("COM value is not an integer")
+            return int(current)
+        inner = getattr(current, "value", None)
+        if inner is None or inner is current:
+            break
+        current = inner
+    if current is None:
+        return default
+    raise TypeError("COM value cannot be read as int: " + type(value).__name__)
 
 try:
     import pythoncom
-    DISPATCH_METHOD = pythoncom.DISPATCH_METHOD
-    DISPATCH_PROPERTYGET = pythoncom.DISPATCH_PROPERTYGET
-except ImportError:  # Linux tests have no pywin32; these match pythoncom.
-    DISPATCH_METHOD = 1
-    DISPATCH_PROPERTYGET = 2
+except ImportError:  # Linux tests have no pywin32; values match pythoncom.
+    pythoncom = None
+# Partial test doubles need the same portable constants as a missing pywin32.
+DISPATCH_METHOD = getattr(pythoncom, 'DISPATCH_METHOD', 1)
+DISPATCH_PROPERTYGET = getattr(pythoncom, 'DISPATCH_PROPERTYGET', 2)
 
 # GetIDsOfNames uses this when the name is not on the object.
 _DISP_E_UNKNOWNNAME = -2147352570
@@ -96,6 +137,7 @@ def _disp_invoke(ole, name, args):
     try:
         dispid = ole.GetIDsOfNames(name)
     except Exception as exc:
+        record_member_error(name, exc)
         if _missing_name(exc):
             raise AttributeError(name) from exc
         raise
@@ -109,6 +151,7 @@ def _disp_invoke(ole, name, args):
         try:
             result = ole.Invoke(dispid, 0, flag, True, *args)
         except Exception as exc:
+            record_member_error(name, exc)
             last = exc
             if is_member_not_found(exc) or _missing_name(exc):
                 continue
@@ -157,6 +200,7 @@ def read_propget(target, name):
         try:
             dispid = ole.GetIDsOfNames(name)
         except Exception as exc:
+            record_member_error(name, exc)
             if _missing_name(exc):
                 raise AttributeError(name) from exc
             raise
@@ -167,6 +211,7 @@ def read_propget(target, name):
         try:
             result = ole.Invoke(dispid, 0, DISPATCH_PROPERTYGET, True)
         except Exception as exc:
+            record_member_error(name, exc)
             if is_member_not_found(exc) or _missing_name(exc):
                 raise AttributeError(name) from exc
             raise
@@ -196,6 +241,7 @@ def read_view_iterator(target, name):
             last = exc
             continue
         except Exception as exc:
+            record_member_error(name, exc)
             last = exc
             if is_member_not_found(exc) or _missing_name(exc):
                 continue
@@ -211,6 +257,7 @@ def read_view_iterator(target, name):
         try:
             return value()
         except Exception as exc:
+            record_member_error(name, exc)
             last = exc
             if is_member_not_found(exc) or _missing_name(exc):
                 continue
@@ -237,6 +284,7 @@ def read_com_member(target, name, *args):
             last = exc
             continue
         except Exception as exc:
+            record_member_error(name, exc)
             last = exc
             if is_member_not_found(exc) or _missing_name(exc):
                 continue

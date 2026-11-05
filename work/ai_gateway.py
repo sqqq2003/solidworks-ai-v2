@@ -8,6 +8,8 @@ from pathlib import Path
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]),str(Path(__file__).resolve().parents[1]/'src')]
+from app_logging import configure_utf8_streams, get_journal
+configure_utf8_streams()
 from src.ai_gateway import Gateway, TOOLS
 
 MAX_REQUEST = 1024 * 1024
@@ -87,12 +89,19 @@ def handler(gateway, token):
                 size = int(self.headers.get('Content-Length','0'))
                 if not 0 < size <= MAX_REQUEST:
                     return self.reply(413,{'error':'request must be 1..1048576 bytes'})
-                payload = json.loads(self.rfile.read(size))
+                body = self.rfile.read(size)
+                try:
+                    payload = json.loads(body)
+                except ValueError:  # Includes JSONDecodeError and UnicodeDecodeError.
+                    return self.reply(400, {'error': 'invalid JSON body'})
                 if not isinstance(payload,dict) or set(payload) - {'name','arguments'}:
                     raise ValueError('expected name and arguments object')
                 result = gateway.call(payload.get('name'),payload.get('arguments',{}))
                 return self.reply(200,result)
-            except (ValueError,KeyError,TypeError,OSError) as exc:
+            except OSError as exc:
+                get_journal().record('http_gateway_io_error', level='ERROR', error_type=type(exc).__name__)
+                return self.reply(500, {'error':'internal server error'})
+            except (ValueError,KeyError,TypeError) as exc:
                 return self.reply(400,{'error':str(exc)})
     return Handler
 

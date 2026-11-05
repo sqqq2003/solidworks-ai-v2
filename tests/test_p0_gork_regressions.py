@@ -17,7 +17,7 @@ import sw_tool_cli
 
 class GorkRegressions(unittest.TestCase):
     def test_explicit_red_bend_note_without_detected_bends_blocks_generation(self):
-        args=sw_tool_cli.build_parser().parse_args(['--mode','sheet','--input','test.dxf','--out','out.SLDPRT'])
+        args=sw_tool_cli.build_parser().parse_args(['--mode','sheet','--input','test.dxf','--out','out.SLDPRT','--thickness','1.2','--radius','1.2','--angle','90'])
         analysis=SimpleNamespace(texts=('红色线为折弯线，折弯90度',),bend_lines=())
         with patch('sw_tool_cli.analyze_cad_file',return_value=analysis), patch('sw_tool_cli.emit') as emit, patch('sw_tool_cli.generate_sheet_metal_with_relief_retries') as generate:
             self.assertEqual(sw_tool_cli.run_sheet(args),1)
@@ -117,7 +117,7 @@ class GorkRegressions(unittest.TestCase):
             validate_native(plan,{**evidence,'completed_bend_count':2})
 
     def test_existing_cli_k_flag_reaches_generator_and_success_gate(self):
-        args = sw_tool_cli.build_parser().parse_args(['--mode','sheet','--input','test.dxf','--out','out.SLDPRT','--profile','1','--thickness','2.5','--radius','1','--k-factor','.25'])
+        args = sw_tool_cli.build_parser().parse_args(['--mode','sheet','--input','test.dxf','--out','out.SLDPRT','--profile','1','--thickness','2.5','--radius','1','--angle','90','--k-factor','.25'])
         analysis = SimpleNamespace(profiles=(object(),))
         result = GenerationResult(Path('out.SLDPRT'),0,1,0,(0,)*6,(0,)*6,auto_bent=True,
                                   bend_allowance_verified=True,k_factor_readback=.25)
@@ -159,4 +159,3 @@ class KVariantEvidenceTests(unittest.TestCase):
         self.assertTrue(state['suppressed'])
         self.assertEqual(result['folded_bounds'][3],100)
         self.assertEqual(result['flat_bounds'][3],120)
-

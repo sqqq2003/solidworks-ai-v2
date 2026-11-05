@@ -17,6 +17,13 @@ JOB_SCHEMA = {'type':'object','properties':{
     'k_factor':{'type':'number','minimum':0,'maximum':1}},
     'required':['kind'],'additionalProperties':False}
 TOOLS = [
+    {'name':'solidworks_preview_parameters',
+     'description':'Compute source-bound parameter dependencies and optional feature plan. No CAD writes or approval. Rules path is workspace-relative.',
+     'inputSchema':{'type':'object','properties':{
+         'rules':{'type':'string'},
+         **{key:{'type':'number','exclusiveMinimum':0} for key in ('length','width','height')},
+         'inputs':{'type':'object'}},
+         'required':['rules','length','width','height'],'additionalProperties':False}},
     {'name':'solidworks_capabilities','description':'Discover implemented and pending project capabilities. Does not start CAD.',
      'inputSchema':{'type':'object','properties':{},'additionalProperties':False}},
     {'name':'solidworks_doctor','description':'Inspect execution environment without starting SolidWorks.',
@@ -57,6 +64,17 @@ class Gateway:
                     'attach_user_session':False,'close_user_documents':False,
                     'exit_user_application':False,'fallback_on_isolation_failure':'refuse',
                     'desktop_focus_isolation':'not_guaranteed'}}
+        if name == 'solidworks_preview_parameters':
+            required = {'rules','length','width','height'}
+            if not required <= set(arguments) or set(arguments) - required - {'inputs'}:
+                raise ValueError('rules, length, width and height required; only inputs is optional')
+            inputs = arguments.get('inputs', {})
+            if not isinstance(inputs, dict):
+                raise ValueError('inputs must be an object')
+            rules = self.path(arguments['rules'])
+            from parametric_workspace import preview_parameters
+            return preview_parameters(arguments['length'], arguments['width'], arguments['height'],
+                                      spec_path=rules, input_values=inputs)
         if name != 'solidworks_run_job':
             raise ValueError('unknown tool')
         if set(arguments) != {'job'} or not isinstance(arguments['job'],dict):
