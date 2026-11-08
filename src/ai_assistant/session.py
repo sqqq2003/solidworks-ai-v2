@@ -6,6 +6,35 @@ import threading
 from .client import ResponsesClient,AssistantError
 from .tools import call_readonly_tool,tool_definitions
 
+# Process-wide: switching sessions/providers cannot abandon an active HTTP request.
+_TRANSPORT_LOCK = threading.Lock()
+
+
+def _transport_request(transport, payload, cancel):
+    if cancel is not None and cancel.is_set():raise AssistantError('本次回复已取消。')
+    if not _TRANSPORT_LOCK.acquire(blocking=False):
+        raise AssistantError('上一条模型请求仍在结束，请稍后再发送或切换模型。')
+    if cancel is None:
+        try:return transport(payload)
+        finally:_TRANSPORT_LOCK.release()
+    result=[None];error=[None]
+    def run(request=deepcopy(payload)):
+        try:result[0]=transport(request)
+        except BaseException as exc:error[0]=exc
+        finally:_TRANSPORT_LOCK.release()
+    worker=threading.Thread(target=run,daemon=True,name='ai-http-request')
+    try:worker.start()
+    except BaseException:
+        _TRANSPORT_LOCK.release();raise
+    while worker.is_alive():
+        worker.join(timeout=0.1)
+        if cancel.is_set():
+            raise AssistantError('已停止本次回复。后台请求仍可能运行，结束前不会发送新请求。')
+    if cancel.is_set():raise AssistantError('本次回复已取消。')
+    if error[0] is not None:raise error[0]
+    return result[0]
+
+
 INSTRUCTIONS='''你是SolidWorks AI工程设计助手，使用简洁中文。只能依据用户明确给出的尺寸、单位、来源和工具结果提出建议。
 缺少OEM尺寸、制造公差、载荷、材料或接口信息时明确待确认，不猜测。区分离线计算、待审核方案和真实SolidWorks验收。
 你可只读分析用户在工作台明确选中的 DXF；没有原生写入、进程控制或审核批准工具。不要声称已经修改、保存、重建模型或实机通过。
@@ -47,7 +76,7 @@ class AssistantSession:
             payload={'model':self.config.model,'instructions':INSTRUCTIONS,'input':deepcopy(inputs),
                      'store':False,'max_output_tokens':self.config.max_output_tokens,
                      'tools':tool_definitions() if self.config.enable_tools else [],'parallel_tool_calls':False,'include':['reasoning.encrypted_content']}
-            response=self.transport(payload)
+            response=_transport_request(self.transport,payload,cancel)
             if cancelled():raise AssistantError('本次回复已取消。')
             if not isinstance(response,dict) or not isinstance(response.get('output'),list):raise AssistantError('模型响应结构不完整。')
             output=response['output']

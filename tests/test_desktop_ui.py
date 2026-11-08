@@ -1,4 +1,5 @@
 """Actual Tk smoke checks when a display is explicitly available; no COM."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,31 @@ class DesktopUITests(unittest.TestCase):
         self.assertFalse(self.view.sheet_frame.winfo_ismapped())
         self.view.switch_mode('ql5050px');self.root.update()
         self.assertFalse(self.view.native.winfo_ismapped())
+
+    def test_draft_button_invalidates_when_drawing_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'plate.dxf';path.write_bytes(b'fixture v1')
+            current=hashlib.sha256(b'fixture v1').hexdigest()
+            with patch('tkinter.messagebox.showerror') as err:
+                self.view.prepare_model_settings('sheet',str(path),hashlib.sha256(b'fixture v2').hexdigest())
+            err.assert_called_once();self.assertEqual(self.view.state['jobs'],[])
+            with patch.object(self.view,'quick_task') as qt:
+                self.view.prepare_model_settings('sheet',str(path),current)
+            qt.assert_called_once_with('sheet')
+            self.assertEqual(self.view.values['source'].get(),str(path))
+            self.assertEqual(self.view.action.get(),'生成计划')
+
+    def test_placeholder_cannot_contaminate_next_input(self):
+        self.view._composer_focus()
+        self.view.composer.delete('1.0','end');self.view._composer_blur()
+        self.assertEqual(self.view.composer.get('1.0','end').strip(),'')
+        self.view.composer.insert('1.0',self.view.placeholder);self.view.placeholder_visible=True
+        self.view._composer_key(None)
+        self.assertFalse(self.view.placeholder_visible)
+        self.assertEqual(self.view.composer.get('1.0','end').strip(),'')
+        self.view._composer_blur(event='focus-out')
+        self.view.composer.delete('1.0','end');self.view._composer_blur()
+        self.assertTrue(self.view.placeholder_visible)
 
     def test_small_window_keeps_actions_and_hover_feedback(self):
         self.root.geometry('1000x700');self.root.update()

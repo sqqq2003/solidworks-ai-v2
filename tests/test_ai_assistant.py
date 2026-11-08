@@ -164,6 +164,17 @@ class AssistantTests(unittest.TestCase):
     def test_unknown_tool_does_not_interpret_python(self):
         with self.assertRaises(ValueError):call_readonly_tool('shell',{'code':'print(1)'})
 
+    def test_unreachable_or_timed_out_endpoint_maps_to_assistant_error(self):
+        refused=AIConfig(model='m',api_key='',base_url='http://127.0.0.1:9',timeout_seconds=2)
+        with self.assertRaisesRegex(AssistantError,'无法连接模型服务'):
+            AssistantSession(refused).chat('ping')
+        class TimeoutOpener:
+            def open(self,*a,**k):raise TimeoutError('blackhole')
+        slow=AIConfig(model='m',api_key='k',timeout_seconds=1)
+        client=ResponsesClient(slow,opener=TimeoutOpener())
+        with self.assertRaisesRegex(AssistantError,'无法连接模型服务'):
+            client({'model':'m','input':[]})
+
     def test_history_is_bounded_and_can_clear(self):
         session=AssistantSession(config(),transport=lambda payload:answer())
         for i in range(10):session.chat(str(i))

@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 import uuid
 from typing import Protocol
 
@@ -34,6 +35,22 @@ def digest(value):
 
 def file_hash(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _rename_with_lock_wait(src, dst, *, timeout=60.0):
+    # SolidWorks releases saved-file handles seconds after CloseDoc; wait out the WinError 32 window.
+    deadline = time.monotonic() + timeout
+    delay = 0.5
+    while True:
+        try:
+            os.rename(src, dst)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            logger.info('rename waiting for transient file lock: %s', src)
+            time.sleep(delay)
+            delay = min(delay * 2, 5.0)
 
 
 def analysis_hash(analysis):
@@ -348,15 +365,21 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
                   'generation': generated, 'reopen': evidence,
                   'artifact_sha256': {p.name: file_hash(p) for p in (part, flat)}}
         (stage/'result.json').write_text(json.dumps(result, indent=2, default=str, allow_nan=False)+'\n')
-        os.rename(stage, destination)
+        _rename_with_lock_wait(stage, destination)
         stage = None
         # Keep the published artifact dir to result + products only (the
         # dry-run contract asserts every entry there is JSON): relocate the
         # checkpoint evidence to a hidden sibling directory instead of
         # leaving it inside the destination.
         ckpt_dir = root / ('.' + label + '.ckpt')
+        if ckpt_dir.exists():
+            archive = root / ('.' + label + '.ckpt.old-' + uuid.uuid4().hex[:8])
+            try:
+                os.rename(ckpt_dir, archive)
+            except OSError:
+                logger.warning('could not archive stale ckpt dir %s', ckpt_dir)
         try:
-            os.rename(destination / 'ckpt', ckpt_dir)
+            _rename_with_lock_wait(destination / 'ckpt', ckpt_dir)
         except OSError:
             logger.warning('could not relocate checkpoint dir; leaving it in %s',
                            destination)
@@ -440,7 +463,7 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
             if crash_file is not None:
                 kept['crash_package'] = str(crash_file)
             diagnostic = root / ('failure-' + uuid.uuid4().hex + '.json')
-            diagnostic.write_text(json.dumps(kept, ensure_ascii=False, indent=2, default=str)+'\n')
+            diagnostic.write_text(json.dumps(kept, ensure_ascii=False, indent=2, default=str)+'\n', encoding='utf-8')
             return {**kept, 'diagnostic_file': str(diagnostic)}
         recovery = 'not_needed'
         crash_file = None
@@ -465,10 +488,15 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
                     atomic_write_json(Path(stage)/'RECOVERY_REQUIRED.json',{'plan_id':plan_id,'reason':str(exc),'native_acceptance':'pending_windows_validation'})
                     recovery = 'native_staging_preserved_review_required'
             except Exception as rollback:
-                recovery = 'recovery_required: ' + str(rollback)
                 if not port.simulated and Path(stage).is_dir():
                     from run_recovery import atomic_write_json
-                    atomic_write_json(Path(stage)/'RECOVERY_REQUIRED.json',{'plan_id':plan_id,'reason':str(exc),'cleanup_error':str(rollback)})
+                    try:
+                        atomic_write_json(Path(stage)/'RECOVERY_REQUIRED.json',{'plan_id':plan_id,'reason':str(exc),'cleanup_error':str(rollback)})
+                        recovery = 'native_staging_preserved_review_required'
+                    except Exception:
+                        recovery = 'recovery_required: ' + str(rollback)
+                else:
+                    recovery = 'recovery_required: ' + str(rollback)
         failure = {'status': 'failed', 'error': str(exc), 'error_kind': type(exc).__name__,
                    'bend_group_attempts': list(getattr(exc, 'bend_group_attempts', ())),
                    'failed_bend_indices': list(getattr(exc, 'bend_indices', ())),
@@ -479,7 +507,7 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
         if crash_file is not None:
             failure['crash_package'] = str(crash_file)
         diagnostic = root / ('failure-' + uuid.uuid4().hex + '.json')
-        diagnostic.write_text(json.dumps(failure, ensure_ascii=False, indent=2)+'\n')
+        diagnostic.write_text(json.dumps(failure, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
         return {**failure, 'diagnostic_file': str(diagnostic)}
     finally:
         run_lock.release()

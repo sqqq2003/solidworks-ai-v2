@@ -376,3 +376,80 @@ class WindowsBridgeContractTests(unittest.TestCase):
         self.assertEqual(report['k_factor'], .4)
         self.assertEqual(report['bend_feature_count'], 1)
         close.assert_called_once_with(lease, app, 'part.SLDPRT')
+
+
+class PublishRenameLockTests(unittest.TestCase):
+    def test_rename_retries_transient_sharing_violation(self):
+        import os
+        from unittest.mock import patch
+        from sheet_metal_pipeline import _rename_with_lock_wait
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)/'stage'
+            dst = Path(tmp)/'published'
+            src.mkdir()
+            (src/'result.json').write_text('{}')
+            real_rename = os.rename
+            attempts = []
+            def flaky(a, b):
+                attempts.append(1)
+                if len(attempts) < 3:
+                    raise PermissionError(32, 'sharing violation')
+                return real_rename(a, b)
+            with patch('sheet_metal_pipeline.os.rename', side_effect=flaky), \
+                    patch('sheet_metal_pipeline.time.sleep'):
+                _rename_with_lock_wait(src, dst, timeout=5)
+            self.assertEqual(len(attempts), 3)
+            self.assertTrue((dst/'result.json').is_file())
+            self.assertFalse(src.exists())
+
+    def test_rename_gives_up_after_deadline_and_preserves_source(self):
+        import os
+        from unittest.mock import patch
+        from sheet_metal_pipeline import _rename_with_lock_wait
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)/'stage'
+            dst = Path(tmp)/'published'
+            src.mkdir()
+            (src/'result.json').write_text('{}')
+            def locked(a, b):
+                raise PermissionError(32, 'sharing violation')
+            with patch('sheet_metal_pipeline.os.rename', side_effect=locked), \
+                    patch('sheet_metal_pipeline.time.sleep'), \
+                    patch('sheet_metal_pipeline.time.monotonic', side_effect=[0.0, 100.0]):
+                with self.assertRaises(PermissionError):
+                    _rename_with_lock_wait(src, dst, timeout=5)
+            self.assertTrue((src/'result.json').is_file())
+            self.assertFalse(dst.exists())
+
+
+class ExportFlatFolderReleaseTests(unittest.TestCase):
+    def _run_export(self, app):
+        from sheet_metal_windows import WindowsSheetMetalPort
+        from unittest.mock import MagicMock, patch
+        from types import SimpleNamespace
+        lease = MagicMock()
+        lease.com_initialized = True
+        port = WindowsSheetMetalPort()
+        com = SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: None)
+        win32 = SimpleNamespace(client=SimpleNamespace())
+        part = Path('out')/'.native-x'/'part.SLDPRT'
+        with patch.object(port, 'guard', return_value=lease), \
+                patch.dict(sys.modules, {'pythoncom': com, 'win32com': win32, 'win32com.client': win32.client}), \
+                patch('solidworks_generator.export_flat_pattern_dxf') as export, \
+                patch('solidworks_generator._connect_task_solidworks', return_value=(app, False)):
+            port.export_flat(part, Path('out')/'.native-x'/'flat.DXF')
+        export.assert_called_once()
+        return part
+
+    def test_export_flat_redirects_cwd_to_release_staging_folder(self):
+        from unittest.mock import MagicMock
+        app = MagicMock()
+        app.SetCurrentWorkingDirectory.return_value = True
+        part = self._run_export(app)
+        app.SetCurrentWorkingDirectory.assert_called_once_with(str(part.resolve().parent.parent))
+
+    def test_export_flat_survives_cwd_redirect_failure(self):
+        from unittest.mock import MagicMock
+        app = MagicMock()
+        app.SetCurrentWorkingDirectory.side_effect = RuntimeError('api unavailable')
+        self._run_export(app)

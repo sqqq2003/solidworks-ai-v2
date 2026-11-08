@@ -169,6 +169,30 @@ class WindowsSheetMetalPort:
         self.guard()
         from solidworks_generator import export_flat_pattern_dxf
         export_flat_pattern_dxf(part, dxf, close_document=True)
+        self._release_staging_folder_handle(part)
+
+    def _release_staging_folder_handle(self, part):
+        # SW holds its last-used folder open while alive, blocking the publish rename; a CWD redirect releases it.
+        lease = self.guard()
+        import pythoncom
+        import win32com.client
+        from solidworks_generator import _connect_task_solidworks
+        apartment_owned = bool(getattr(lease, 'com_initialized', False))
+        if not apartment_owned:
+            pythoncom.CoInitialize()
+        app = None
+        try:
+            app, _ = _connect_task_solidworks(lease, win32com, pythoncom)
+            target = str(Path(part).resolve().parent.parent)
+            ok = bool(app.SetCurrentWorkingDirectory(target))
+            logger.info('publish folder handle release: cwd->%s ok=%s', target, ok)
+        except Exception as exc:
+            logger.warning('could not redirect SolidWorks working directory: %s', exc)
+        finally:
+            app = None
+            gc.collect()
+            if not apartment_owned:
+                pythoncom.CoUninitialize()
 
     def abort(self, stage):
         # Generation/inspection/export close only their owned document in finally.
