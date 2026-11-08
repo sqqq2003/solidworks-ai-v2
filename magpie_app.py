@@ -24,14 +24,8 @@ def main(argv=None):
             if not reply.get('text') or reply.get('incomplete'):raise AssistantError('Magpie 未返回完整文本。')
             print(json.dumps({'status':'connected',**config.public_status(),'connection_verified':True,'cad_executed':False},ensure_ascii=False))
             return 0
-        import tkinter as tk
-        from desktop_ui import Workbench
-        root=tk.Tk();view=Workbench(root)
-        view.ai_session=AssistantSession(config)
-        view.ai_status.set('Magpie · '+config.model)
-        view.status.set('已载入本机 Magpie · '+config.model+' · 可直接发送消息')
-        journal.record('magpie_config_loaded',model=config.model,protocol=config.protocol)
-        root.mainloop();return 0
+        from desktop_ui import run
+        run(initial_config=config);return 0
     except AssistantError as error:
         print(json.dumps({'status':'failed','error':str(error),'cad_executed':False},ensure_ascii=False))
         return 1

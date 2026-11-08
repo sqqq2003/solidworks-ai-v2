@@ -1,9 +1,11 @@
 """A focused Tk desktop; widgets are created only by Workbench/run."""
 from pathlib import Path
 import json
+import math
 import os
 import queue
 import threading
+import tkinter as _tk
 from desktop_jobs import MODES, ACTIONS, QL_ACTIONS, STATUS_LABELS, build_desktop_job
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -32,9 +34,29 @@ _THEMES={
         'DANGER':'#DF8E84','DANGER_SOFT':'#2A1A18',
         'CANVAS_BG':'#141715','CANVAS_LINE':'#A6B0A8'}}
 
+_ACTIVE_THEME='light'
+_THEME_PREFS=Path.home()/'.solidworks_ai_ui_theme'
+
+def initial_theme():
+    """环境变量优先，其次记住上次在应用里选的主题。"""
+    name=str(os.environ.get('SW_AI_THEME') or '').strip().lower()
+    if name in _THEMES:return name
+    try:
+        saved=_THEME_PREFS.read_text(encoding='utf-8').strip().lower()
+        if saved in _THEMES:return saved
+    except OSError:pass
+    return 'light'
+
+def remember_theme(name):
+    try:_THEME_PREFS.write_text(name,encoding='utf-8')
+    except OSError:pass
+
 def apply_theme(name='light'):
-    """Switch the palette before any widget is built (widgets read these globals at creation)."""
-    tokens=_THEMES.get(str(name).strip().lower(),_THEMES['light'])
+    """切换整套色值。控件创建前调用；运行时由 Workbench.set_theme 重染已存在的控件。"""
+    global _ACTIVE_THEME
+    name=str(name).strip().lower()
+    if name not in _THEMES:name='light'
+    tokens=_THEMES[name];_ACTIVE_THEME=name
     scope=globals();scope.update(tokens)
     # 旧常量名保留为别名，避免呈现层之外的代码被牵动。
     scope['WHITE']=tokens['SURFACE'];scope['MUTED']=tokens['INK2']
@@ -42,7 +64,103 @@ def apply_theme(name='light'):
     scope['MINT']=tokens['ACCENT'];scope['MINT_SOFT']=tokens['ACCENT_SOFT'];scope['LILAC']=tokens['SURFACE2']
     return tokens
 
-apply_theme(os.environ.get('SW_AI_THEME','light'))
+def theme_color_map(old,new):
+    """旧主题色值 → 新主题色值，用于遍历重染已创建的控件与 Canvas 图元。"""
+    a,b=_THEMES[old],_THEMES[new];mapping={}
+    for key,value in a.items():mapping.setdefault(value,b[key])
+    return mapping
+
+def _rgb(color):
+    color=str(color).lstrip('#')
+    if len(color)!=6:return None
+    try:return tuple(int(color[i:i+2],16) for i in (0,2,4))
+    except ValueError:return None
+
+def mix(color,other,amount):
+    """把两种颜色按比例混合，用于 disabled 态的降对比处理。"""
+    a,b=_rgb(color),_rgb(other)
+    if not a or not b:return color
+    return '#%02X%02X%02X'%tuple(round(x+(y-x)*amount) for x,y in zip(a,b))
+
+def _round_rect_points(x1,y1,x2,y2,radius):
+    """用离散圆弧点拼一个精确的圆角矩形；单个 polygon，四角无接缝。"""
+    r=max(0,min(radius,(x2-x1)/2,(y2-y1)/2))
+    if r<=0:return [x1,y1,x2,y1,x2,y2,x1,y2]
+    points=[]
+    for cx,cy,start in ((x2-r,y1+r,-90),(x2-r,y2-r,0),(x1+r,y2-r,90),(x1+r,y1+r,180)):
+        for step in range(0,91,10):
+            angle=math.radians(start+step)
+            points.extend((cx+r*math.cos(angle),cy+r*math.sin(angle)))
+    return points
+
+
+class PillButton(_tk.Button):
+    """Tk 原生 Button 画不出圆角；这里保留完整的 Button 语义
+    （text / command / state / invoke / cget / 键盘焦点），只在其上叠一层自绘 Canvas
+    负责 pill 形状与文字。业务绑定和回归测试读到的仍是同一个 tk.Button 实例。"""
+    _REDRAW_KEYS=frozenset(('bg','background','fg','foreground','text','font','anchor',
+        'justify','padx','pady','state','highlightbackground','disabledforeground',
+        'activebackground','activeforeground','width','height','wraplength'))
+
+    def __init__(self,master,**kw):
+        super().__init__(master,**kw)
+        self._sw_radius=None;self._sw_border=None;self._sw_pressed=False
+        try:parent_bg=master.cget('bg')
+        except Exception:parent_bg='#FFFFFF'
+        surface=_tk.Canvas(self,bg=parent_bg,highlightthickness=0,bd=0,takefocus=0)
+        # 外扩 1px 盖住 Button 自身的边框带，否则四角会露出直角底色。
+        surface.place(x=-1,y=-1,relwidth=1,relheight=1,width=2,height=2)
+        self._sw_surface=surface
+        # Canvas 收到鼠标事件时，同时执行 Button 上绑定的 hover / press / release 回调。
+        surface.bindtags((str(surface),str(self),str(self.winfo_toplevel()),'all'))
+        surface.bind('<ButtonPress-1>',self._surface_press)
+        surface.bind('<ButtonRelease-1>',self._surface_release)
+        self.bind('<Configure>',lambda event:self._schedule_redraw(),add='+')
+        self._schedule_redraw()
+
+    def configure(self,cnf=None,**kw):
+        result=super().configure(cnf,**kw)
+        merged=dict(cnf) if isinstance(cnf,dict) else {}
+        merged.update(kw)
+        if merged and self._REDRAW_KEYS.intersection(merged):self._schedule_redraw()
+        return result
+    config=configure
+
+    def _surface_press(self,event):
+        self._sw_pressed=True
+
+    def _surface_release(self,event):
+        pressed=self._sw_pressed;self._sw_pressed=False
+        if pressed and str(self.cget('state'))!='disabled':self.invoke()
+
+    def _schedule_redraw(self):
+        # 同步重绘：一次只重建两个 Canvas 图元，也避免 after_idle 在窗口销毁后残留 Tcl 回调。
+        try:self._redraw()
+        except Exception:pass
+
+    def _redraw(self):
+        surface=self._sw_surface
+        width,height=surface.winfo_width(),surface.winfo_height()
+        if width<2 or height<2:return
+        state=str(self.cget('state'))
+        fill=str(self.cget('bg'))
+        ink=str(self.cget('disabledforeground') if state=='disabled' else self.cget('fg'))
+        if state=='disabled':
+            try:fill=mix(fill,surface.cget('bg'),0.55)
+            except Exception:pass
+        border=str(self._sw_border or fill)
+        radius=self._sw_radius
+        if radius is None:radius=height/2 if height<=56 else 14
+        surface.delete('all')
+        surface.create_polygon(_round_rect_points(1,1,width-1,height-1,radius),
+                               fill=fill,outline=border,width=1)
+        anchor=str(self.cget('anchor'));left=anchor.startswith('w')
+        surface.create_text(14 if left else width/2,height/2+0.5,
+            text=str(self.cget('text')),fill=ink,font=self.cget('font'),
+            justify=self.cget('justify'),anchor='w' if left else 'center')
+
+
+apply_theme(initial_theme())
 
 
 def explain_task_result(row):
@@ -102,6 +220,7 @@ class Workbench:
         self.running_rows=[];self.running_jobs=[];self.queue_running=False;self.last_request=None
         self.settings_open=False;self.chat_cards=[];self.tool_panels=[];self.composer_focused=False
         self.ai_session=None;self.ai_connections={};self.ai_local_review=False;self.ai_busy=False;self.ai_generation=0
+        self.workspace_store=None;self.saved_messages=[];self.restored_history=[]
         self.ai_events=queue.Queue();self.ai_cancel=threading.Event();self.ai_pending_card=None;self.ai_last_submitted=''
         self.ai_status=tk.StringVar(value='本地审核')
         self.action=tk.StringVar(value='生成计划');self.ql_action=tk.StringVar(value='参数计划')
@@ -111,10 +230,30 @@ class Workbench:
         families=set(font.families(root));self.family=next((f for f in ('Microsoft YaHei UI','Microsoft YaHei','Segoe UI','Noto Sans CJK SC','Noto Sans CJK JP') if f in families),font.nametofont('TkDefaultFont').actual('family'))
         self.display_family=next((f for f in ('Bahnschrift','Segoe UI') if f in families),self.family)
         self.utility_family=next((f for f in ('Consolas','DejaVu Sans Mono') if f in families),self.family)
-        root.option_add('*Font',(self.family,10));root.option_add('*TCombobox*Listbox.font',(self.family,10))
-        root.option_add('*Text.background',SURFACE);root.option_add('*Text.foreground',INK)
-        root.option_add('*Text.selectBackground',ACCENT_SOFT);root.option_add('*Text.selectForeground',INK)
-        style=ttk.Style(root);style.theme_use('clam')
+        self.theme=_ACTIVE_THEME
+        self._apply_option_defaults()
+        self.style=ttk.Style(root);self.style.theme_use('clam')
+        self._apply_ttk_styles()
+        self._layout()
+        self._sync_theme_button()
+        for var in self.values.values():var.trace_add('write',self._invalidate)
+        self.flip.trace_add('write',self._invalidate);self.inferred.trace_add('write',self._invalidate)
+        self.preserve_circle_holes.trace_add('write',self._invalidate)
+        self.action.trace_add('write',self._action_changed)
+        self.switch_mode('sheet')
+        for event in ('<MouseWheel>','<Button-4>','<Button-5>'):root.bind_all(event,self.scroll_content,add='+')
+        root.protocol('WM_DELETE_WINDOW',self.close)
+        self.poll_id=root.after(120,self.poll)
+
+    def _apply_option_defaults(self):
+        """option database 只影响此后新建的控件；切换主题时重新登记一次。"""
+        self.root.option_add('*Font',(self.family,10));self.root.option_add('*TCombobox*Listbox.font',(self.family,10))
+        self.root.option_add('*Text.background',SURFACE);self.root.option_add('*Text.foreground',INK)
+        self.root.option_add('*Text.selectBackground',ACCENT_SOFT);self.root.option_add('*Text.selectForeground',INK)
+
+    def _apply_ttk_styles(self):
+        """ttk 的样式存在 Tcl 里，不随 Python 常量变化；主题切换必须重配。"""
+        style=self.style
         style.configure('.',font=(self.family,10),background=SURFACE,foreground=INK)
         style.configure('TEntry',fieldbackground=SURFACE,bordercolor=LINE_STRONG,lightcolor=LINE,darkcolor=LINE,padding=(12,10))
         style.map('TEntry',bordercolor=[('focus',ACCENT)],fieldbackground=[('disabled',SURFACE2)])
@@ -129,15 +268,59 @@ class Workbench:
         style.configure('Vertical.TScrollbar',background=LINE_STRONG,troughcolor=BG,borderwidth=0,arrowsize=10)
         style.map('Vertical.TScrollbar',background=[('active',INK3)])
         style.configure('Horizontal.TProgressbar',background=ACCENT,troughcolor=ACCENT_SOFT,borderwidth=0,thickness=3)
-        self._layout()
-        for var in self.values.values():var.trace_add('write',self._invalidate)
-        self.flip.trace_add('write',self._invalidate);self.inferred.trace_add('write',self._invalidate)
-        self.preserve_circle_holes.trace_add('write',self._invalidate)
-        self.action.trace_add('write',self._action_changed)
-        self.switch_mode('sheet')
-        for event in ('<MouseWheel>','<Button-4>','<Button-5>'):root.bind_all(event,self.scroll_content,add='+')
-        root.protocol('WM_DELETE_WINDOW',self.close)
-        self.poll_id=root.after(120,self.poll)
+
+    _COLOR_OPTIONS=('background','foreground','activebackground','activeforeground',
+        'disabledforeground','highlightbackground','highlightcolor','selectbackground',
+        'selectforeground','insertbackground','troughcolor','bordercolor','lightcolor','darkcolor')
+
+    def _retint(self,mapping):
+        """按旧色值 → 新色值重染整棵控件树（含弹窗、Canvas 图元、按钮四态缓存）。"""
+        tk=self.tk
+        def walk(widget):
+            yield widget
+            for child in widget.winfo_children():
+                yield from walk(child)
+        for widget in walk(self.root):
+            for option in self._COLOR_OPTIONS:
+                try:value=str(widget.cget(option))
+                except (tk.TclError,AttributeError,ValueError):continue
+                if value in mapping:
+                    try:widget.configure(**{option:mapping[value]})
+                    except (tk.TclError,AttributeError,ValueError):pass
+            if isinstance(widget,tk.Canvas):
+                for item in widget.find_all():
+                    for option in ('fill','outline','activefill','activeoutline'):
+                        try:value=str(widget.itemcget(item,option))
+                        except (tk.TclError,AttributeError,ValueError):continue
+                        if value in mapping:
+                            try:widget.itemconfigure(item,**{option:mapping[value]})
+                            except (tk.TclError,AttributeError,ValueError):pass
+            if hasattr(widget,'idle_bg'):
+                for attribute in ('idle_bg','hover_bg','pressed_bg'):
+                    value=getattr(widget,attribute,None)
+                    if isinstance(value,str) and value in mapping:setattr(widget,attribute,mapping[value])
+                border=getattr(widget,'_sw_border',None)
+                if isinstance(border,str) and border in mapping:widget._sw_border=mapping[border]
+                widget._schedule_redraw()
+
+    def _sync_theme_button(self):
+        if hasattr(self,'theme_button'):
+            self.theme_button.configure(text='切换到浅色' if self.theme=='dark' else '切换到深色')
+
+    def toggle_theme(self):
+        self.set_theme('light' if self.theme=='dark' else 'dark')
+
+    def set_theme(self,name):
+        """运行时切换主题：不销毁任何控件，输入内容、任务队列与会话状态全部保留。"""
+        name=str(name).strip().lower()
+        if name not in _THEMES or name==self.theme:return
+        mapping=theme_color_map(self.theme,name)
+        apply_theme(name);self.theme=name
+        self._apply_option_defaults();self._apply_ttk_styles()
+        self._retint(mapping)
+        if hasattr(self,'table'):
+            self.table.tag_configure('failed',foreground=DANGER);self.table.tag_configure('review',foreground=WARN)
+        self._sync_theme_button();remember_theme(name)
 
     def label(self,parent,text,*,size=10,color=None,bg=None,bold=False,**kw):
         # 默认值在调用时解析，主题才能切换（Python 默认参数会在定义时冻结旧色值）。
@@ -149,7 +332,7 @@ class Workbench:
         if primary:
             bg,foreground=BTN_BG,BTN_INK
             hover,pressed=BTN_HOVER,BTN_PRESSED
-            border=SURFACE
+            border=bg
         elif dark:
             bg,foreground=NAV,INK2
             hover,pressed=NAV_ACTIVE,SURFACE3
@@ -159,12 +342,13 @@ class Workbench:
             bg,foreground=SURFACE2,INK2
             hover,pressed=SURFACE3,LINE
             border=LINE_STRONG
-        button=self.tk.Button(parent,text=text,command=command,bg=bg,fg=foreground,
+        button=PillButton(parent,text=text,command=command,bg=bg,fg=foreground,
             activebackground=hover,activeforeground=foreground,
-            relief='flat',bd=0,highlightthickness=0 if dark else 1,
+            relief='flat',bd=0,highlightthickness=0,
             highlightcolor=ACCENT,highlightbackground=border,
             padx=17,pady=8,cursor='hand2',font=(self.family,10),
             disabledforeground=INK3,takefocus=True)
+        button._sw_radius=9 if dark else None
         self._button_palette(button,bg,foreground,hover,pressed,border)
         button.inside=False
         def enabled():return str(button.cget('state'))!='disabled'
@@ -187,6 +371,9 @@ class Workbench:
         button.configure(bg=bg,fg=foreground,highlightbackground=border or bg,
             activebackground=button.hover_bg,activeforeground=foreground,
             disabledforeground=INK3)
+        if hasattr(button,'_sw_surface'):
+            button._sw_border=border or bg
+            button._schedule_redraw()
 
     def _draw_fold_study(self,canvas):
         """纯线框折板示意：1px 细线、灰阶分层、单一墨绿强调，去掉彩色填充块。"""
@@ -251,6 +438,9 @@ class Workbench:
         self.label(nav,'V2 · 本地工作副本',size=9,bg=NAV,color=INK3).pack(side='bottom',anchor='w',padx=25,pady=18)
         shell=tk.Frame(self.root,bg=BG);shell.pack(side='left',fill='both',expand=True)
         bar=tk.Frame(shell,bg=WHITE,padx=24,pady=14);bar.pack(fill='x')
+        self.theme_button=self.button(bar,'切换到深色',self.toggle_theme)
+        self.theme_button.configure(padx=12,pady=6)
+        self.theme_button.pack(side='right',padx=(8,0))
         self.settings_button=self.button(bar,'任务参数',self.toggle_settings);self.settings_button.pack(side='right')
         self.queue_button=self.button(bar,'任务队列',self.show_queue);self.queue_button.pack(side='right',padx=8)
         context_group=tk.Frame(bar,bg=WHITE);context_group.pack(side='left',fill='x',expand=True)
@@ -663,10 +853,10 @@ class Workbench:
             from ai_assistant import AssistantSession
             self.ai_session=AssistantSession(self.ai_session.config)
         for card in self.chat_cards:card.destroy()
-        self.chat_cards=[];self.ai_pending_card=None;self.last_request=None
+        self.chat_cards=[];self.saved_messages=[];self.restored_history=[];self.ai_pending_card=None;self.last_request=None
         for key in ('source','output','thickness','radius','angle','k_factor'):self.values[key].set('')
         self.composer.delete('1.0','end');self.placeholder_visible=False;self._composer_blur()
-        self.welcome.pack(fill='x');self.feed_canvas.yview_moveto(0);self.status.set('就绪')
+        self.welcome.pack(fill='x');self.feed_canvas.yview_moveto(0);self.status.set('就绪');self._save_workspace()
 
     def _composer_focus(self,event=None):
         self.composer_panel.configure(highlightbackground=ACCENT)
@@ -713,6 +903,8 @@ class Workbench:
         if overview_source:self.button(card,'查看这张图的概览',lambda:self.open_dxf_overview(overview_source)).pack(anchor='w',pady=(12,0))
         if next_task:self.button(card,'填写建模参数',lambda:self.prepare_model_settings(*next_task),primary=True).pack(anchor='w',pady=(8,0))
         self.root.update_idletasks();self.feed_canvas.yview_moveto(1)
+        if body!='正在思考，请稍候…':
+            self.saved_messages.append({'title':title,'body':body});self._save_workspace()
         return card
 
     def send_instruction(self):
@@ -842,6 +1034,7 @@ class Workbench:
                 if active is None:
                     from ai_assistant.magpie import load_magpie_config
                     active=AssistantSession(load_magpie_config())
+                    active.history=list(self.restored_history)
                 active.selected_drawing=selected_drawing
                 active.workbench_context=context
                 self.ai_events.put((token,active.chat(text,cancel=cancel),None,active))
@@ -877,7 +1070,7 @@ class Workbench:
                         if source:self.add_message('待填写的任务','已准备图纸任务。点击后检查参数，再由你启动；尚未生成模型。',next_task=(draft['kind'],source,draft['source_sha256']))
                     self.report_text+=json.dumps(report,ensure_ascii=False,indent=2)+'\n\n';self._update_log()
                     self.status.set('回复未完整 · 可缩小问题后重试' if report.get('incomplete') else 'AI 建议已返回 · 未执行模型修改')
-                self._sync_buttons()
+                self._sync_buttons();self._save_workspace()
         except queue.Empty:pass
 
 
@@ -1190,17 +1383,63 @@ class Workbench:
         from delivery_panel import open_delivery
         open_delivery(self.root)
 
+    def _save_workspace(self):
+        if self.workspace_store is None:return
+        try:
+            self.workspace_store.save({'messages':self.saved_messages,
+                'values':{k:v.get() for k,v in self.values.items()},
+                'history':self.ai_session.history if self.ai_session else self.restored_history,
+                'draft':'' if self.placeholder_visible else self.composer.get('1.0','end').strip()})
+        except Exception as exc:self.journal.record('workspace_save_failed',error_type=type(exc).__name__)
+
+    def restore_workspace(self,store):
+        self.workspace_store=None
+        try:
+            state=store.load()
+            for key,value in state.get('values',{}).items():
+                if key in self.values and isinstance(value,str):self.values[key].set(value)
+            self.confirmed.set(False)
+            for row in state.get('messages',[]):self.add_message(row['title'],row['body'])
+            self.restored_history=state.get('history',[])
+            if state.get('draft'):
+                self.composer.delete('1.0','end');self.composer.insert('1.0',state['draft']);self.placeholder_visible=False;self.composer.configure(fg=INK)
+            if state:self.status.set('已恢复对话与任务草稿 · 请重新核对参数后执行')
+        except Exception as exc:self.status.set('历史记录暂时无法恢复；请查看运行日志');self.journal.record('workspace_restore_failed',error_type=type(exc).__name__)
+        self.workspace_store=store
+
     def close(self):
         from tkinter import messagebox
         if self.state['busy'] or any(panel.busy for panel in self.tool_panels):
             self.stop.set();messagebox.showinfo('等待当前任务结束','已停止后续排队。请等待当前任务结束再关闭，不会强制结束 CAD 进程。',parent=self.root)
         else:
+            self._save_workspace()
             self.ai_cancel.set();self.ai_generation+=1
             self.root.after_cancel(self.poll_id);self.root.destroy()
 
 
-def run():
+def run(initial_config=None):
     import tkinter as tk
-    # 主题在控件创建前选定；SW_AI_THEME=dark 即使用设计稿里的深色 token。
-    apply_theme(os.environ.get('SW_AI_THEME','light'))
-    root=tk.Tk();Workbench(root);root.mainloop()
+    from workbench_state import DesktopInstance,WorkspaceStore,source_version
+    instance=DesktopInstance()
+    if os.name=='nt' and not instance.acquire():return
+    apply_theme(initial_theme())
+    root=None
+    try:
+        root=tk.Tk();view=Workbench(root)
+        root.title('SolidWorks AI · 设计工作台 · '+source_version(ROOT))
+        view.restore_workspace(WorkspaceStore())
+        if initial_config is not None:
+            from ai_assistant import AssistantSession
+            view.ai_session=AssistantSession(initial_config);view.ai_session.history=list(view.restored_history)
+            view.ai_status.set('Magpie · '+initial_config.model)
+        last_signal=None
+        def focus_request():
+            nonlocal last_signal
+            try:
+                signal=instance.signal.read_text(encoding='ascii') if instance.signal.exists() else None
+                if signal!=last_signal and signal is not None:root.deiconify();root.lift();root.focus_force()
+                last_signal=signal
+            except OSError:pass
+            root.after(350,focus_request)
+        focus_request();root.mainloop()
+    finally:instance.release()
