@@ -12,12 +12,18 @@ import sys
 if sys.platform == 'win32':
     try:
         import ctypes
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
         try:
-            ctypes.windll.user32.SetProcessDPIAware()
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
         except Exception:
-            pass
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                try:
+                    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+                except Exception:
+                    ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 ROOT=Path(__file__).resolve().parents[1]
 # The presentation package also supports direct imports from the project root.
@@ -168,8 +174,8 @@ class PillButton(_tk.Button):
             # 当前所在的导航项：左侧一根圆角墨绿竖条，质感更精细
             surface.create_polygon(_round_rect_points(4,height*0.25,8,height*0.75,2),fill=ACCENT,outline='')
         anchor=str(self.cget('anchor'));left=anchor.startswith('w')
-        drop=0.5 if getattr(self,'_sw_pressed',False) else 0
-        surface.create_text(14 if left else width/2,height/2+0.5+drop,
+        drop=1 if getattr(self,'_sw_pressed',False) else 0
+        surface.create_text(round(14 if left else width/2),round(height/2+drop),
             text=str(self.cget('text')),fill=ink,font=self.cget('font'),
             justify=self.cget('justify'),anchor='w' if left else 'center')
 
@@ -240,11 +246,29 @@ class Workbench:
         self.action=tk.StringVar(value='生成计划');self.ql_action=tk.StringVar(value='参数计划')
         self.status=tk.StringVar(value='就绪');self.queue_count=tk.StringVar(value='0 项待运行')
         self.summary=tk.StringVar(value='添加任务后，可在这里查看进度和结果。')
-        root.title('SolidWorks AI · 设计工作台');root.geometry('1240x840');root.minsize(1000,700);root.configure(bg=BG)
+        if sys.platform == 'win32':
+            try:
+                import ctypes
+                hdc = ctypes.windll.user32.GetDC(0)
+                dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)
+                ctypes.windll.user32.ReleaseDC(0, hdc)
+                if dpi and dpi > 0:
+                    root.tk.call('tk', 'scaling', dpi / 72.0)
+            except Exception:
+                pass
+        self._empty_icon = tk.PhotoImage(width=16, height=16)
+        try:
+            root.iconphoto(True, self._empty_icon)
+        except Exception:
+            pass
+        root.title('');root.geometry('1240x840');root.minsize(1000,700);root.configure(bg=BG)
         families=set(font.families(root))
-        self.family=next((f for f in ('Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI','Noto Sans CJK SC','PingFang SC') if f in families),font.nametofont('TkDefaultFont').actual('family'))
-        self.display_family=next((f for f in ('Bahnschrift','Segoe UI Variable Display','Segoe UI Semibold','Segoe UI','Microsoft YaHei UI') if f in families),self.family)
-        self.utility_family=next((f for f in ('Cascadia Code','Consolas','JetBrains Mono','DejaVu Sans Mono') if f in families),self.family)
+        self.family=next((f for f in ('Microsoft YaHei UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC','Segoe UI') if f in families),font.nametofont('TkDefaultFont').actual('family'))
+        self.display_family=next((f for f in ('Microsoft YaHei UI','Microsoft YaHei','Segoe UI Semibold','Segoe UI','PingFang SC') if f in families),self.family)
+        self.utility_family=next((f for f in ('Cascadia Code','Consolas','Segoe UI','Microsoft YaHei UI') if f in families),self.family)
+        for _fn in ('TkDefaultFont','TkTextFont','TkMenuFont','TkHeadingFont','TkTooltipFont','TkCaptionFont','TkSmallCaptionFont','TkIconFont'):
+            try:font.nametofont(_fn).configure(family=self.family,size=10)
+            except Exception:pass
         self.theme=_ACTIVE_THEME
         self._apply_option_defaults()
         self.style=ttk.Style(root);self.style.theme_use('clam')
@@ -1606,7 +1630,7 @@ def run(initial_config=None):
     root=None
     try:
         root=tk.Tk();view=Workbench(root)
-        root.title('SolidWorks AI · 设计工作台 · '+source_version(ROOT))
+        root.title('')
         view.restore_workspace(WorkspaceStore())
         if initial_config is not None:
             from ai_assistant import AssistantSession
