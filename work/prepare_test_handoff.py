@@ -9,7 +9,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 ALLOWED_SUFFIXES = {'.py','.md','.json','.txt','.yml','.yaml'}
-SOURCE_ROOTS = {'src':{'.py','.md'},'tests':{'.py','.json','.md'},
+SOURCE_ROOTS = {'ui':{'.py','.md'},'src':{'.py','.md'},'tests':{'.py','.json','.md'},
     'examples':{'.py','.json','.md'},'docs':{'.md'},'work':{'.py'},
     '.github':{'.yml','.yaml'},
     'dxf_extract':{'.py','.md','.json'},

@@ -74,6 +74,6 @@ class DesktopInstance:
 
 def source_version(root):
     h=hashlib.sha256()
-    for name in ('app.py','src/desktop_ui.py','src/ai_assistant/session.py','src/workbench_state.py'):
+    for name in ('app.py','src/desktop_ui.py','ui/desktop.py','src/ai_assistant/session.py','src/workbench_state.py'):
         h.update((Path(root)/name).read_bytes())
     return h.hexdigest()[:8]
