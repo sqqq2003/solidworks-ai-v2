@@ -8,6 +8,17 @@ import threading
 import tkinter as _tk
 import sys
 
+# 启用 Windows 高分屏 (High-DPI) 原生清晰渲染，彻底告别 125%/150%/200% 缩放下的字体/线条模糊发虚
+if sys.platform == 'win32':
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
 ROOT=Path(__file__).resolve().parents[1]
 # The presentation package also supports direct imports from the project root.
 if str(ROOT/'src') not in sys.path:sys.path.insert(0,str(ROOT/'src'))
@@ -154,10 +165,11 @@ class PillButton(_tk.Button):
         surface.create_polygon(_round_rect_points(inset,inset,width-inset,height-inset,radius),
                                fill=fill,outline=ACCENT if focused else border,width=2 if focused else 1)
         if getattr(self,'_sw_marker',False):
-            # 当前所在的导航项：左侧一根墨绿竖条，不依赖底色差也能看清。
-            surface.create_rectangle(4,height*0.3,7,height*0.7,fill=ACCENT,outline='')
+            # 当前所在的导航项：左侧一根圆角墨绿竖条，质感更精细
+            surface.create_polygon(_round_rect_points(4,height*0.25,8,height*0.75,2),fill=ACCENT,outline='')
         anchor=str(self.cget('anchor'));left=anchor.startswith('w')
-        surface.create_text(14 if left else width/2,height/2+0.5,
+        drop=0.5 if getattr(self,'_sw_pressed',False) else 0
+        surface.create_text(14 if left else width/2,height/2+0.5+drop,
             text=str(self.cget('text')),fill=ink,font=self.cget('font'),
             justify=self.cget('justify'),anchor='w' if left else 'center')
 
@@ -229,9 +241,10 @@ class Workbench:
         self.status=tk.StringVar(value='就绪');self.queue_count=tk.StringVar(value='0 项待运行')
         self.summary=tk.StringVar(value='添加任务后，可在这里查看进度和结果。')
         root.title('SolidWorks AI · 设计工作台');root.geometry('1240x840');root.minsize(1000,700);root.configure(bg=BG)
-        families=set(font.families(root));self.family=next((f for f in ('Microsoft YaHei UI','Microsoft YaHei','Segoe UI','Noto Sans CJK SC','Noto Sans CJK JP') if f in families),font.nametofont('TkDefaultFont').actual('family'))
-        self.display_family=next((f for f in ('Bahnschrift','Segoe UI') if f in families),self.family)
-        self.utility_family=next((f for f in ('Consolas','DejaVu Sans Mono') if f in families),self.family)
+        families=set(font.families(root))
+        self.family=next((f for f in ('Segoe UI Variable Text','Microsoft YaHei UI','Segoe UI','Noto Sans CJK SC','PingFang SC') if f in families),font.nametofont('TkDefaultFont').actual('family'))
+        self.display_family=next((f for f in ('Bahnschrift','Segoe UI Variable Display','Segoe UI Semibold','Segoe UI','Microsoft YaHei UI') if f in families),self.family)
+        self.utility_family=next((f for f in ('Cascadia Code','Consolas','JetBrains Mono','DejaVu Sans Mono') if f in families),self.family)
         self.theme=_ACTIVE_THEME
         self._apply_option_defaults()
         self.style=ttk.Style(root);self.style.theme_use('clam')
@@ -414,6 +427,41 @@ class Workbench:
         try:menu.tk_popup(event.x_root,event.y_root)
         finally:menu.grab_release()
 
+    def _copy_text(self,text):
+        self.root.clipboard_clear();self.root.clipboard_append(text);self.status.set('已复制到剪贴板')
+
+    def _apply_prompt(self,text):
+        if self.state['busy']:return
+        self._composer_focus()
+        self.composer.delete('1.0','end')
+        self.composer.insert('1.0',text)
+        self.composer.configure(fg=INK)
+        self.placeholder_visible=False
+        self.composer.focus_set()
+
+    def _start_thinking_animation(self):
+        self._thinking_step=0
+        self._stop_thinking_animation()
+        self._animate_thinking()
+
+    def _animate_thinking(self):
+        if not getattr(self,'ai_busy',False) or getattr(self,'ai_pending_card',None) is None:
+            return
+        frames=['正在思考 ···','正在思考 •··','正在思考 ·•·','正在思考 ··•']
+        self._thinking_step=(getattr(self,'_thinking_step',0)+1)%len(frames)
+        label=getattr(self,'_ai_pending_label',None)
+        if label is not None and label.winfo_exists():
+            try:label.configure(text=frames[self._thinking_step])
+            except (self.tk.TclError,AttributeError):pass
+        self._thinking_timer=self.root.after(300,self._animate_thinking)
+
+    def _stop_thinking_animation(self):
+        timer=getattr(self,'_thinking_timer',None)
+        if timer is not None:
+            try:self.root.after_cancel(timer)
+            except self.tk.TclError:pass
+            self._thinking_timer=None
+
     def _ai_chip_text(self):
         text=str(self.ai_status.get() or '本地审核')
         return '模型 · '+(text if len(text)<=26 else text[:25]+'…')
@@ -470,11 +518,13 @@ class Workbench:
         nav=tk.Frame(self.root,bg=NAV,width=216);nav.pack(side='left',fill='y');nav.pack_propagate(False)
         brand=tk.Frame(nav,bg=NAV);brand.pack(fill='x',padx=20,pady=(18,14))
         mark=tk.Canvas(brand,width=32,height=38,bg=NAV,highlightthickness=0);mark.pack(side='left',padx=(0,9))
-        mark.create_polygon(3,12,16,5,29,12,29,27,16,34,3,27,fill=SURFACE,outline=INK,width=1)
-        mark.create_line(3,12,16,20,29,12,fill=INK,width=1);mark.create_line(16,20,16,34,fill=ACCENT,width=2)
+        mark.create_polygon(16,4,28,11,16,18,4,11,fill=SURFACE,outline=INK,width=1)
+        mark.create_polygon(4,11,16,18,16,32,4,25,fill=SURFACE2,outline=INK,width=1)
+        mark.create_polygon(16,18,28,11,28,25,16,32,fill=SURFACE3,outline=INK,width=1)
+        mark.create_line(16,18,16,32,fill=ACCENT,width=2)
         wordmark=tk.Frame(brand,bg=NAV);wordmark.pack(side='left')
         tk.Label(wordmark,text='SolidWorks',bg=NAV,fg=INK,font=(self.display_family,14,'bold')).pack(anchor='w')
-        self.label(wordmark,'AI 设计工作台',size=9,bg=NAV,color=MUTED).pack(anchor='w',pady=(2,0))
+        self.label(wordmark,'AI 设计工作台 · v2',size=9,bg=NAV,color=MUTED).pack(anchor='w',pady=(2,0))
         self.new_task_button=self.button(nav,'＋  新建设计任务',self.new_task,primary=True)
         self.new_task_button.configure(pady=7)
         self.new_task_button.pack(fill='x',padx=16,pady=(0,12))
@@ -497,7 +547,7 @@ class Workbench:
             button.pack(fill='x',padx=15,pady=1)
         self.label(nav,'V2 · 本地工作副本',size=9,bg=NAV,color=INK3).pack(side='bottom',anchor='w',padx=25,pady=18)
         shell=tk.Frame(self.root,bg=BG);shell.pack(side='left',fill='both',expand=True)
-        bar=tk.Frame(shell,bg=WHITE,padx=24,pady=14);bar.pack(fill='x')
+        bar=tk.Frame(shell,bg=WHITE,padx=24,pady=12);bar.pack(fill='x')
         self.theme_button=self.button(bar,'切换到深色',self.toggle_theme)
         self.theme_button.configure(padx=12,pady=6)
         self.theme_button.pack(side='right',padx=(8,0))
@@ -508,10 +558,12 @@ class Workbench:
         self.ai_chip.configure(padx=12,pady=6);self.ai_chip.pack(side='right',padx=(0,6))
         self.ai_status.trace_add('write',self._sync_ai_chip)
         context_group=tk.Frame(bar,bg=WHITE);context_group.pack(side='left',fill='x',expand=True)
-        self.label(context_group,'设计空间 / 当前任务',size=9,color=INK3).pack(anchor='w')
+        self.breadcrumb=self.label(context_group,'设计空间  /  图纸转模型',size=9,color=INK3)
+        self.breadcrumb.pack(anchor='w')
         self.context=tk.StringVar(value='新设计任务')
         self.context_label=tk.Label(context_group,textvariable=self.context,bg=WHITE,fg=INK,font=(self.family,11,'bold'),anchor='w',width=1)
-        self.context_label.pack(fill='x',pady=(3,0))
+        self.context_label.pack(fill='x',pady=(2,0))
+        tk.Frame(shell,bg=LINE,height=1).pack(fill='x')
         workspace=tk.Frame(shell,bg=BG);workspace.pack(fill='both',expand=True)
         self.settings=tk.Frame(workspace,bg=WHITE,width=330,highlightbackground=LINE,highlightthickness=1)
         self.settings.pack_propagate(False)
@@ -540,7 +592,7 @@ class Workbench:
         hero=tk.Frame(self.welcome,bg=WHITE,highlightbackground=LINE,highlightthickness=1)
         hero.pack(fill='x');hero.columnconfigure(0,weight=1)
         intro=tk.Frame(hero,bg=SURFACE,padx=28,pady=28);intro.grid(row=0,column=0,sticky='nsew')
-        tk.Label(intro,text='DRAWING  /  DESIGN',bg=SURFACE,fg=ACCENT,font=(self.utility_family,9)).pack(anchor='w',pady=(0,14))
+        tk.Label(intro,text='//  SOLIDWORKS AI WORKBENCH',bg=SURFACE,fg=ACCENT,font=(self.utility_family,9)).pack(anchor='w',pady=(0,14))
         self.title=self.label(intro,'图纸里的想法，\n在这里成形。',size=31,bold=True,justify='left',anchor='w')
         self.title.pack(anchor='w')
         self.description=self.label(intro,'选一份图纸，先看清轮廓，再开始设计。',color=INK2,wraplength=460,justify='left')
@@ -562,13 +614,23 @@ class Workbench:
             self._button_palette(button,SURFACE,INK,SURFACE2,SURFACE3,LINE_STRONG)
             button.grid(row=0,column=column,sticky='ew',padx=(0,10) if column<2 else 0)
             self.quick_buttons.append((button,title,description))
-        self.label(self.welcome,'选图纸  →  核对参数  →  查看结果',size=9,bg=BG,color=INK3).pack(anchor='w',pady=(22,8))
+        prompt_frame=tk.Frame(self.welcome,bg=BG);prompt_frame.pack(fill='x',pady=(20,0))
+        self.label(prompt_frame,'💡 常用设计指令（点击即刻填入）：',size=9,bg=BG,color=INK3).pack(anchor='w',pady=(0,8))
+        prompt_chips=tk.Frame(prompt_frame,bg=BG);prompt_chips.pack(fill='x')
+        for text_opt in ('分析图纸折弯线与孔位公差','将滚筒总长改成800 mm并保护轴径','按 QL-5050PX 规格进行尺寸改型'):
+            chip=self.button(prompt_chips,text_opt,lambda t=text_opt:self._apply_prompt(t))
+            chip.configure(pady=6,padx=13,font=(self.family,9))
+            chip.pack(side='left',padx=(0,8))
+        self.label(self.welcome,'选图纸  →  核对参数  →  查看结果',size=9,bg=BG,color=INK3).pack(anchor='w',pady=(20,8))
         composer_wrap=tk.Frame(center,bg=BG,padx=6,pady=8);composer_wrap.grid(row=1,column=0,sticky='ew')
         self.composer_panel=tk.Frame(composer_wrap,bg=SURFACE,highlightbackground=LINE_STRONG,highlightthickness=1,padx=18,pady=14)
         self.composer_panel.pack(fill='x')
-        self.label(self.composer_panel,'和设计助手聊聊',size=10,bold=True,color=INK).pack(anchor='w',pady=(0,5))
+        head=tk.Frame(self.composer_panel,bg=SURFACE);head.pack(fill='x',pady=(0,6))
+        self.label(head,'和设计助手聊聊',size=10,bold=True,color=INK).pack(side='left')
+        self.composer_mode_chip=self.label(head,'● 钣金建模',size=9,color=ACCENT,bg=SURFACE);self.composer_mode_chip.pack(side='right')
         self.composer=tk.Text(self.composer_panel,height=3,width=1,wrap='word',relief='flat',bd=0,highlightthickness=0,
-              bg=WHITE,fg=INK,insertbackground=BLUE,font=(self.family,11),padx=0,pady=4,undo=True)
+              bg=WHITE,fg=INK,insertbackground=ACCENT,font=(self.family,10),padx=0,pady=4,undo=True,
+              spacing1=2,spacing2=2,spacing3=2)
         self.composer.pack(fill='x')
         self.placeholder='输入问题或设计需求，例如：分析这张图纸，帮我规划钣金建模。'
         self.composer.insert('1.0',self.placeholder);self.composer.configure(fg=MUTED);self.placeholder_visible=True
@@ -580,8 +642,9 @@ class Workbench:
         self.composer.bind('<Command-Return>',lambda e:self.send_instruction())
         tools=tk.Frame(self.composer_panel,bg=WHITE);tools.pack(fill='x',pady=(10,0))
         self.send_button=self.button(tools,'发送  ↑',self.send_instruction,primary=True)
-        self.send_button.configure(padx=15,pady=6);self.send_button.pack(side='right')
-        attach=self.button(tools,'＋ 添加文件',lambda:self.choose('source'));attach.configure(padx=9,pady=6);attach.pack(side='left')
+        self.send_button.configure(padx=16,pady=6);self.send_button.pack(side='right')
+        self.label(tools,'↵ 发送 · ⇧↵ 换行',size=9,bg=WHITE,color=INK3).pack(side='right',padx=(0,12))
+        attach=self.button(tools,'＋ 添加文件',lambda:self.choose('source'));attach.configure(padx=10,pady=6);attach.pack(side='left')
         self.attachment=tk.StringVar(value='')
         self.attachment_label=tk.Label(tools,textvariable=self.attachment,bg=WHITE,fg=MUTED,font=(self.family,9),width=1,anchor='w')
         self.attachment_label.pack(side='left',padx=8,fill='x',expand=True)
@@ -705,6 +768,8 @@ class Workbench:
     def switch_mode(self,kind):
         if self.state['busy']:return
         self.values['kind'].set(kind);self.form_title.configure(text=MODES[kind][0]);self.description.configure(text=MODES[kind][1])
+        if hasattr(self,'breadcrumb'):self.breadcrumb.configure(text=f'设计空间  /  {MODES[kind][0]}')
+        if hasattr(self,'composer_mode_chip'):self.composer_mode_chip.configure(text=f'● {MODES[kind][0]}')
         self.part_selector.grid_remove() if kind=='ql5050px' else self.part_selector.grid()
         if kind!='ql5050px':self.part_selector.set({'sheet':'钣金零件','roller':'滚筒零件','turned':'车削零件','parametric':'目标包络'}[kind])
         active='sheet' if kind in {'roller','turned'} else kind
@@ -921,6 +986,7 @@ class Workbench:
                 self.workspace_store.archive()
             except Exception as exc:self.status.set('对话归档失败，已保留当前对话');return
         self.ai_cancel.set();self.ai_generation+=1;self.ai_busy=False
+        self._stop_thinking_animation()
         if self.ai_session is not None:
             from ai_assistant import AssistantSession
             self.ai_session=AssistantSession(self.ai_session.config)
@@ -962,16 +1028,18 @@ class Workbench:
 
     def add_message(self,title,body,*,request=None,overview_source=None,next_task=None):
         self.welcome.pack_forget()
-        # 我的消息靠右、浅墨绿底；助手与结果靠左、白底；正文行宽封顶，宽窗口下也不会一行过长。
         mine=title=='你'
         background=ACCENT_SOFT if mine else SURFACE
-        card=self.tk.Frame(self.conversation,bg=background,padx=20,pady=16,highlightbackground=LINE,highlightthickness=1)
-        card.pack(anchor='e' if mine else 'w',pady=(0,12));self.chat_cards.append(card)
-        self.label(card,title,size=10,bold=True,color=ACCENT,bg=background).pack(anchor='w',pady=(0,8))
+        card=self.tk.Frame(self.conversation,bg=background,padx=22,pady=16,highlightbackground=LINE_STRONG if mine else LINE,highlightthickness=1)
+        card.pack(anchor='e' if mine else 'w',pady=(0,14),padx=(60,6) if mine else (6,60));self.chat_cards.append(card)
+        icon = '👤 ' if mine else ('✦ ' if title in {'设计助手','AI 回复未完成'} else ('✓ ' if '完成' in title else ('⏳ ' if '待审核' in title else '📋 ')))
+        display_title = title if title.startswith(('👤','✦','✓','⏳','⚠️','📋')) else (icon + title)
+        title_label=self.label(card,display_title,size=10,bold=True,color=ACCENT,bg=background)
+        title_label.pack(anchor='w',pady=(0,6))
         width=self._bubble_wrap(self.feed_canvas.winfo_width())
-        body_label=self.label(card,body,size=11,bg=background,justify='left',anchor='w',wraplength=width)
-        body_label.pack(anchor='w',fill='x')
-        for widget in (card,body_label):
+        body_label=self.label(card,body,size=10,bg=background,justify='left',anchor='w',wraplength=width,cursor='xterm')
+        body_label.pack(anchor='w',fill='x',pady=(2,0))
+        for widget in (card,body_label,title_label):
             for sequence in ('<Button-3>','<Button-2>'):widget.bind(sequence,lambda event,text=body:self._copy_menu(event,text))
         if request is not None:
             if request.get('parsed',{}).get('part_kind')=='roller':
@@ -980,7 +1048,9 @@ class Workbench:
         if overview_source:self.button(card,'查看这张图的概览',lambda:self.open_dxf_overview(overview_source)).pack(anchor='w',pady=(12,0))
         if next_task:self.button(card,'填写建模参数',lambda:self.prepare_model_settings(*next_task),primary=True).pack(anchor='w',pady=(8,0))
         self.root.update_idletasks();self.feed_canvas.yview_moveto(1)
-        if body!='正在思考，请稍候…':
+        if body=='正在思考，请稍候…':
+            self._ai_pending_label=body_label
+        else:
             self.saved_messages.append({'title':title,'body':body});self._save_workspace()
         return card
 
@@ -1103,7 +1173,7 @@ class Workbench:
                  'operator_confirmed':bool(self.confirmed.get()),
                  'recent_results':[{'kind':x.get('kind'),'status':x.get('status')} for x in self.running_rows[-5:] if isinstance(x,dict)]}
         self.ai_last_submitted=text
-        self.ai_busy=True;self.add_message('你',text);self.ai_pending_card=self.add_message('设计助手','正在思考，请稍候…');self.status.set('正在请求模型服务…')
+        self.ai_busy=True;self.add_message('你',text);self.ai_pending_card=self.add_message('设计助手','正在思考，请稍候…');self._start_thinking_animation();self.status.set('正在请求模型服务…')
         self.composer.delete('1.0','end');self._composer_blur();self._sync_buttons()
         def worker():
             from ai_assistant import AssistantError,AssistantSession
@@ -1132,6 +1202,7 @@ class Workbench:
                 if active is not None and error is None:
                     self.ai_session=active;self.ai_status.set('Magpie · '+active.config.model if active.config.is_local() else '在线模型 · '+active.config.model)
                 self.ai_busy=False
+                self._stop_thinking_animation()
                 if self.ai_pending_card is not None:
                     self.ai_pending_card.destroy()
                     if self.ai_pending_card in self.chat_cards:self.chat_cards.remove(self.ai_pending_card)
@@ -1521,6 +1592,7 @@ class Workbench:
             self.stop.set();messagebox.showinfo('等待当前任务结束','已停止后续排队。请等待当前任务结束再关闭，不会强制结束 CAD 进程。',parent=self.root)
         else:
             self._save_workspace()
+            self._stop_thinking_animation()
             self.ai_cancel.set();self.ai_generation+=1
             self.root.after_cancel(self.poll_id);self.root.destroy()
 
