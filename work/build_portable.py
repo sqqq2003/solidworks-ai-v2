@@ -41,6 +41,8 @@ def build(output):
     if subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=repo).strip():
         raise ValueError('commit tracked source changes before portable packaging')
     revision=subprocess.check_output(['git','rev-parse','HEAD'],cwd=repo).decode().strip()
+    from prepare_test_handoff import committed_sources
+    revision,sources=committed_sources(repo,revision)
     output=Path(output).resolve();output.mkdir(parents=True,exist_ok=False)
     runtime=output/'runtime';runtime.mkdir();app=output/'app';app.mkdir()
     ignored=shutil.ignore_patterns('__pycache__','*.pyc','test','tests','idlelib','ensurepip','site-packages')
@@ -78,9 +80,8 @@ for _path in (_root/'DLLs',_root/'Lib/site-packages/pywin32_system32'):
 os.environ['TCL_LIBRARY']=str(_root/'Library/lib/tcl9.0')
 os.environ['TK_LIBRARY']=str(_root/'Library/lib/tk9.0')
 ''',encoding='utf-8')
-    from prepare_test_handoff import collect
-    for relative in collect(repo):
-        target=app/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(repo/relative,target)
+    for relative,data in sources.items():
+        target=app/relative;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(data)
     examples=app/'examples';examples.mkdir(exist_ok=True)
     import ezdxf
     document=ezdxf.new();document.units=4

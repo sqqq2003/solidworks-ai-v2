@@ -70,18 +70,6 @@ def theme_color_map(old,new):
     for key,value in a.items():mapping.setdefault(value,b[key])
     return mapping
 
-def _rgb(color):
-    color=str(color).lstrip('#')
-    if len(color)!=6:return None
-    try:return tuple(int(color[i:i+2],16) for i in (0,2,4))
-    except ValueError:return None
-
-def mix(color,other,amount):
-    """把两种颜色按比例混合，用于 disabled 态的降对比处理。"""
-    a,b=_rgb(color),_rgb(other)
-    if not a or not b:return color
-    return '#%02X%02X%02X'%tuple(round(x+(y-x)*amount) for x,y in zip(a,b))
-
 def _round_rect_points(x1,y1,x2,y2,radius):
     """用离散圆弧点拼一个精确的圆角矩形；单个 polygon，四角无接缝。"""
     r=max(0,min(radius,(x2-x1)/2,(y2-y1)/2))
@@ -143,12 +131,12 @@ class PillButton(_tk.Button):
         width,height=surface.winfo_width(),surface.winfo_height()
         if width<2 or height<2:return
         state=str(self.cget('state'))
-        fill=str(self.cget('bg'))
-        ink=str(self.cget('disabledforeground') if state=='disabled' else self.cget('fg'))
         if state=='disabled':
-            try:fill=mix(fill,surface.cget('bg'),0.55)
-            except Exception:pass
-        border=str(self._sw_border or fill)
+            # 统一用第三级灰阶底 + 二级文字色；两套主题下都不抢焦点，文字仍清晰可读。
+            fill,ink=SURFACE3,INK2
+        else:
+            fill=str(self.cget('bg'));ink=str(self.cget('fg'))
+        border=fill if state=='disabled' else str(self._sw_border or fill)
         radius=self._sw_radius
         if radius is None:radius=height/2 if height<=56 else 14
         surface.delete('all')
@@ -254,10 +242,15 @@ class Workbench:
     def _apply_ttk_styles(self):
         """ttk 的样式存在 Tcl 里，不随 Python 常量变化；主题切换必须重配。"""
         style=self.style
-        style.configure('.',font=(self.family,10),background=SURFACE,foreground=INK)
-        style.configure('TEntry',fieldbackground=SURFACE,bordercolor=LINE_STRONG,lightcolor=LINE,darkcolor=LINE,padding=(12,10))
+        # clam 的根样式自带一套浅色 3D 边框默认值；不覆盖会让深色下的下拉框出现刺眼白边。
+        style.configure('.',font=(self.family,10),background=SURFACE,foreground=INK,
+                        lightcolor=LINE,darkcolor=LINE,bordercolor=LINE_STRONG,troughcolor=BG,
+                        selectbackground=ACCENT_SOFT,selectforeground=INK,insertcolor=INK)
+        style.configure('TEntry',fieldbackground=SURFACE,background=SURFACE,bordercolor=LINE_STRONG,
+                        lightcolor=LINE,darkcolor=LINE,padding=(12,10))
         style.map('TEntry',bordercolor=[('focus',ACCENT)],fieldbackground=[('disabled',SURFACE2)])
-        style.configure('TCombobox',fieldbackground=SURFACE,background=SURFACE,bordercolor=LINE_STRONG,padding=(12,9),arrowsize=12)
+        style.configure('TCombobox',fieldbackground=SURFACE,background=SURFACE,bordercolor=LINE_STRONG,
+                        lightcolor=LINE,darkcolor=LINE,arrowcolor=INK2,padding=(12,9),arrowsize=12)
         style.map('TCombobox',fieldbackground=[('readonly',SURFACE)],selectbackground=[('readonly',SURFACE)],selectforeground=[('readonly',INK)],bordercolor=[('focus',ACCENT)])
         style.configure('TCheckbutton',background=SURFACE,foreground=INK2,padding=5)
         style.map('TCheckbutton',background=[('active',SURFACE)],foreground=[('active',INK)])
@@ -303,6 +296,21 @@ class Workbench:
                 if isinstance(border,str) and border in mapping:widget._sw_border=mapping[border]
                 widget._schedule_redraw()
 
+    def _fix_primary_ink(self):
+        """浅色下 BTN_INK 与 SURFACE 同为纯白，色值反查会把主按钮文字当成底色。
+        切到深色后按 token 精确纠正，保证白色 pill 上仍是近黑文字。"""
+        if BTN_INK==SURFACE:return
+        def walk(widget):
+            yield widget
+            for child in widget.winfo_children():
+                yield from walk(child)
+        for widget in walk(self.root):
+            if isinstance(widget,PillButton):
+                for option in ('foreground','activeforeground'):
+                    try:
+                        if str(widget.cget(option))==SURFACE:widget.configure(**{option:BTN_INK})
+                    except (self.tk.TclError,ValueError):pass
+
     def _sync_theme_button(self):
         if hasattr(self,'theme_button'):
             self.theme_button.configure(text='切换到浅色' if self.theme=='dark' else '切换到深色')
@@ -317,7 +325,7 @@ class Workbench:
         mapping=theme_color_map(self.theme,name)
         apply_theme(name);self.theme=name
         self._apply_option_defaults();self._apply_ttk_styles()
-        self._retint(mapping)
+        self._retint(mapping);self._fix_primary_ink()
         if hasattr(self,'table'):
             self.table.tag_configure('failed',foreground=DANGER);self.table.tag_configure('review',foreground=WARN)
         self._sync_theme_button();remember_theme(name)
@@ -441,6 +449,7 @@ class Workbench:
         self.theme_button=self.button(bar,'切换到深色',self.toggle_theme)
         self.theme_button.configure(padx=12,pady=6)
         self.theme_button.pack(side='right',padx=(8,0))
+        self.button(bar,'历史对话',self.open_chat_history).pack(side='right',padx=6)
         self.settings_button=self.button(bar,'任务参数',self.toggle_settings);self.settings_button.pack(side='right')
         self.queue_button=self.button(bar,'任务队列',self.show_queue);self.queue_button.pack(side='right',padx=8)
         context_group=tk.Frame(bar,bg=WHITE);context_group.pack(side='left',fill='x',expand=True)
@@ -848,6 +857,11 @@ class Workbench:
 
     def new_task(self):
         if self.state['busy']:return
+        if self.workspace_store is not None:
+            try:
+                if not self._save_workspace():return
+                self.workspace_store.archive()
+            except Exception as exc:self.status.set('对话归档失败，已保留当前对话');return
         self.ai_cancel.set();self.ai_generation+=1;self.ai_busy=False
         if self.ai_session is not None:
             from ai_assistant import AssistantSession
@@ -1023,7 +1037,8 @@ class Workbench:
         selected_drawing=self.values['source'].get().strip()
         context={'kind':self.values['kind'].get(),'action':self.action.get(),'selected_file':Path(selected_drawing).name if selected_drawing else '',
                  'parameters':{k:self.values[k].get() for k in ('length','width','height','thickness','radius','angle','k_factor') if self.values[k].get().strip()},
-                 'operator_confirmed':bool(self.confirmed.get())}
+                 'operator_confirmed':bool(self.confirmed.get()),
+                 'recent_results':[{'kind':x.get('kind'),'status':x.get('status')} for x in self.running_rows[-5:] if isinstance(x,dict)]}
         self.ai_last_submitted=text
         self.ai_busy=True;self.add_message('你',text);self.ai_pending_card=self.add_message('设计助手','正在思考，请稍候…');self.status.set('正在请求模型服务…')
         self.composer.delete('1.0','end');self._composer_blur();self._sync_buttons()
@@ -1037,7 +1052,10 @@ class Workbench:
                     active.history=list(self.restored_history)
                 active.selected_drawing=selected_drawing
                 active.workbench_context=context
-                self.ai_events.put((token,active.chat(text,cancel=cancel),None,active))
+                report=active.chat(text,cancel=cancel)
+                from ai_assistant.magpie import selection_note
+                report['connection_note']=selection_note(active.config) if hasattr(active.config,'normalized_base') else ''
+                self.ai_events.put((token,report,None,active))
             except AssistantError as exc:self.ai_events.put((token,None,str(exc),None))
             except Exception:self.ai_events.put((token,None,'AI 回复未完成，请检查 Magpie 是否已启动并配置可用模型。',None))
         threading.Thread(target=worker,daemon=True).start()
@@ -1062,6 +1080,8 @@ class Workbench:
                         self.composer.configure(fg=INK);self.placeholder_visible=False
                     self.status.set('回复未完成 · 检查连接后可重新发送')
                 else:
+                    if report.get('connection_note') and report['connection_note']!=getattr(self,'last_connection_note',''):
+                        self.last_connection_note=report['connection_note'];self.add_message('模型连接',report['connection_note'])
                     self.add_message('设计助手',report['text'])
                     for request in report.get('review_requests',[]):
                         self.last_request=request;self.add_message('可保存的审核请求','请核对目标尺寸与保护接口，保存请求不会执行模型修改。',request=request)
@@ -1383,6 +1403,26 @@ class Workbench:
         from delivery_panel import open_delivery
         open_delivery(self.root)
 
+    def open_chat_history(self):
+        from tkinter import messagebox
+        if self.workspace_store is None:return
+        try:rows=self.workspace_store.conversations()
+        except Exception:messagebox.showerror('历史对话','历史数据库暂不可读，记录已保留。',parent=self.root);return
+        win=self.tk.Toplevel(self.root);win.title('历史对话');win.geometry('650x420')
+        listing=self.tk.Listbox(win,font=(self.family,11));listing.pack(fill='both',expand=True,padx=16,pady=16)
+        for row in rows:listing.insert('end',row['saved_at']+'  '+row['title'])
+        def restore():
+            if self.state['busy'] or self.ai_busy:messagebox.showinfo('任务进行中','请等待当前任务结束后切换对话。',parent=win);return
+            chosen=listing.curselection()
+            if not chosen:return
+            store=self.workspace_store
+            try:
+                if not self._save_workspace():return
+                store.archive()
+            except Exception:messagebox.showerror('切换失败','无法归档当前对话，记录已保留。',parent=win);return
+            self.restore_workspace(store,rows[chosen[0]]['id']);self._save_workspace();win.destroy()
+        self.button(win,'打开所选对话',restore,primary=True).pack(pady=(0,16))
+
     def _save_workspace(self):
         if self.workspace_store is None:return
         try:
@@ -1390,17 +1430,22 @@ class Workbench:
                 'values':{k:v.get() for k,v in self.values.items()},
                 'history':self.ai_session.history if self.ai_session else self.restored_history,
                 'draft':'' if self.placeholder_visible else self.composer.get('1.0','end').strip()})
-        except Exception as exc:self.journal.record('workspace_save_failed',error_type=type(exc).__name__)
+            return True
+        except Exception as exc:
+            self.journal.record('workspace_save_failed',error_type=type(exc).__name__);self.status.set('记录暂未保存，请保留当前窗口并检查日志');return False
 
-    def restore_workspace(self,store):
+    def restore_workspace(self,store,session_id=None):
         self.workspace_store=None
         try:
-            state=store.load()
+            state=store.load(session_id)
+            for card in self.chat_cards:card.destroy()
+            self.chat_cards=[];self.saved_messages=[];self.last_request=None
             for key,value in state.get('values',{}).items():
                 if key in self.values and isinstance(value,str):self.values[key].set(value)
             self.confirmed.set(False)
             for row in state.get('messages',[]):self.add_message(row['title'],row['body'])
             self.restored_history=state.get('history',[])
+            if self.ai_session:self.ai_session.history=list(self.restored_history)
             if state.get('draft'):
                 self.composer.delete('1.0','end');self.composer.insert('1.0',state['draft']);self.placeholder_visible=False;self.composer.configure(fg=INK)
             if state:self.status.set('已恢复对话与任务草稿 · 请重新核对参数后执行')
@@ -1432,6 +1477,9 @@ def run(initial_config=None):
             from ai_assistant import AssistantSession
             view.ai_session=AssistantSession(initial_config);view.ai_session.history=list(view.restored_history)
             view.ai_status.set('Magpie · '+initial_config.model)
+        def autosave():
+            view._save_workspace();root.after(3000,autosave)
+        root.after(3000,autosave)
         last_signal=None
         def focus_request():
             nonlocal last_signal

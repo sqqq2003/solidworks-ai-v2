@@ -9,6 +9,11 @@ import urllib.error
 from .client import AIConfig, AssistantError, NoRedirect
 
 
+_SELECTION_NOTES={}
+
+def selection_note(config):
+    return _SELECTION_NOTES.get((config.normalized_base(),config.model),'')
+
 def read_magpie_config(path=None, *, model=None):
     path=Path(path) if path else Path.home()/'.codex/config.toml'
     try:
@@ -28,7 +33,7 @@ def read_magpie_config(path=None, *, model=None):
         raise AssistantError('未找到有效的本机 Magpie 配置，请先在 Magpie 中开启本地服务。') from None
 
 
-def available_models(config, *, opener=None):
+def model_catalog(config, *, opener=None):
     if not config.is_local():raise AssistantError('Magpie 模型发现只接受本机回环服务。')
     headers={}
     if config.api_key:headers['Authorization']='Bearer '+config.api_key
@@ -43,14 +48,30 @@ def available_models(config, *, opener=None):
         if not isinstance(rows,list):raise ValueError()
         models=[r['id'] for r in rows if isinstance(r,dict) and isinstance(r.get('id'),str) and 0<len(r['id'])<=200]
         if not models:raise ValueError()
-        return tuple(dict.fromkeys(models))
+        return tuple(r for r in rows if isinstance(r,dict) and r.get('id') in models)
     except (OSError,ValueError,TypeError,KeyError,urllib.error.URLError):
         raise AssistantError('无法读取 Magpie 模型列表，请检查本机服务、认证和代理路由。') from None
 
 
+def available_models(config, *, opener=None):
+    return tuple(dict.fromkeys(row['id'] for row in model_catalog(config,opener=opener)))
+
+def free_text_model(row):
+    # Only explicit zero input/output pricing, never infer free from names.
+    from decimal import Decimal,InvalidOperation
+    pricing=row.get('pricing');modalities=row.get('modalities',{})
+    outputs=modalities.get('output',[]) if isinstance(modalities,dict) else modalities
+    if not isinstance(outputs,list) or not outputs or any(output!='text' for output in outputs):return False
+    if not isinstance(pricing,dict):return False
+    try:return all(Decimal(str(pricing[k])).is_finite() and Decimal(str(pricing[k]))==0 for k in ('prompt','completion'))
+    except (KeyError,InvalidOperation,TypeError,ValueError):return False
+
+
 def load_magpie_config(path=None, *, model=None, opener=None):
     config=read_magpie_config(path,model=model)
-    models=available_models(config,opener=opener)
+    rows=model_catalog(config,opener=opener);models=tuple(dict.fromkeys(row['id'] for row in rows))
+    free=tuple(row['id'] for row in rows if free_text_model(row))
     if model and model not in models:raise AssistantError('指定模型不在 Magpie 当前可用列表中。')
-    selected=config.model if config.model in models else next((m for m in ('auto/glm-5.3-flash','auto/glm-5.2') if m in models),models[0])
+    selected=(model if model else (free[0] if free else (config.model if config.model in models else next((m for m in ('auto/glm-5.3-flash','auto/glm-5.2') if m in models),models[0]))))
+    _SELECTION_NOTES[(config.normalized_base(),selected)]=('当前模型由 Magpie 标价为零，实际额度以渠道为准。' if selected in free else '当前模型未确认免费，费用与额度请在 Magpie 核对。')
     return replace(config,model=selected)

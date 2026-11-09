@@ -1,5 +1,6 @@
 """Build a checksummed source-only project test package; no customer CAD/secrets."""
 import argparse
+import io
 import hashlib
 import json
 from pathlib import Path
@@ -57,24 +58,51 @@ def collect(root, source_index=None):
     return result
 
 
-def build_package(root, output, revision, *, source_index=None):
+def committed_sources(root, revision):
+    """Read allowlisted regular files from one immutable Git commit, not disk."""
+    root=Path(root).resolve()
+    revision=subprocess.check_output(['git','rev-parse','--verify',revision+'^{commit}'],cwd=root).decode().strip()
+    tree=subprocess.check_output(['git','ls-tree','-rz','--full-tree',revision],cwd=root)
+    names=[]
+    for entry in tree.split(b'\0'):
+        if not entry:continue
+        metadata,raw_name=entry.split(b'\t',1)
+        mode,kind,_=metadata.decode().split();name=raw_name.decode('utf-8');path=Path(name)
+        if (not allowed_source(path) or any(part.startswith('.env') or any(word in part.casefold() for word in ('secret','credential','private_key')) for part in path.parts)):continue
+        if path.is_absolute() or '..' in path.parts or '\\' in name:raise ValueError('unsafe committed path')
+        if kind!='blob' or mode not in ('100644','100755'):raise ValueError('non-regular committed source refused: '+name)
+        names.append(name)
+    if not names:raise ValueError('no committed source files')
+    raw=subprocess.check_output(['git','archive','--format=zip',revision,'--',*names],cwd=root)
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        files={name:archive.read(name) for name in names}
+    return revision,files
+
+
+def build_package(root, output, revision, *, source_index=None, committed=False):
     root, output = Path(root).resolve(), Path(output).resolve()
     if output.suffix.lower() != '.zip':
         output = output.with_name(output.name + '.zip')
     if output.exists():
         raise FileExistsError('test package already exists; use a new path')
-    files = collect(root, source_index) if source_index is not None else collect(root)
-    dirty = False if source_index is not None else bool(subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=root).strip())
+    if committed:
+        if source_index is not None:raise ValueError('choose committed revision or source index')
+        revision,payloads=committed_sources(root,revision)
+        files=[Path(name) for name in payloads]
+    else:
+        files = collect(root, source_index) if source_index is not None else collect(root)
+        payloads={p.as_posix():(root/p).read_bytes() for p in files}
+    dirty = False if committed or source_index is not None else bool(subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=root).strip())
     manifest = {'schema_version':1,'revision':revision,'scope':'whole_project_source_only',
         'tracked_workspace_dirty':dirty,'untracked_files_included':False,
-        'collection_policy':'pinned_git_blob_source_index' if source_index is not None else 'tracked_source_allowlist_v2',
+        'collection_policy':'immutable_git_commit' if committed else ('pinned_git_blob_source_index' if source_index is not None else 'tracked_source_allowlist_v2'),
         'sw_live_acceptance':'pending','excluded':['customer CAD','credentials','git history','results/windows'],
-        'files':{p.as_posix():hashlib.sha256((root/p).read_bytes()).hexdigest() for p in files}}
+        'files':{name:hashlib.sha256(data).hexdigest() for name,data in payloads.items()}}
     output.parent.mkdir(parents=True,exist_ok=True)
     # Exclusive create: never overwrite a tester's previous bundle.
     with zipfile.ZipFile(output,'x',zipfile.ZIP_DEFLATED) as bundle:
         for path in files:
-            bundle.write(root/path,path.as_posix())
+            bundle.writestr(path.as_posix(),payloads[path.as_posix()])
         # Do not attach stale test statistics to a changed source snapshot.
         manifest['test_status'] = 'not_attached_requires_matching_source_revision'
         bundle.writestr('HANDOFF.json',json.dumps(manifest,indent=2,ensure_ascii=False)+'\n')
@@ -106,8 +134,9 @@ def main():
     p.add_argument('--out', type=Path, required=True, metavar='ZIP_PATH',
                    help='output ZIP archive path (not a directory); .zip is appended if missing')
     p.add_argument('--revision',required=True)
+    p.add_argument('--committed',action='store_true',help='package exact Git commit bytes; ignore later working-tree edits')
     args = p.parse_args()
-    print(json.dumps(build_package(ROOT,args.out,args.revision),indent=2))
+    print(json.dumps(build_package(ROOT,args.out,args.revision,committed=args.committed),indent=2))
 
 
 if __name__ == '__main__':

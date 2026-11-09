@@ -27,15 +27,30 @@ class WorkspaceStore:
         with sqlite3.connect(self.path,timeout=3) as db:
             db.execute('CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
             db.execute('INSERT OR REPLACE INTO workspace VALUES(1,?)',(raw,))
-    def load(self):
+    def load(self,session_id=None):
         if not self.path.exists():return {}
         with sqlite3.connect(self.path,timeout=3) as db:
             db.execute('CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
-            row=db.execute('SELECT payload FROM workspace WHERE id=1').fetchone()
+            if session_id is None:row=db.execute('SELECT payload FROM workspace WHERE id=1').fetchone()
+            else:row=db.execute('SELECT payload FROM conversations WHERE id=?',(session_id,)).fetchone()
         if not row:return {}
         state=json.loads(row[0])
         if not isinstance(state,dict):raise ValueError('invalid saved workspace')
         return state
+
+    def archive(self):
+        with sqlite3.connect(self.path,timeout=3) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS conversations (id INTEGER PRIMARY KEY, saved_at TEXT NOT NULL, payload TEXT NOT NULL)')
+            db.execute('CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)')
+            row=db.execute('SELECT payload FROM workspace WHERE id=1').fetchone()
+            if row and json.loads(row[0]).get('messages'):
+                previous=db.execute('SELECT payload FROM conversations ORDER BY id DESC LIMIT 1').fetchone()
+                if not previous or previous[0]!=row[0]:db.execute("INSERT INTO conversations(saved_at,payload) VALUES(datetime('now','localtime'),?)",(row[0],))
+    def conversations(self):
+        if not self.path.exists():return []
+        with sqlite3.connect(self.path,timeout=3) as db:
+            db.execute('CREATE TABLE IF NOT EXISTS conversations (id INTEGER PRIMARY KEY, saved_at TEXT NOT NULL, payload TEXT NOT NULL)')
+            return [{'id':row[0],'saved_at':row[1],'title':next((m['body'][:50] for m in json.loads(row[2]).get('messages',[]) if m.get('title')=='你'),'设计对话')} for row in db.execute('SELECT id,saved_at,payload FROM conversations ORDER BY id DESC LIMIT 100')]
 
 class DesktopInstance:
     def __init__(self,folder=None):
