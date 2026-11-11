@@ -210,7 +210,7 @@ def run_trial(request):
                     tag=case['sheet']+'-1-'+str(case['denominator']);cell={'tag':tag,'status':'running'};report['cells'].append(cell);checkpoint()
                     task=trial_task(case,request['templates'][case['sheet']],config,request['bom_template'],model_kind=model_kind)
                     if details is not None:
-                        task.update(drawing_details=details,correlate_model_dimensions_pdf=correlate_pdf)
+                        task.update(drawing_details=details,correlate_model_dimensions_pdf=correlate_pdf,view_gap_mm=30)
                     if import_dimensions:task.update(import_model_dimensions=True,required_model_dimensions=request['required_model_dimensions'],
                         deduplicate_model_dimensions=deduplicate,dimension_view_preferences=preferences,
                         correlate_model_dimensions_pdf=correlate_pdf)
