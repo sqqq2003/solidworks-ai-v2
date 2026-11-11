@@ -187,6 +187,8 @@ def build_command(job: dict, *, root=ROOT):
         raise ValueError('source must be an existing DWG/DXF file')
     cmd = [sys.executable,'-X','utf8',str(Path(root)/'src/sw_tool_cli.py'),
            '--mode',kind,'--input',str(source)]
+    if job.get('flat_only') and (kind!='sheet' or action=='batch'):
+        raise ValueError('flat-only applies to a single sheet contour')
     if action == 'batch':
         # 一键批量导出：串行导出整张图的全部钣金外轮廓到新目录。
         if kind != 'sheet':
@@ -237,12 +239,18 @@ def build_command(job: dict, *, root=ROOT):
             raise ValueError('DWG conversion requires an installed SLDWORKS.exe, or clear the path to use LibreDWG/DXF')
         cmd.extend(['--sw-exe',str(executable)])
     if kind == 'sheet' and action != 'analyze':
-        for key in ('thickness','radius','angle'):
+        flat_only=job.get('flat_only',False)
+        if type(flat_only) is not bool:raise ValueError('flat_only must be boolean')
+        for key in (('thickness',) if flat_only else ('thickness','radius','angle')):
             cmd.extend(['--'+key,number(job.get(key),key)])
-        k = job.get('k_factor')
-        if type(k) not in (int,float) or not math.isfinite(k) or not 0 <= k <= 1:
-            raise ValueError('explicit K factor from 0 to 1 required')
-        cmd.extend(['--k-factor',str(k)])
+        if flat_only:
+            cmd.append('--flat-only')
+            if job.get('flip'):raise ValueError('flat-only plate cannot specify a bend direction')
+        else:
+            k = job.get('k_factor')
+            if type(k) not in (int,float) or not math.isfinite(k) or not 0 <= k <= 1:
+                raise ValueError('explicit K factor from 0 to 1 required')
+            cmd.extend(['--k-factor',str(k)])
         if type(job.get('profile')) is not int or job['profile'] < 1:
             raise ValueError('sheet profile is one-based, positive integer')
         cmd.extend(['--profile',str(job['profile'])])

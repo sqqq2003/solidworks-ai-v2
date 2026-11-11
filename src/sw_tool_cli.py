@@ -71,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="启动此 SLDWORKS.exe 并验证新 PID 的独占任务会话")
     parser.add_argument("--k-factor", type=float, default=None,
                         help="钣金：显式 K 因子 0~1，创建时传入并要求原生读回一致")
+    parser.add_argument("--flat-only",action="store_true",help="已核对所选轮廓无折弯，仅需板厚；发现折弯线则拒绝")
     parser.add_argument("--flip", action="store_true", help="钣金：反向折弯")
     parser.add_argument(
         "--no-auto-bend",
@@ -100,8 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def validate_sheet_generation_parameters(args: argparse.Namespace) -> bool:
-    missing = ['--' + name for name in ('thickness', 'radius', 'angle')
-               if getattr(args, name) is None]
+    required=('thickness',) if getattr(args,'flat_only',False) else ('thickness','radius','angle')
+    missing = ['--' + name for name in required if getattr(args, name) is None]
     if missing:
         emit('error', message='生成钣金必须显式填写板厚、折弯半径和角度；缺少 '
              + ', '.join(missing) + '。不再使用历史默认值；可先用 --plan-only 查看待确认项。',
@@ -189,10 +190,22 @@ def run_sheet(args: argparse.Namespace) -> int:
         hole_rule='圆孔孔径不变、孔心随外形缩放' if preserve_holes else '孔槽同步缩放'
         emit('progress',message=f'已按 {scale:g} 倍缩放所选轮廓；{hole_rule}；板厚不变，结果待复核。')
 
+    flat_only=bool(getattr(args,'flat_only',False))
+    flat_plan=None
+    if flat_only:
+        from sheet_metal_pipeline import build_plan
+        index=args.profile-1 if args.profile is not None else _largest_closed_profile_index(analysis)
+        flat_plan=build_plan(analysis,profile_index=index,thickness_mm=args.thickness,bends_confirmed=True)
+        if flat_plan['bend_indices']:
+            emit('error',message='所选轮廓存在折弯线，不能按无折弯平板生成。',cad_executed=False)
+            return 2
+        if flat_plan['pending']:
+            emit('plan',kind='sheet',plan=flat_plan,cad_executed=False)
+            return 3
     if args.plan_only:
         from sheet_metal_pipeline import build_plan
         index = args.profile - 1 if args.profile is not None else _largest_closed_profile_index(analysis)
-        plan = build_plan(analysis, profile_index=index, thickness_mm=args.thickness,
+        plan = flat_plan or build_plan(analysis, profile_index=index, thickness_mm=args.thickness,
             radius_mm=args.radius, angle_degrees=args.angle, k_factor=args.k_factor,
             flip_direction=args.flip, bends_confirmed=False)
         emit("plan",kind="sheet",plan=plan,cad_executed=False)
@@ -220,22 +233,23 @@ def run_sheet(args: argparse.Namespace) -> int:
     )
 
     allowance = None
-    if args.k_factor is not None:
+    if not flat_only and args.k_factor is not None:
         allowance, _ = resolve_bend_allowance_spec(
             thickness_mm=args.thickness, radius_mm=args.radius,
             angle_degrees=args.angle, mode="k_factor", k_factor=args.k_factor)
-    result = generate_sheet_metal_with_relief_retries(
+    generate=generate_sheet_metal if flat_only else generate_sheet_metal_with_relief_retries
+    result = generate(
         analysis,
         profile_index,
         bends,
         args.thickness,
-        args.radius,
-        args.angle,
+        args.thickness if flat_only else args.radius,
+        90.0 if flat_only else args.angle,
         args.out,
-        flip_direction=args.flip,
-        auto_bend=args.auto_bend,
+        flip_direction=False if flat_only else args.flip,
+        auto_bend=False if flat_only else args.auto_bend,
         bend_allowance=allowance,
-        cad_import=False if scale is not None else None,
+        cad_import=False if flat_only or scale is not None else None,
     )
     if allowance is not None and (
         not result.bend_allowance_verified
@@ -256,7 +270,10 @@ def run_sheet(args: argparse.Namespace) -> int:
         mechanical_acceptance="unverified",
         status="degraded" if result.auto_bend_abandoned else "passed",
         auto_bend_attempts=result.auto_bend_attempts,
-        requested_k_factor=args.k_factor,
+        flat_only=flat_only,
+        not_applicable=flat_plan['not_applicable'] if flat_only else [],
+        native_storage_only={'radius_mm':args.thickness,'angle_degrees':90.0,'source':'unused_base_flange_fields_not_manufacturing_parameters','k_factor_assigned':False} if flat_only else None,
+        requested_k_factor=None if flat_only else args.k_factor,
         k_factor_readback=result.k_factor_readback,
         bend_allowance_verified=result.bend_allowance_verified,
         relief_step_used=result.relief_step_used,
@@ -471,6 +488,9 @@ def run_turned(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.flat_only and (args.mode!='sheet' or args.batch):
+        emit('error',message='无折弯平板选项仅支持单个钣金轮廓；未执行 CAD。',cad_executed=False)
+        return 2
     if args.batch and (args.mode != 'sheet' or args.plan_only or args.analyze_only):
         emit('error', message='--batch 仅用于钣金生成，不能与 --plan-only 或 --analyze-only 同用；未执行 CAD。')
         return 2

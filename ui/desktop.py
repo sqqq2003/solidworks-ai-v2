@@ -234,7 +234,7 @@ class Workbench:
             'profile':'1','variant':'0','thickness':'','radius':'','angle':'','k_factor':'',
             'uniform_scale':'',
             'length':'1800','width':'900','height':'1500'}.items()}
-        self.confirmed=tk.BooleanVar();self.flip=tk.BooleanVar();self.inferred=tk.BooleanVar();self.preserve_circle_holes=tk.BooleanVar()
+        self.confirmed=tk.BooleanVar();self.flip=tk.BooleanVar();self.inferred=tk.BooleanVar();self.preserve_circle_holes=tk.BooleanVar();self.flat_only=tk.BooleanVar()
         self.native_open=False;self.advanced_open=False;self.detail_open=False
         self.report_text='';self.inputs=[];self.nav_buttons={};self.row_ids=[];self.parameter_entries={}
         self.running_rows=[];self.running_jobs=[];self.queue_running=False;self.last_request=None
@@ -278,6 +278,7 @@ class Workbench:
         for var in self.values.values():var.trace_add('write',self._invalidate)
         self.flip.trace_add('write',self._invalidate);self.inferred.trace_add('write',self._invalidate)
         self.preserve_circle_holes.trace_add('write',self._invalidate)
+        self.flat_only.trace_add('write',self._flat_mode_changed)
         self.action.trace_add('write',self._action_changed)
         self.status.trace_add('write',self._status_tone);self._status_tone()
         self.switch_mode('sheet')
@@ -716,6 +717,8 @@ class Workbench:
         self.sheet_frame=tk.Frame(self.form,bg=WHITE);self.sheet_frame.grid(row=5,column=0,sticky='ew',pady=(0,16))
         self.numeric_row(self.sheet_frame,[('thickness','板厚 · mm'),('radius','内半径 · mm'),('angle','折弯角度 · °'),('k_factor','K 因子'),('uniform_scale','等比例倍数（留空不变；孔同步缩放）')])
         ttk.Checkbutton(self.sheet_frame,text='圆孔孔径不变（孔心随外形缩放）',variable=self.preserve_circle_holes).grid(row=6,column=0,columnspan=2,sticky='w',pady=(8,0))
+        self.flat_check=ttk.Checkbutton(self.sheet_frame,text='平板，无折弯（后端将再次核对）',variable=self.flat_only)
+        self.flat_check.grid(row=7,column=0,columnspan=2,sticky='w',pady=(8,0));self.inputs.append((self.flat_check,'normal'))
         self.machine_frame=tk.Frame(self.form,bg=WHITE);self.machine_frame.grid(row=6,column=0,sticky='ew',pady=(0,16));self.machine_frame.columnconfigure(0,weight=1)
         model=ttk.Combobox(self.machine_frame,textvariable=self.values['machine'],values=('QL-5050PX','GT-ZX'),state='readonly',width=23)
         model.grid(row=0,column=0,sticky='ew',pady=(0,12));self.inputs.append((model,'readonly'))
@@ -781,6 +784,9 @@ class Workbench:
             entry=self.ttk.Entry(parent,textvariable=self.values[key],width=1)
             entry.grid(row=row*2+1,column=column,columnspan=span,sticky='ew',padx=(0,8));self.inputs.append((entry,'normal'))
             self.parameter_entries[key]=entry
+
+    def _flat_mode_changed(self,*_):
+        self._invalidate();self._sync_buttons()
 
     def _invalidate(self,*_):
         self.confirmed.set(False)
@@ -878,7 +884,7 @@ class Workbench:
         from tkinter import messagebox
         try:
             job=build_desktop_job({k:v.get() for k,v in self.values.items()},ACTIONS.get(self.action.get(),'plan'),
-                 confirmed=self.confirmed.get(),flip=self.flip.get(),allow_inferred=self.inferred.get(),preserve_circle_holes=self.preserve_circle_holes.get())
+                 confirmed=self.confirmed.get(),flip=self.flip.get(),allow_inferred=self.inferred.get(),preserve_circle_holes=self.preserve_circle_holes.get(),flat_only=self.flat_only.get() and self.values['kind'].get()=='sheet')
             if not self.state['jobs']:
                 for item in self.table.get_children():self.table.delete(item)
                 self.row_ids=[]
@@ -921,6 +927,10 @@ class Workbench:
         self.native_button.configure(state='disabled' if busy else 'normal')
         for button in self.nav_buttons.values():button.configure(state='disabled' if busy else 'normal')
         for widget,normal in self.inputs:widget.configure(state='disabled' if busy else normal)
+        flat=self.flat_only.get() and self.values['kind'].get()=='sheet'
+        for key in ('radius','angle','k_factor'):
+            self.parameter_entries[key].configure(state='disabled' if busy or flat else 'normal')
+        self.flip_check.configure(state='disabled' if busy or flat else 'normal')
 
     def start(self):
         if self.state['busy'] or not self.state['jobs']:return
@@ -1014,6 +1024,7 @@ class Workbench:
                 if not self._save_workspace():return
                 self.workspace_store.archive()
             except Exception as exc:self.status.set('对话归档失败，已保留当前对话');return
+        self.flat_only.set(False)
         self.ai_cancel.set();self.ai_generation+=1;self.ai_busy=False
         self._stop_thinking_animation()
         if self.ai_session is not None:
@@ -1599,6 +1610,7 @@ class Workbench:
 
     def restore_workspace(self,store,session_id=None):
         self.workspace_store=None
+        self.flat_only.set(False)
         try:
             state=store.load(session_id)
             for card in self.chat_cards:card.destroy()

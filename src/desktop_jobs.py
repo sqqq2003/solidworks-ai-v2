@@ -26,7 +26,8 @@ STATUS_LABELS = {'passed':'通过','failed':'失败','review_required':'待复�
     'unverified':'待验证','stopped':'已停止'}
 
 
-def build_desktop_job(values, action='plan', *, confirmed=False, flip=False, allow_inferred=False, preserve_circle_holes=False):
+def build_desktop_job(values, action='plan', *, confirmed=False, flip=False, allow_inferred=False, preserve_circle_holes=False, flat_only=False):
+    if type(flat_only) is not bool:raise ValueError('flat_only must be boolean')
     kind=values['kind']
     if kind not in MODES:raise ValueError('请选择有效的任务类型')
     if kind=='unified':
@@ -43,6 +44,8 @@ def build_desktop_job(values, action='plan', *, confirmed=False, flip=False, all
              'confirmed':confirmed,'flip':flip,'allow_inferred':allow_inferred}
         if kind=='sheet' and action!='analyze':
             labels={'thickness':'板厚','radius':'内半径','angle':'折弯角度','k_factor':'K 因子'}
+            if flat_only:
+                labels={'thickness':'板厚'};job['flat_only']=True;job['flip']=False
             for key,label in labels.items():
                 if not str(values[key]).strip():raise ValueError('请填写本次任务的'+label)
                 job[key]=float(values[key])
