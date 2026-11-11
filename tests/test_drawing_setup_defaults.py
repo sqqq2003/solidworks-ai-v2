@@ -4,10 +4,31 @@ import os
 from types import SimpleNamespace
 from unittest.mock import patch
 from pathlib import Path
-from drawing_setup import drawing_defaults,detect_drawing_resources
+from drawing_setup import drawing_defaults,detect_drawing_resources,load_drawing_details
+import hashlib,json
 
 
 class DrawingDefaultsTests(unittest.TestCase):
+    def test_detail_file_is_bound_to_model_before_cad_launch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);model=root/'plate.SLDPRT';model.write_bytes(b'offline fixture')
+            plan=root/'details.json'
+            details={'source_sha256':hashlib.sha256(model.read_bytes()).hexdigest(),
+                'dimensions':[{'id':'width','view':'front','kind':'horizontal','offset_mm':[0,20],
+                    'expected_mm':60,'source':'reviewed profile mm','references':[{'model_point_mm':[30,0,0]}]}]}
+            plan.write_text(json.dumps(details),encoding='utf-8-sig')
+            self.assertEqual(load_drawing_details(plan,model),details)
+            model.write_bytes(b'changed source')
+            with self.assertRaisesRegex(ValueError,'hash'):load_drawing_details(plan,model)
+
+    def test_invalid_detail_json_and_assembly_rejected_without_cad(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);model=root/'plate.SLDPRT';model.touch();plan=root/'details.json'
+            plan.write_text('broken JSON')
+            with self.assertRaisesRegex(ValueError,'JSON'):load_drawing_details(plan,model)
+            assembly=root/'machine.SLDASM';assembly.touch()
+            with self.assertRaises(ValueError):load_drawing_details(plan,assembly)
+
     def test_existing_context_assembly_and_executable_reuse_with_unique_outputs(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);assembly=root/'machine.SLDASM';assembly.touch()

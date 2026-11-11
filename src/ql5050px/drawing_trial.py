@@ -150,11 +150,17 @@ def run_trial(request):
     if type(deduplicate) is not bool or (deduplicate and not import_dimensions):
         raise ValueError('dimension deduplication requires explicit model dimension import')
     correlate_pdf=request.get('correlate_model_dimensions_pdf',False)
-    if type(correlate_pdf) is not bool or (correlate_pdf and not import_dimensions):
+    if type(correlate_pdf) is not bool or (correlate_pdf and not import_dimensions and not request.get('drawing_details')):
         raise ValueError('PDF dimension correlation requires explicit model dimension import')
     if not isinstance(preferences,dict) or any(key not in request.get('required_model_dimensions',[]) or value not in {'front','top','right'} for key,value in preferences.items()):
         raise ValueError('view preferences must refer to required model dimensions and named standard views')
     originals={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in models.rglob('*') if p.is_file() and not p.name.startswith('~$')}
+    details=request.get('drawing_details')
+    if details is not None:
+        from .drawing_details import validate_details
+        if assembly.suffix.lower()!='.sldprt':raise ValueError('explicit edge dimension pilot requires a standalone part')
+        validate_details(details,originals[str(assembly)])
+        if import_dimensions:raise ValueError('explicit edge dimensions and model import must use separate trials')
     report={'mode':'explicit_partial_model_test','manufacturing_approved':False,'status':'running','cells':[],
             'acceptance_state':'reviewing','delivery_accepted':False}
     created_output=False
@@ -203,12 +209,21 @@ def run_trial(request):
                 for case in request['cases']:
                     tag=case['sheet']+'-1-'+str(case['denominator']);cell={'tag':tag,'status':'running'};report['cells'].append(cell);checkpoint()
                     task=trial_task(case,request['templates'][case['sheet']],config,request['bom_template'],model_kind=model_kind)
+                    if details is not None:
+                        task.update(drawing_details=details,correlate_model_dimensions_pdf=correlate_pdf)
                     if import_dimensions:task.update(import_model_dimensions=True,required_model_dimensions=request['required_model_dimensions'],
                         deduplicate_model_dimensions=deduplicate,dimension_view_preferences=preferences,
                         correlate_model_dimensions_pdf=correlate_pdf)
                     try:
                         cell['drawing']=driver.export_manufacturing({'status':'ready_for_native','tasks':[task]},{'documents':{'machine':{'path':str(assembly),'configuration':config}}},root/tag)
                         cell['status']='pass_pending_visual'
+                        if details is not None:
+                            from drawing_review import DrawingEvidence
+                            detail_evidence=DrawingEvidence.load(cell['drawing']['results'][0]['drawing_evidence'])
+                            cell['title_block']=detail_evidence.data.get('title_block')
+                            cell['pdf_dimension_correlation']=detail_evidence.data.get('pdf_dimension_correlation')
+                            if (not detail_evidence.data['complete'] or cell['title_block'].get('pending_template_fields')):
+                                cell['status']='dimensions_pending'
                         if import_dimensions:
                             from drawing_review import DrawingEvidence
                             evidence=DrawingEvidence.load(cell['drawing']['results'][0]['drawing_evidence'])

@@ -74,6 +74,15 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
         from drawing_review import DrawingEvidence,atomic_json
         self.guard()
         if plan['status']!='ready_for_native':raise ValueError('drawing plan has pending engineering data')
+        for task in plan['tasks']:
+            if task.get('drawing_details') is not None:
+                from cad_checkpoint import digest_file
+                from .drawing_details import validate_details
+                path=assembly_receipt['documents'][task['node']]['path']
+                self.require_isolated_model(path)
+                if Path(path).suffix.lower()!='.sldprt' or task.get('import_model_dimensions'):
+                    raise ValueError('explicit edge details require a standalone part without model dimension import')
+                validate_details(task['drawing_details'],digest_file(path))
         folder=self.owned_path(destination);folder.mkdir(parents=True,exist_ok=False)
         atomic_json(folder/'drawing-index.json',{'schema_version':1,'pages':[
             {'task':task.get('id'),'evidence':f'evidence/drawing-{i+1:04d}.json'}
@@ -171,6 +180,14 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
                     _evidence.data['dimension_deduplication']=deduplicate_model_dimensions(
                         self,drawing,views,task.get('dimension_view_preferences'))
             layout_evidence=lock_view_layout(drawing,task,views)
+            if task.get('drawing_details'):
+                from .drawing_details import insert_dimensions,fill_title_block
+                details=task['drawing_details']
+                insert_dimensions(self,drawing,source_model,views,details.get('dimensions',[]),_evidence.data)
+                title=fill_title_block(drawing,details.get('title_block',{}))
+                _evidence.data['title_block']=title
+                _evidence.data['annotations'].extend(title['annotations'])
+                _evidence.data['requested']['annotation_count']+=len(details.get('dimensions',[]))+len(title['annotations'])
             if dimension_source is not None:
                 from .model_dimensions import collect_model_dimensions,dimension_coverage
                 imported=collect_model_dimensions(views)

@@ -30,6 +30,7 @@ def native_dimension_digest(data):
 def _number(text,kind):
     value=str(text).strip().replace('\u2212','-')
     if kind==1 and value.endswith('°'):value=value[:-1]
+    if kind==0 and value[:1] in {'R','Ø','⌀','Φ'}:value=value[1:]
     if not re.fullmatch(r'[+-]?\d+(?:[.,]\d+)?',value):return None
     result=float(value.replace(',','.'))
     return result if math.isfinite(result) else None
@@ -51,6 +52,7 @@ def extract_axis_aligned_words(page):
     """
     import pdfplumber
     groups={direction:[] for direction in ('ltr','rtl','btt','ttb')}
+    angled={}
     if len(page.chars)>200000:raise ValueError('PDF text exceeds the single-sheet glyph budget')
     for char in page.chars:
         matrix=char.get('matrix',())
@@ -59,7 +61,15 @@ def extract_axis_aligned_words(page):
         if length<=0:raise ValueError('PDF glyph writing direction unavailable')
         if abs(b)<=length*1e-6:direction='ltr' if a>0 else 'rtl'
         elif abs(a)<=length*1e-6:direction='btt' if b>0 else 'ttb'
-        else:raise ValueError('arbitrary-angle PDF text requires engineering review')
+        else:
+            # CAD diameter/radius leaders carry oblique labels. Order their
+            # glyphs by the actual baseline, never by reversed PDF digits.
+            c,d=matrix[2:4];other=math.hypot(c,d)
+            if other<=0 or abs(a*c+b*d)>length*other*1e-5:
+                raise ValueError('skewed PDF glyph axes require engineering review')
+            direction=(round(a/length,6),round(b/length,6),char.get('fontname'))
+            angled.setdefault(direction,[]).append(char)
+            continue
         groups[direction].append(char)
     result=[]
     for direction,chars in groups.items():
@@ -67,6 +77,29 @@ def extract_axis_aligned_words(page):
         line='ttb' if direction in ('ltr','rtl') else 'ltr'
         result.extend(pdfplumber.utils.extract_words(chars,use_text_flow=False,
             line_dir=line,char_dir=direction,line_dir_rotated=line,char_dir_rotated=direction))
+    for (ux,uy,_),chars in angled.items():
+        lines=[]
+        for char in chars:
+            e,f=char['matrix'][4:6];baseline=-e*uy+f*ux
+            matched=next((line for line in lines if abs(line[0]-baseline)<.2),None)
+            if matched is None:
+                matched=[baseline,[]];lines.append(matched)
+            matched[1].append((e*ux+f*uy,char))
+        for _,line in lines:
+            token=[];end=None
+            def flush():
+                if token:
+                    result.append({'text':''.join(g['text'] for g in token),
+                        'x0':min(g['x0'] for g in token),'x1':max(g['x1'] for g in token),
+                        'top':min(g['top'] for g in token),'bottom':max(g['bottom'] for g in token)})
+                    token.clear()
+            for start,char in sorted(line,key=lambda item:item[0]):
+                advance=float(char['adv'])*math.hypot(*char['matrix'][:2])
+                if not math.isfinite(advance) or advance<0:raise ValueError('invalid PDF glyph advance')
+                if char['text'].isspace():flush();end=None;continue
+                if end is not None and start-end>2:flush()
+                token.append(char);end=start+advance
+            flush()
     return result
 
 
@@ -150,7 +183,9 @@ def correlate_pdf_dimensions(path,data):
           'pdf_sha256':digest_file(path),'native_source_sha256':data.get('source',{}).get('sha256'),
           'native_dimensions_sha256':native_dimension_digest(data),'manufacturing_approved':False}
     from .model_dimensions import dimension_import_verified
-    if not dimension_import_verified(data):base['issues']=['native_dimension_evidence_incomplete'];return base
+    from .drawing_details import reference_dimensions_verified
+    if not (dimension_import_verified(data) or reference_dimensions_verified(data)):
+        base['issues']=['native_dimension_evidence_incomplete'];return base
     if path.stat().st_size>64*1024*1024:base['issues']=['pdf_too_large_for_single_sheet_pilot'];return base
     try:import pdfplumber
     except ImportError:base['issues']=['pdfplumber_backend_missing'];return base

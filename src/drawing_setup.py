@@ -7,6 +7,18 @@ import sys
 import uuid
 
 
+def load_drawing_details(path, model):
+    """A mismatched detail plan fails before launching the CAD worker."""
+    import hashlib
+    from ql5050px.drawing_details import validate_details
+    model=Path(model).resolve();path=Path(path).resolve()
+    if model.suffix.lower()!='.sldprt':raise ValueError('尺寸与标题栏方案目前只支持独立零件。')
+    if not path.is_file() or path.stat().st_size>256*1024:raise ValueError('请选择不超过 256 KB 的出图方案 JSON。')
+    try:details=json.loads(path.read_text(encoding='utf-8-sig'))
+    except (UnicodeError,json.JSONDecodeError) as error:raise ValueError('出图方案不是有效的 UTF-8 JSON。') from error
+    return validate_details(details,hashlib.sha256(model.read_bytes()).hexdigest())
+
+
 def drawing_defaults(stored=None,context=None,*,output_parent=None):
     """Reuse existing paths only; each launch always receives a fresh output."""
     stored=stored if isinstance(stored,dict) else {}
@@ -66,20 +78,23 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
     from user_settings import load_settings,save_settings
     stored=load_settings().get('drawing');stored=stored if isinstance(stored,dict) else {}
     defaults=drawing_defaults(stored,context)
-    root=Path(project_root);win=tk.Toplevel(parent);win.title('三视图 / BOM');win.geometry('760x510')
+    root=Path(project_root);win=tk.Toplevel(parent);win.title('三视图 / BOM');win.geometry('850x570')
     body=ttk.Frame(win,padding=22);body.pack(fill='both',expand=True)
     ttk.Label(body,text='从零件或总装工作副本生成测试图纸',font=('Microsoft YaHei UI',15)).pack(anchor='w',pady=(0,12))
     fields={key:tk.StringVar(value=defaults[key]) for key in ('assembly','models','output','sw_exe')}
-    labels={'models':'模型工作副本目录','assembly':'零件或总装文件','output':'新建输出目录','sw_exe':'SolidWorks 程序'}
+    fields['details_file']=tk.StringVar(value='')
+    labels={'models':'模型工作副本目录','assembly':'零件或总装文件','output':'新建输出目录','sw_exe':'SolidWorks 程序','details_file':'尺寸 / 标题栏方案（可选）'}
     form=ttk.Frame(body);form.pack(fill='x');form.columnconfigure(1,weight=1)
     def choose(key):
         if key in ('models','output'):
             value=filedialog.askdirectory(parent=win)
             if value and key=='output':value=str(Path(value)/('drawing-'+uuid.uuid4().hex[:8]))
+        elif key=='details_file':value=filedialog.askopenfilename(parent=win,filetypes=[('出图方案','*.json')])
         else:value=filedialog.askopenfilename(parent=win,filetypes=[('SolidWorks 模型','*.sldasm *.sldprt')] if key=='assembly' else [('SolidWorks','SLDWORKS.exe')])
         if value:
             fields[key].set(value)
-            if key=='assembly':fields['models'].set(str(Path(value).resolve().parent))
+            if key=='assembly':
+                fields['models'].set(str(Path(value).resolve().parent));fields['details_file'].set('')
     for row,key in enumerate(fields):
         ttk.Label(form,text=labels[key]).grid(row=row,column=0,sticky='w',pady=6)
         ttk.Entry(form,textvariable=fields[key]).grid(row=row,column=1,sticky='ew',padx=8)
@@ -93,16 +108,19 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
     def start():
         try:
             values={k:v.get().strip() for k,v in fields.items()}
-            if any(not v for v in values.values()):raise ValueError('请先选择模型、总装、输出目录和 SolidWorks。')
+            if any(not values[k] for k in ('assembly','models','output','sw_exe')):raise ValueError('请先选择模型、输出目录和 SolidWorks。')
             models=Path(values['models']).resolve();assembly=Path(values['assembly']).resolve();output=Path(values['output']).resolve()
             if not assembly.is_file() or not assembly.is_relative_to(models):raise ValueError('总装必须位于所选工作副本目录内。')
             if output.exists():raise ValueError('输出目录已存在，请选择一个新目录。')
             from src.ql5050px.drawing_trial import validate_trial_case
             case=validate_trial_case({'sheet':paper.get(),'denominator':int(ratio.get().split(':')[1])})
             templates,bom=detect_drawing_resources(values['sw_exe'],sheets=(paper.get(),))
+            details=load_drawing_details(values['details_file'],assembly) if values['details_file'] else None
             folder=root/'runtime/drawing-launches';folder.mkdir(parents=True,exist_ok=True);token=uuid.uuid4().hex
             request=folder/(token+'.json')
-            request.write_text(json.dumps(dict(models=str(models),assembly=str(assembly),output=str(output),sw_exe=values['sw_exe'],templates=templates,bom_template=bom,explicit_partial_model_test=True,cases=[case]),ensure_ascii=False,indent=2),encoding='utf-8')
+            payload=dict(models=str(models),assembly=str(assembly),output=str(output),sw_exe=values['sw_exe'],templates=templates,bom_template=bom,explicit_partial_model_test=True,cases=[case])
+            if details is not None:payload.update(drawing_details=details,correlate_model_dimensions_pdf=True)
+            request.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
             with (folder/(token+'.log')).open('x',encoding='utf-8') as stream:
                 subprocess.Popen([sys.executable,'-X','utf8',str(root/'drawing_trial_app.py'),'--request',str(request)],cwd=root,stdout=stream,stderr=subprocess.STDOUT)
             settings=load_settings();settings['drawing']={**values,'output_parent':str(output.parent),'sheet':paper.get(),'scale':ratio.get()}

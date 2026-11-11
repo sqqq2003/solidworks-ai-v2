@@ -60,6 +60,7 @@ def verify_annotation_evidence(drawing,expected):
         if not candidates:raise RuntimeError('saved drawing annotation missing: '+item['name'])
         matches=[]
         for annotation in candidates:
+            actual_dimension=None
             position=[float(v)*1000 for v in read_com_member(annotation,'GetPosition')]
             if (len(position)!=3 or not all(math.isfinite(v) for v in position) or
                     int(read_com_member(annotation,'GetType'))!=item['type'] or
@@ -70,11 +71,24 @@ def verify_annotation_evidence(drawing,expected):
             if item['kind']=='model_dimension':
                 from .model_dimensions import display_dimension_value,dimension_values_match
                 display=read_com_member(annotation,'GetSpecificAnnotation')
-                if not dimension_values_match(display_dimension_value(display),item['model_dimension']):continue
-            matches.append(position)
+                actual=display_dimension_value(display)
+                wanted=item['model_dimension']
+                if item.get('drawing_reference_dimension'):
+                    # SaveAs renames the drawing suffix, not RDn@view. Keep
+                    # both stable parameter identity and every value/state check.
+                    if actual['parameter']!=wanted['parameter']:continue
+                    wanted={**wanted,'full_name':actual['full_name']}
+                if not dimension_values_match(actual,wanted):continue
+                actual_dimension=actual
+            matches.append((position,actual_dimension))
         if not matches:raise RuntimeError('saved annotation type/position/text differs: '+item['name'])
         if len(matches)!=1:raise RuntimeError('ambiguous saved annotation identity: '+item['name'])
-        results.append({**item,'reopened':True,'position_mm':matches[0]})
+        result={**item,'reopened':True,'position_mm':matches[0][0]}
+        if item.get('drawing_reference_dimension'):
+            # Refresh the saved drawing identity for subsequent PDF evidence.
+            result['creation_model_dimension']=item['model_dimension']
+            result['model_dimension']=matches[0][1]
+        results.append(result)
     return results
 
 

@@ -96,7 +96,9 @@ class PDFGeometryBackendTests(unittest.TestCase):
         data=self.create_pdf(rotation=90)
         self.assertIn('rotated_or_offset_pdf_requires_review',correlate_pdf_dimensions(self.path,data)['issues'])
     def test_text_rotation_uses_glyph_direction_without_reversing_digits(self):
-        for matrix in ((0,1,-1,0),(-1,0,0,-1),(0,-1,1,0)):
+        angle=math.sqrt(.5)
+        for matrix in ((0,1,-1,0),(-1,0,0,-1),(0,-1,1,0),
+                       (angle,angle,-angle,angle),(angle,-angle,angle,angle)):
             with self.subTest(matrix=matrix):
                 data=self.create_pdf(text_matrix=matrix)
                 result=correlate_pdf_dimensions(self.path,data)

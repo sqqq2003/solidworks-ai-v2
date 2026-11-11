@@ -8,6 +8,7 @@ import platform
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'src')]
@@ -26,8 +27,12 @@ sw_session._WRITER_LOCK_FILE = Path(__import__('tempfile').gettempdir()) / ('a01
 output.mkdir(parents=True, exist_ok=True)
 suite = unittest.TestLoader().discover(str(ROOT / 'tests'))
 suite.addTests(unittest.TestLoader().discover(str(ROOT / 'work'), pattern='test_review_session_boundaries.py'))
-with (output / 'latest.log').open('w', encoding='utf-8') as log:
-    result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
+# A distinct mutex is insufficient: simulated legacy tasks also query the
+# default durable ledger. Never inspect or mutate the operator's live ledger.
+simulation_database = output / ('simulation-control-' + str(os.getpid()) + '.sqlite3')
+with patch('cad_receipts.default_database', return_value=simulation_database):
+    with (output / 'latest.log').open('w', encoding='utf-8') as log:
+        result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
 probe = subprocess.run([sys.executable, 'work/probe_writer_lock.py'], capture_output=True, text=True, timeout=35)
 pending = {}
 for path in (ROOT / 'tests/pending_features').glob('test_*.py'):
@@ -46,6 +51,7 @@ try:
 except Exception as exc:  # reported, not hidden
     a01_parametric = {"status": "failed", "error": str(exc), "sw_live": "not_run_simulation_only"}
 report = dict(scope='portable_simulation_only', platform=platform.system(), python=platform.python_version(),
+              simulation_receipt_database=str(simulation_database),
               tests_run=result.testsRun, passed=result.testsRun-len(result.errors)-len(result.failures)-len(result.skipped),
               failures=len(result.failures), errors=len(result.errors), skipped=[dict(test=str(test), reason=reason) for test, reason in result.skipped],
               pending_feature_cases=pending, cross_process_lock_passed=probe.returncode == 0,
