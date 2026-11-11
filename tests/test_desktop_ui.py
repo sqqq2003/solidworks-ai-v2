@@ -15,6 +15,16 @@ class DesktopUITests(unittest.TestCase):
         self.root=tk.Tk();self.view=Workbench(self.root);self.root.update()
         self.addCleanup(self.view.close)
 
+    def test_mousewheel_uses_hovered_parameters_even_with_composer_focused(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        self.view.toggle_settings();self.root.update()
+        with patch.object(self.root,'winfo_containing',return_value=self.view.parameter_entries['thickness']), \
+                patch.object(self.view.canvas,'yview_scroll') as form_scroll, \
+                patch.object(self.view.feed_canvas,'yview_scroll') as chat_scroll:
+            result=self.view.scroll_content(SimpleNamespace(widget=self.view.composer,x_root=100,y_root=100,delta=-120,num=None))
+        self.assertEqual(result,'break');form_scroll.assert_called_once_with(3,'units');chat_scroll.assert_not_called()
+
     def test_settings_drawer_and_relevant_parameters(self):
         self.assertFalse(self.view.settings_open)
         self.view.quick_task('sheet');self.root.update()

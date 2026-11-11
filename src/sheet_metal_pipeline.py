@@ -103,7 +103,7 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
     for key in ('thickness_mm', 'radius_mm', 'angle_degrees', 'k_factor'):
         value = params[key]
         if value is None:
-            pending.append(key)
+            if bends or not bends_confirmed or key=='thickness_mm':pending.append(key)
         elif type(value) not in (float, int) or not math.isfinite(value):
             raise ValueError(key + ' must be finite numeric')
     defaults_applied = tuple(dict.fromkeys(defaulted_parameters))
@@ -113,7 +113,7 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
         raise ValueError('unknown defaulted parameter: ' + ','.join(unknown))
     # A value the operator never typed must not let the plan reach ready_for_windows.
     for key in defaults_applied:
-        if key not in pending:
+        if (bends or not bends_confirmed or key=='thickness_mm') and key not in pending:
             pending.append(key)
     for key in ('thickness_mm', 'radius_mm'):
         if params[key] is not None and params[key] <= 0:
@@ -123,19 +123,19 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
     if k_factor is not None and not 0 <= k_factor <= 1:
         raise ValueError('K factor must be between 0 and 1')
     if flip_direction is None:
-        pending.append('bend_direction')
+        if bends:pending.append('bend_direction')
     elif type(flip_direction) is not bool:
         raise ValueError('bend direction must be boolean')
     if '未指定' in analysis.units_name and not units_confirmed:
         pending.append('source_units')
     allowance = None
-    if all(params[k] is not None for k in ('thickness_mm','radius_mm','angle_degrees','k_factor')):
+    if bends and all(params[k] is not None for k in ('thickness_mm','radius_mm','angle_degrees','k_factor')):
         if radius_mm <= 0:
             raise ValueError('native generator requires positive radius')
         spec, preview = resolve_bend_allowance_spec(thickness_mm=thickness_mm, radius_mm=radius_mm,
             angle_degrees=angle_degrees, mode='k_factor', k_factor=k_factor)
         allowance = {'spec': asdict(spec), 'preview': asdict(preview)}
-    relief_rule = None if thickness_mm is None or radius_mm is None else {
+    relief_rule = None if not bends or thickness_mm is None or radius_mm is None else {
         'width_mm': minimal_relief_width_mm(thickness_mm),
         'depth_past_centerline_mm': minimal_relief_depth_past_centerline_mm(thickness_mm, radius_mm),
         'source': 'existing_generator_rule_not_measured', 'selected_bends': list(relief)}
@@ -145,6 +145,7 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
             'profile_index': profile_index, 'hole_indices': list(holes), 'bend_indices': list(bends),
             'relief_bend_indices': list(relief), 'bend_classification_confirmed': bool(bends_confirmed),
             'parameters': params,
+            'not_applicable': [] if bends else ['radius_mm','angle_degrees','k_factor','bend_direction'],
             'parameter_source': 'cli_defaults_applied' if defaults_applied else 'explicit_operator_inputs',
             'parameter_defaults_applied': list(defaults_applied),
             'bend_allowance': allowance,
@@ -175,7 +176,9 @@ def validate_native(plan, evidence):
     if plan['bend_indices'] and (evidence.get('bend_feature_count', 0) < 1 or
             (len(plan['bend_indices']) > 1 and evidence.get('completed_bend_count') != len(plan['bend_indices']))):
         raise RuntimeError('native bend features incomplete; reference sketch is not an automatic bend')
-    for key in ('thickness_mm', 'radius_mm', 'k_factor'):
+    if not plan['bend_indices'] and evidence.get('bend_feature_count',0)!=0:
+        raise RuntimeError('flat-only plan unexpectedly created bend features')
+    for key in (('thickness_mm','radius_mm','k_factor') if plan['bend_indices'] else ('thickness_mm',)):
         actual = evidence.get(key)
         if type(actual) not in (float, int) or not math.isfinite(actual) or not math.isclose(actual, plan['parameters'][key], abs_tol=1e-6):
             raise RuntimeError(key + ' native readback mismatch or missing')

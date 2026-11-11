@@ -840,6 +840,11 @@ class Workbench:
 
     def scroll_content(self,event):
         widget=event.widget;target=None
+        # Windows may deliver MouseWheel to the focused composer even while
+        # the pointer is over the parameter form. Follow the pointer instead.
+        if hasattr(event,'x_root') and hasattr(event,'y_root'):
+            hovered=self.root.winfo_containing(event.x_root,event.y_root)
+            if hovered is not None:widget=hovered
         while widget is not None:
             if widget in (self.form,self.canvas):target=self.canvas;break
             if widget in (self.conversation,self.feed_canvas):target=self.feed_canvas;break

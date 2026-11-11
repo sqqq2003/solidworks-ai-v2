@@ -13,6 +13,15 @@ from sw_compat.com_access import com_int
 from .workflow import inspect_digest
 
 
+def _typed_inspection_object(value, interface):
+    # FeatureByName/GetDimension2 return generic IDispatch on some SW versions.
+    # Query the explicit interface before invoking methods; test doubles remain portable.
+    if value is not None and hasattr(value,'_oleobj_'):
+        import solidworks_generator as sw
+        return sw._as_interface(sw.ensure_solidworks_typelib(),value,interface)
+    return value
+
+
 class FunctionModelPort(NativeModelingPort):
     def isolate(self, source, configuration):
         self.guard();source=Path(source).resolve(strict=True)
@@ -60,9 +69,13 @@ class FunctionModelPort(NativeModelingPort):
             for row in features:
                 feature=part.FeatureByName(row['name'])
                 if feature is None:raise RuntimeError('feature disappeared during dimension scan')
+                feature=_typed_inspection_object(feature,'IFeature')
                 display=feature.GetFirstDisplayDimension();seen=set()
                 while display is not None:
-                    dimension=display.GetDimension2(0);name=str(read_member(dimension,'FullName'))
+                    display=_typed_inspection_object(display,'IDisplayDimension')
+                    dimension=_typed_inspection_object(display.GetDimension2(0),'IDimension')
+                    if dimension is None:raise RuntimeError('display dimension has no native dimension')
+                    name=str(read_member(dimension,'FullName'))
                     if name in seen:raise RuntimeError('dimension enumeration cycle')
                     seen.add(name)
                     if len(dimensions)>=1024:raise RuntimeError('dimension inventory limit exceeded; specify names')

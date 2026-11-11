@@ -38,15 +38,26 @@ class WindowsSheetMetalPort:
         from bend_allowance import BendAllowanceSpec
         from solidworks_generator import generate_sheet_metal_with_relief_retries, generate_sheet_metal
         p = plan['parameters']
-        generate = generate_sheet_metal_with_relief_retries if self.allow_relief_retries else generate_sheet_metal
+        has_bends=bool(plan['bend_indices'])
+        generate = generate_sheet_metal_with_relief_retries if has_bends and self.allow_relief_retries else generate_sheet_metal
+        # SW stores a radius on every base flange, including a plate without bends.
+        # Use thickness only for this unused native storage field; no K is supplied
+        # or certified, and any future bend must pass a new fully specified plan.
+        radius=p['radius_mm'] if has_bends else p['thickness_mm']
+        angle=p['angle_degrees'] if has_bends else 90.0
+        allowance=BendAllowanceSpec(**plan['bend_allowance']['spec']) if has_bends else None
         result = generate(analysis, plan['profile_index'], plan['bend_indices'],
-            p['thickness_mm'], p['radius_mm'], p['angle_degrees'], part,
-            flip_direction=p['flip_direction'], auto_bend=True, cad_import=False,
+            p['thickness_mm'], radius, angle, part,
+            flip_direction=p['flip_direction'] if has_bends else False, auto_bend=has_bends, cad_import=False,
             relief_bend_indices=plan['relief_bend_indices'],
-            bend_allowance=BendAllowanceSpec(**plan['bend_allowance']['spec']),
+            bend_allowance=allowance,
             close_saved_document=True)
         data = asdict(result)
         data['path'] = Path(result.path).name
+        if not has_bends:
+            data['flat_only']=True
+            data['native_storage_only']={'radius_mm':radius,'angle_degrees':angle,
+                'source':'unused_base_flange_fields_not_manufacturing_parameters','k_factor_assigned':False}
         self.completed_bend_count = result.bend_count
         return data
 
