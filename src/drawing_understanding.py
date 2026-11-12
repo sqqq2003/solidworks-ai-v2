@@ -16,6 +16,7 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
     from dxf_extract.relations import infer_relations
     from dxf_extract.planner import plan_features
     from feature_tree.plan_convert import convert_plan
+    from drawing_styles import resolve_color
 
     path=Path(path).expanduser().resolve(strict=True)
     if not path.is_file() or path.suffix.lower()!='.dxf' or path.stat().st_size>50*1024*1024:
@@ -33,7 +34,7 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
 
     def geometry(entity):
         kind=entity.dxftype()
-        normal=list(entity.dxf.get('extrusion',(0,0,1)))
+        normal=list(entity.dxf.get('normal_vector' if kind=='LEADER' else 'extrusion',(0,0,1)))
         planar=all(abs(a-b)<1e-9 for a,b in zip(normal,(0,0,1)))
         if kind=='LINE':
             start,end=vector(entity.dxf.start),vector(entity.dxf.end)
@@ -75,9 +76,15 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
             return {'dimension_type':int(entity.dxf.dimtype),'text':str(entity.dxf.get('text',''))[:2000],
                 'stored_measurement':entity.dxf.get('actual_measurement',None),
                 'measurement_verified':False},False
+        if kind=='LEADER':
+            if not 2<=len(entity.vertices)<=2000:raise ValueError('leader vertex budget requires 2..2000 vertices')
+            points=[vector(v) for v in entity.vertices]
+            return {'points':points,'annotation_handle':str(entity.dxf.get('annotation_handle','0')),
+                    'has_arrowhead':bool(entity.dxf.get('has_arrowhead',1)),
+                    'path_type':int(entity.dxf.get('path_type',0))},False
         raise ValueError('unsupported entity retained as evidence')
 
-    def visit(entity,layout,parents=(),names=(),inherited_layer='0',uncertain=False,inherited_linetype='CONTINUOUS'):
+    def visit(entity,layout,parents=(),names=(),inherited_layer='0',uncertain=False,inherited_linetype='CONTINUOUS',inherited_rgb=None,inherited_visible=True):
         nonlocal truncated
         if len(rows)>=max_entities:truncated=True;return
         kind=entity.dxftype();origin=getattr(entity,'origin_of_copy',None)
@@ -89,9 +96,14 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
         if raw_linetype.upper()=='BYBLOCK':effective_linetype=inherited_linetype
         elif raw_linetype.upper()=='BYLAYER':
             effective_linetype=str(doc.layers.get(layer).dxf.linetype) if doc.layers.has_entry(layer) else 'UNRESOLVED'
+        effective_rgb,color_source=resolve_color(doc,entity,layer,inherited_rgb)
+        visible=inherited_visible and not bool(entity.dxf.get('invisible',0))
+        if doc.layers.has_entry(layer):
+            visible=visible and not (doc.layers.get(layer).is_off() or doc.layers.get(layer).is_frozen())
         row={'id':f'e{len(rows)+1:06d}','type':kind,'layout':layout,'source_handle':handle,
              'block_ancestry':list(parents),'layer':raw_layer,'effective_layer':layer,
              'color_index':int(entity.dxf.get('color',256)),
+             'effective_rgb':effective_rgb,'color_source':color_source,'style_visible':visible,
              'linetype':raw_linetype,'effective_linetype':effective_linetype,'flags':[],
              'role':'unconfirmed','geometry':None}
         rows.append(row)
@@ -112,11 +124,11 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
             if nonuniform:row['flags'].append('nonuniform_block_transform')
             if entity.mcount>1 and entity.attribs:row['flags'].append('array_attributes_not_fully_expanded')
             ancestry=(*parents,{'handle':handle,'name':name,'instance_id':row['id']})
-            for attr in entity.attribs:visit(attr,layout,ancestry,names,layer,uncertain or nonuniform,effective_linetype)
+            for attr in entity.attribs:visit(attr,layout,ancestry,names,layer,uncertain or nonuniform,effective_linetype,effective_rgb,visible)
             def skipped(child,reason):
                 # Retain the original entity and explain that its geometry was not transformed.
                 if len(rows)<max_entities:
-                    visit(child,layout,ancestry,(*names,name.casefold()),layer,True,effective_linetype)
+                    visit(child,layout,ancestry,(*names,name.casefold()),layer,True,effective_linetype,effective_rgb,visible)
                     rows[-1]['flags'].append('block_transform_skipped:'+str(reason)[:300])
                 else:
                     nonlocal truncated
@@ -127,13 +139,13 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
                     if len(rows)>=max_entities:truncated=True;break
                     instance_path=(*parents,{'handle':handle,'name':name,'instance_id':row['id'],'array_index':instance_index})
                     for child in instance.virtual_entities(skipped_entity_callback=skipped):
-                        visit(child,layout,instance_path,(*names,name.casefold()),layer,uncertain or nonuniform,effective_linetype)
+                        visit(child,layout,instance_path,(*names,name.casefold()),layer,uncertain or nonuniform,effective_linetype,effective_rgb,visible)
                         if len(rows)>=max_entities:truncated=True;break
             except (ValueError,ezdxf.DXFError) as error:row['flags'].append('block_expansion_failed:'+str(error)[:300])
             return
         try:
             data,exact=geometry(entity);json.dumps(data,allow_nan=False);row['geometry']=data
-            if not exact and kind not in {'TEXT','MTEXT','ATTRIB','DIMENSION'}:row['flags'].append('geometry_not_supported_by_2d_planner')
+            if not exact and kind not in {'TEXT','MTEXT','ATTRIB','DIMENSION','LEADER'}:row['flags'].append('geometry_not_supported_by_2d_planner')
             if exact and not row['flags']:
                 g=dict(data)
                 for key in ('start','end','center'):
@@ -156,6 +168,11 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
     if flagged:issues.append('entities_require_review')
     if any(r['layout'].casefold()!='model' and r['type'] in {'LINE','ARC','CIRCLE','INSERT','DIMENSION'} for r in rows):
         issues.append('paper_views_not_associated_with_model')
+    from drawing_callouts import associate_mark_callouts
+    callouts=associate_mark_callouts(rows,units_confirmed=bool(unit))
+    non_bend_targets={target['entity_id'] for entry in callouts['entries']
+                      if entry['status']=='linked_candidate' and entry['intent']=='non_bend_mark'
+                      for target in entry['targets']}
     def propose_layout_plan(entities,layout_name):
         arcs=any(e.type=='ARC' or any(s['kind']=='arc' for s in e.geometry.get('segments',[])) for e in entities)
         ir=GeometryDoc(str(path),'mm',factor,entities,list(issues))
@@ -167,6 +184,8 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
             if feature['type']=='bend_line_candidate':
                 feature['status']='pending_confirmation';feature['pending_reasons'].append('open_line_role_unconfirmed')
             if layout_name.casefold()!='model':feature['pending_reasons'].append('layout_scale_and_view_mapping_unconfirmed')
+            if non_bend_targets.intersection(feature['sources']):
+                feature['pending_reasons'].append('non_bend_callout_evidence_requires_review')
         proposal['pending']=list(dict.fromkeys([*proposal.get('pending',[]),*issues,'part_classification_and_view_mapping_required','operator_review_required']))
         return proposal
     layout_plans={};layout_scopes=[]
@@ -202,7 +221,7 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
             'pending':['axis_and_views_must_agree','outer_profile','bore_vs_external_diameter']})
     if not hypotheses:hypotheses.append({'family':'unknown','evidence':[],'pending':['insufficient_geometry_evidence']})
     from drawing_regions import propose_regions
-    analyses=[propose_regions(rows,layout_plans.get(layout.name),units_confirmed=bool(unit),layout_name=layout.name)
+    analyses=[propose_regions(rows,layout_plans.get(layout.name),units_confirmed=bool(unit),layout_name=layout.name,callouts=callouts)
               for layout in doc.layouts]
     region_analysis={'status':'review_required','regions':[r for a in analyses for r in a['regions']],
         'roles':[r for a in analyses for r in a['roles']], 'view_links':[r for a in analyses for r in a['view_links']],
@@ -215,7 +234,7 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
         'backend':'ezdxf '+ezdxf.__version__,'units_code':doc.units,'coordinate_unit':'mm' if unit else 'unconfirmed_drawing_units',
         'entity_count':len(rows),'entity_types':dict(counts),'open_entity_ids':open_lines,'flagged_count':len(flagged),
         'issues':issues,'entities':rows,'hypotheses':hypotheses,'proposed_plan':plan,'proposed_tree':tree,
-        'region_analysis':region_analysis,'layout_scopes':layout_scopes,
+        'region_analysis':region_analysis,'layout_scopes':layout_scopes,'callout_analysis':callouts,
         'classification_confirmed':False,'cad_executed':False,'native_write_allowed':False,'manufacturing_approved':False}
     result['evidence_sha256']=hashlib.sha256(json.dumps(result,ensure_ascii=False,sort_keys=True,allow_nan=False).encode()).hexdigest()
     return result
@@ -231,4 +250,6 @@ def summary(result):
         'thickness_candidate_count':sum(len(r['parameters']) for r in regions['regions']),
         'thickness_conflict_count':sum('conflicting_thickness_sources' in r['pending'] for r in regions['regions']),
         'confirmed':False}
+    output['callout_summary']={'note_count':result['callout_analysis']['note_count'],
+        'status_counts':result['callout_analysis']['status_counts'],'confirmed':False}
     return output

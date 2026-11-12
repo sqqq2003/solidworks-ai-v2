@@ -138,6 +138,11 @@ def format_overview(result: dict) -> str:
                 lines.append(f"  {region['layout']} / 区域 {region['reading_order']}：厚度候选 {thickness}{conflict}（待确认）")
             if regions['region_count']>len(result.get('region_candidates',[])):
                 lines.append('  仅显示前20个区域；完整证据请使用只读图纸检查报告。')
+        callouts=evidence.get('callout_summary',{})
+        if callouts:
+            statuses=callouts['status_counts']
+            lines.extend([f"焊接/打码说明 {callouts['note_count']} 条：引线关联候选 {statuses.get('linked_candidate',0)} 组，歧义 {statuses.get('ambiguous',0)} 组，未定位 {statuses.get('unresolved',0)} 组。",
+                          '红色仅是制造标记提示；焊接线、折弯线用途仍需确认。'])
     lines.extend(['', *result['caveats'], '本结果不能作为生产参数或制造放行依据。'])
     return '\n'.join(lines)
 

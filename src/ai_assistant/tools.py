@@ -51,10 +51,12 @@ def call_readonly_tool(name,args,*,selected_drawing=None,workbench_context=None)
         if name=='inspect_selected_dxf_evidence':
             from drawing_understanding import inspect_drawing,summary
             from drawing_regions import region_briefs
+            from drawing_callouts import callout_briefs
             evidence=inspect_drawing(path)
             if evidence['source_sha256']!=before:raise ValueError('图纸读取期间发生变化，请重新选择')
             return {**summary(evidence),'open_entity_count':len(evidence['open_entity_ids']),
                 'region_candidates':region_briefs(evidence['region_analysis']),
+                'callout_candidates':callout_briefs(evidence['callout_analysis']),
                 'proposed_feature_count':len((evidence['proposed_plan'] or {}).get('features',[])),
                 'plan_pending':(evidence['proposed_plan'] or {}).get('pending',evidence['issues'])}
         from cad_analyzer import analyze_dxf

@@ -11,6 +11,7 @@ from typing import Iterable
 import ezdxf
 from ezdxf import units
 from ezdxf.colors import aci2rgb
+from drawing_styles import looks_red as _looks_red
 
 from dwg_converter import DwgConversionError, iter_dwg_converters
 from roller_drawing import (
@@ -242,14 +243,6 @@ def _layer_color(doc: ezdxf.document.Drawing, layer_name: str) -> tuple[int, int
 
     color = aci2rgb(abs(layer.dxf.color))
     return (color.r, color.g, color.b)
-
-
-def _looks_red(red: int, green: int, blue: int) -> bool:
-    if red >= 180 and red >= green * 1.7 and red >= blue * 1.7:
-        return True
-    # 深红（例如 ACI 12 = 165,0,0、ACI 14 = 127,0,0）亮度达不到上面的阈值，
-    # 但红通道明显高于绿蓝，同样是折弯线常见的红色。
-    return red >= 110 and red - green >= 80 and red - blue >= 80
 
 
 def _is_red(doc: ezdxf.document.Drawing, entity: ezdxf.entities.DXFEntity) -> bool:

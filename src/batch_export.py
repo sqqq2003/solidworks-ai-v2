@@ -13,6 +13,7 @@ from typing import Callable, Sequence
 from bend_allowance import BendAllowanceSpec
 from cad_analyzer import DrawingAnalysis, primitive_bounds
 from drawing_notes import annotate_sheet_parts, reading_order
+from drawing_notes import is_non_bend_mark_note as _stamping_note_keywords
 from paths_local import ensure_dirs, export_dir_for
 from profile_selection import candidate_profile_indices, contained_hole_indices, profile_area
 from solidworks_generator import (
@@ -179,18 +180,6 @@ def _recycle_solidworks_if_heavy(progress: ProgressCallback | None = None) -> bo
         commit_free_mb=commit_free,
         progress=progress,
     )
-
-
-def _stamping_note_keywords(text: str) -> bool:
-    """图纸文字是否为「打码焊接线，不用折弯」这类打码标记说明。
-
-    必须同时表达「打码/焊接」和「不折弯」两层意思，避免把「焊接打码说明」
-    这类图例框自身的标题误当成打码线标记。
-    """
-    stripped = text.replace(" ", "").replace("\u3000", "")
-    has_mark = "打码" in stripped or "焊接" in stripped
-    no_bend = "不用折" in stripped or "不折弯" in stripped or "不折" in stripped
-    return has_mark and no_bend
 
 
 def stamping_target_indices(

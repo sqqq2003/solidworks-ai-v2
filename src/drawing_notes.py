@@ -547,6 +547,14 @@ def _quantity_only(
     return annotations
 
 
+def is_non_bend_mark_note(text: str) -> bool:
+    """Existing stamping convention; both marking and no-bend wording required."""
+    stripped = text.replace(' ', '').replace('\u3000', '')
+    has_mark = '打码' in stripped or '焊接' in stripped
+    no_bend = '不用折' in stripped or '不折弯' in stripped or '不折' in stripped
+    return has_mark and no_bend
+
+
 def read_drawing_hints(path: str | Path) -> DrawingHints:
     """读取 DXF 文字提示；DWG 或读不了的文件返回空提示（不抛异常）。"""
 

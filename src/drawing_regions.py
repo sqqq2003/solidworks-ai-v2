@@ -4,6 +4,7 @@ import re
 from types import SimpleNamespace
 
 from drawing_notes import annotate_sheet_parts, parse_thickness_value, reading_order
+from drawing_styles import looks_red
 
 
 _OTHER_THICKNESS_UNIT = re.compile(r'\d\s*(?:cm\b|厘米|inch(?:es)?\b|in\b|英寸|米(?!米)|m\b|["″])', re.I)
@@ -44,7 +45,7 @@ def _geometry_bounds(row):
     return _bounds(points) if points else None
 
 
-def propose_regions(rows, plan, *, units_confirmed, layout_name='Model'):
+def propose_regions(rows, plan, *, units_confirmed, layout_name='Model', callouts=None):
     """Reuse legacy contour and note parsing without granting CAD authority.
 
     Bounding-box associations are candidates only, not proof of containment or
@@ -134,6 +135,8 @@ def propose_regions(rows, plan, *, units_confirmed, layout_name='Model'):
             candidates.append({'role': 'dimension_annotation', 'basis': 'entity_type'})
         elif row['type'] in {'TEXT', 'MTEXT', 'ATTRIB'}:
             candidates.append({'role': 'annotation', 'basis': 'entity_type'})
+        elif row['type']=='LEADER':
+            candidates.append({'role':'leader_annotation','basis':'entity_type'})
         if row['geometry'] and not row['flags']:
             for feature in features:
                 if row['id'] in feature['sources']:
@@ -152,10 +155,22 @@ def propose_regions(rows, plan, *, units_confirmed, layout_name='Model'):
                     ('hidden_edge', ('HIDDEN',), linetype)):
                     if any(hint in value for hint in hints):
                         candidates.append({'role': role, 'basis': 'style_hint_only'})
-        hinted = {c['role'] for c in candidates if c['basis'] == 'style_hint_only'}
+                rgb=row.get('effective_rgb')
+                if rgb and looks_red(*rgb) and row.get('style_visible',True):
+                    candidates.append({'role':'manufacturing_mark','basis':'red_color_hint_only'})
+        linked_targets=[]
+        for entry in (callouts or {}).get('entries',[]):
+            if entry['status']=='linked_candidate' and entry['intent']=='non_bend_mark':
+                linked_targets.extend(target for target in entry['targets'] if target['entity_id']==row['id'])
+        for target in linked_targets:
+            candidates.append({'role':'weld_or_stamp_mark','basis':'leader_annotation',
+                               'segment_index':target['segment_index']})
+        hinted = {('weld_mark' if c['role']=='weld_or_stamp_mark' else c['role'])
+                  for c in candidates if c['basis'] in {'style_hint_only','leader_annotation'}}
         roles.append({'entity_id': row['id'], 'candidates': candidates,
                       'pending': ['role_conflict'] if len(hinted) > 1 else ['operator_role_confirmation'],
                       'confirmed': False})
+        if linked_targets:roles[-1]['pending'].append('non_bend_callout_evidence_requires_review')
 
     links = []
     for index, first in enumerate(regions):
