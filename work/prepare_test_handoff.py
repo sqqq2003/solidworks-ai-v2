@@ -16,6 +16,7 @@ SOURCE_ROOTS = {'ui':{'.py','.md'},'src':{'.py','.md'},'tests':{'.py','.json','.
     'csharp-bridge':{'.py','.md','.json','.txt','.cs','.csproj'},
     **{name:{'.py','.md','.json'} for name in ('geometry_ir','feature_tree','dependency_engine','offline_verify')}}
 CONFIG_FILES = {'data/machine_spec.json','data/tasks.json','docs/ql5050px-handoff-index.json',
+    'config/factory_bend_rules.json','config/factory_bend_rules.example.json',
     'delivery/design-platform/windows-matrix.json',
     'dxf_extract/examples/arcs_holes.dxf','dxf_extract/examples/flat_pattern.dxf',
     'dxf_extract/examples/rect_holes.dxf'}

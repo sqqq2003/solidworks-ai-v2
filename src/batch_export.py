@@ -111,6 +111,7 @@ class SheetPartResult:
     resume_verified: bool = False
     k_factor_readback: float | None = None
     bend_allowance_verified: bool = False
+    bend_deduction_readback_mm: float | None = None
 
     @property
     def status(self) -> str:
@@ -406,6 +407,9 @@ def _export_jobs(
 ) -> list[SheetPartResult]:
     results: list[SheetPartResult] = []
     for sequence, job in numbered_jobs:
+        part_thickness = resolved_part_thickness(job, thickness_mm)
+        effective_allowance=bend_allowance if job.bend_indices else None
+        factory_selection=None
         try:
             if job.line_role_pending:raise ValueError('焊接/反刀文字范围待核对：'+','.join(job.line_role_pending))
             if job.line_role_review_sha256:
@@ -413,6 +417,9 @@ def _export_jobs(
                 decision=select_sheet_lines(analysis,job.profile_index,(line_role_reviews or {}).get(job.profile_index))
                 if (decision['pending'] or decision['review_sha256']!=job.line_role_review_sha256
                         or decision['bend_indices']!=job.bend_indices):raise ValueError('逐线审核过期或未随任务提交')
+            if job.bend_indices and effective_allowance is None:
+                from factory_bend_rules import shop_bend_spec
+                effective_allowance,factory_selection=shop_bend_spec(part_thickness,radius_mm,angle_degrees,reverse=flip_direction)
         except ValueError as error:
             item=SheetPartResult(job=job,ok=False,error=str(error));results.append(item)
             if progress:progress(f'{job.label} 未生成：{error}')
@@ -420,13 +427,13 @@ def _export_jobs(
                 try:on_result(item)
                 except Exception:logger.exception('on_result callback failed for pending line review')
             continue
-        part_thickness = resolved_part_thickness(job, thickness_mm)
         filename = format_sheet_part_name(sequence, job.quantity, part_thickness)
         canonical = out_root / filename
         resume_key = fingerprint(Path(analysis.path), dict(
             job=asdict(job), thickness_mm=part_thickness, radius_mm=radius_mm,
             angle_degrees=angle_degrees, flip_direction=flip_direction,
-            bend_allowance=asdict(bend_allowance) if bend_allowance else None,
+            bend_allowance=asdict(effective_allowance) if effective_allowance else None,
+            factory_selection=factory_selection,
             auto_bend=auto_bend, primitives=[asdict(p) for p in analysis.primitives],
             profiles=[asdict(p) for p in analysis.profiles],
             bend_lines=[asdict(p) for p in analysis.bend_lines],
@@ -476,7 +483,7 @@ def _export_jobs(
                 angle_degrees,
                 output,
                 flip_direction=flip_direction,
-                bend_allowance=bend_allowance if job.bend_indices else None,
+                bend_allowance=effective_allowance,
                 auto_bend=auto_bend and bool(job.bend_indices),
                 progress=(
                     (lambda text, label=job.label: progress(f"{label}：{text}"))
@@ -484,17 +491,21 @@ def _export_jobs(
                     else None
                 ),
             )
-            if bend_allowance is not None and job.bend_indices:
+            if effective_allowance is not None and job.bend_indices:
                 if not result.bend_allowance_verified:
                     raise RuntimeError('requested batch bend allowance was not verified')
-                if bend_allowance.mode=='k_factor' and (result.k_factor_readback is None or
-                        not math.isclose(result.k_factor_readback,bend_allowance.k_factor,abs_tol=1e-8)):
+                if effective_allowance.mode=='k_factor' and (result.k_factor_readback is None or
+                        not math.isclose(result.k_factor_readback,effective_allowance.k_factor,abs_tol=1e-8)):
                     raise RuntimeError('requested batch K factor differs from native readback')
+                if effective_allowance.mode=='bend_deduction' and (getattr(result,'bend_deduction_readback_mm',None) is None or
+                        not math.isclose(result.bend_deduction_readback_mm,effective_allowance.bend_deduction_mm,abs_tol=1e-8)):
+                    raise RuntimeError('requested batch deduction differs from native readback')
             item = SheetPartResult(
                 job=job,
                 ok=True,
                 k_factor_readback=getattr(result,'k_factor_readback',None) if job.bend_indices else None,
                 bend_allowance_verified=bool(getattr(result,'bend_allowance_verified',False)) if job.bend_indices else False,
+                bend_deduction_readback_mm=getattr(result,'bend_deduction_readback_mm',None) if job.bend_indices else None,
                 path=result.path,
                 auto_bent=result.auto_bent,
                 auto_bend_abandoned=result.auto_bend_abandoned,

@@ -61,7 +61,7 @@ def code_hash():
     root = Path(__file__).parent
     return digest({name: file_hash(root/name) for name in (
         'sheet_metal_pipeline.py', 'sheet_metal_windows.py', 'cad_analyzer.py',
-        'line_role_review.py','drawing_styles.py','sheet_line_policy.py','drawing_notes.py',
+        'line_role_review.py','drawing_styles.py','sheet_line_policy.py','drawing_notes.py','factory_bend_rules.py','sheet_cad_delivery.py',
         'solidworks_generator.py', 'profile_sanitize.py', 'profile_selection.py', 'profile_edit.py',
         'bend_allowance.py', 'sw_session.py', 'sw_owned_launch.py',
         'bridge_wiring.py', 'owned_document_lifetime.py',
@@ -71,7 +71,7 @@ def code_hash():
 def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
                angle_degrees=None, k_factor=None, flip_direction=None,
                relief_bend_indices=(), units_confirmed=False, bends_confirmed=False,
-               defaulted_parameters=(), line_role_review=None):
+               defaulted_parameters=(), line_role_review=None,bend_deduction_mm=None,factory_rule=None):
     if not 0 <= profile_index < len(analysis.profiles):
         raise ValueError('selected profile does not exist')
     if outermost_containing_profile_index(analysis.profiles, profile_index) != profile_index:
@@ -97,6 +97,17 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
     if any(type(i) is not int or i not in bends for i in relief):
         raise ValueError('relief indices must belong to selected bend lines')
     pending = list(decision['pending'])
+    deduction_mode=bend_deduction_mm is not None or factory_rule is not None
+    if deduction_mode and k_factor is not None:raise ValueError('choose fixed bend deduction or K factor, not both')
+    if factory_rule is not None and bends:
+        if factory_rule.get('status')!='ready':pending.extend(factory_rule.get('pending') or ['factory_bend_rule_unconfirmed'])
+        elif None in (thickness_mm,radius_mm,angle_degrees) or type(flip_direction) is not bool:
+            pending.append('factory_rule_geometry_or_direction')
+        else:
+            from factory_bend_rules import verify_factory_selection
+            row=verify_factory_selection(factory_rule,thickness_mm=thickness_mm,radius_mm=radius_mm,angle_degrees=angle_degrees,flip_direction=flip_direction)
+            if bend_deduction_mm is not None and bend_deduction_mm!=row['deduction_mm']:raise ValueError('explicit deduction conflicts with factory table')
+            bend_deduction_mm=row['deduction_mm']
     if bends and not bends_confirmed:
         pending.append('bend_line_classification')
     for index in bends:
@@ -107,7 +118,8 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
             pending.append('curved_bend_' + str(index))
     params = dict(thickness_mm=thickness_mm, radius_mm=radius_mm,
                   angle_degrees=angle_degrees, k_factor=k_factor, flip_direction=flip_direction)
-    for key in ('thickness_mm', 'radius_mm', 'angle_degrees', 'k_factor'):
+    if deduction_mode:params['bend_deduction_mm']=bend_deduction_mm
+    for key in ('thickness_mm', 'radius_mm', 'angle_degrees', 'bend_deduction_mm' if deduction_mode else 'k_factor'):
         value = params[key]
         if value is None:
             if bends or not bends_confirmed or key=='thickness_mm':pending.append(key)
@@ -136,11 +148,17 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
     if '未指定' in analysis.units_name and not units_confirmed:
         pending.append('source_units')
     allowance = None
-    if bends and all(params[k] is not None for k in ('thickness_mm','radius_mm','angle_degrees','k_factor')):
+    if bends and all(params[k] is not None for k in ('thickness_mm','radius_mm','angle_degrees','bend_deduction_mm' if deduction_mode else 'k_factor')):
         if radius_mm <= 0:
             raise ValueError('native generator requires positive radius')
-        spec, preview = resolve_bend_allowance_spec(thickness_mm=thickness_mm, radius_mm=radius_mm,
-            angle_degrees=angle_degrees, mode='k_factor', k_factor=k_factor)
+        if deduction_mode:
+            from bend_allowance import resolve_fixed_bend_deduction
+            spec,preview=resolve_fixed_bend_deduction(thickness_mm=thickness_mm,radius_mm=radius_mm,
+                angle_degrees=angle_degrees,deduction_mm=bend_deduction_mm,
+                material_name=factory_rule['material'] if factory_rule else 'explicit_operator_material_unconfirmed')
+        else:
+            spec, preview = resolve_bend_allowance_spec(thickness_mm=thickness_mm, radius_mm=radius_mm,
+                angle_degrees=angle_degrees, mode='k_factor', k_factor=k_factor)
         allowance = {'spec': asdict(spec), 'preview': asdict(preview)}
     relief_rule = None if not bends or thickness_mm is None or radius_mm is None else {
         'width_mm': minimal_relief_width_mm(thickness_mm),
@@ -162,6 +180,11 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
                 *(['native_sketched_bends'] if bends else []), 'rebuild', 'save',
                 'reopen_and_inspect_editable_features', 'flat_pattern', 'export_dxf'],
             'sw_live_verified': False}
+    if deduction_mode:
+        plan['bend_position']='centerline'
+        plan['dimension_basis']='source_flat_blank_no_second_deduction'
+        plan['deduction_basis']='per_bend'
+        plan['factory_rule']=factory_rule
     if reviewed is not None:
         plan['line_role_review_sha256']=reviewed['review_sha256']
         plan['line_role_review_confirmed']=reviewed['confirmed']
@@ -189,10 +212,21 @@ def validate_native(plan, evidence):
         raise RuntimeError('native bend features incomplete; reference sketch is not an automatic bend')
     if not plan['bend_indices'] and evidence.get('bend_feature_count',0)!=0:
         raise RuntimeError('flat-only plan unexpectedly created bend features')
-    for key in (('thickness_mm','radius_mm','k_factor') if plan['bend_indices'] else ('thickness_mm',)):
+    mode=(plan.get('bend_allowance') or {}).get('spec',{}).get('mode','k_factor')
+    for key in (('thickness_mm','radius_mm') if plan['bend_indices'] and mode=='bend_deduction' else ('thickness_mm','radius_mm','k_factor') if plan['bend_indices'] else ('thickness_mm',)):
         actual = evidence.get(key)
         if type(actual) not in (float, int) or not math.isfinite(actual) or not math.isclose(actual, plan['parameters'][key], abs_tol=1e-6):
             raise RuntimeError(key + ' native readback mismatch or missing')
+    if plan['bend_indices'] and mode=='bend_deduction':
+        from bend_allowance import SW_BEND_ALLOWANCE_DEDUCTION
+        actual=evidence.get('bend_deduction_mm')
+        if (evidence.get('bend_allowance_type')!=SW_BEND_ALLOWANCE_DEDUCTION or type(actual) not in (int,float)
+                or not math.isfinite(actual) or not math.isclose(actual,plan['parameters']['bend_deduction_mm'],abs_tol=1e-6)):
+            raise RuntimeError('fixed bend deduction mode/value readback mismatch or missing')
+        positions=evidence.get('sketched_bend_position_types',[])
+        if (not positions or evidence.get('bend_position_readback_errors') or len(positions)!=evidence.get('bend_feature_count')
+                or not all(type(value) is int and value==4 for value in positions)):
+            raise RuntimeError('native Bend Centerline position readback missing or mismatched')
 
 
 def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):

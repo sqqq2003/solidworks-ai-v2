@@ -248,9 +248,17 @@ def build_command(job: dict, *, root=ROOT):
             if job.get('flip'):raise ValueError('flat-only plate cannot specify a bend direction')
         else:
             k = job.get('k_factor')
-            if type(k) not in (int,float) or not math.isfinite(k) or not 0 <= k <= 1:
+            bd=job.get('bend_deduction_mm')
+            if bd is not None:
+                if k is not None or type(bd) not in (int,float) or not math.isfinite(bd) or bd<0:raise ValueError('explicit nonnegative deduction or K required, not both')
+                if job.get('factory_bend_selection'):
+                    from factory_bend_rules import shop_bend_spec
+                    spec,current=shop_bend_spec(job['thickness'],job['radius'],job['angle'],reverse=bool(job.get('flip')))
+                    if current!=job['factory_bend_selection'] or spec.bend_deduction_mm!=bd:raise ValueError('factory table changed since task review')
+                cmd.extend(['--bend-deduction',str(bd)])
+            elif type(k) not in (int,float) or not math.isfinite(k) or not 0 <= k <= 1:
                 raise ValueError('explicit K factor from 0 to 1 required')
-            cmd.extend(['--k-factor',str(k)])
+            else:cmd.extend(['--k-factor',str(k)])
         if type(job.get('profile')) is not int or job['profile'] < 1:
             raise ValueError('sheet profile is one-based, positive integer')
         cmd.extend(['--profile',str(job['profile'])])

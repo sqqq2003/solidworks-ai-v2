@@ -1179,16 +1179,16 @@ class ResizeProfileTests(unittest.TestCase):
         )
 
     def test_bend_position_is_centerline(self) -> None:
-        """折弯位置必须是折弯中心线（草图折弯枚举值 1，不是边法兰的 4）。"""
+        """SW2025实机：创建0、重开PositionType4；旧创建1是材料在内。"""
 
         import solidworks_generator as sw
 
-        self.assertEqual(sw.SW_BEND_POSITION_BEND_CENTERLINE, 1)
-        self.assertEqual(sw.SW_BEND_POSITION_BEND_OUTSIDE, 4)
+        self.assertEqual(sw.SW_BEND_POSITION_BEND_CENTERLINE, 0)
+        self.assertEqual(sw.SW_BEND_POSITION_BEND_OUTSIDE, 3)
         source = Path(sw.__file__).read_text(encoding="utf-8").replace("\r\n", "\n")
         self.assertIn("SW_BEND_POSITION_BEND_CENTERLINE,", source)
         self.assertIn(
-            "不要用边法兰 swFlangePositionTypeBendCenterLine=4",
+            "ISketchedBendFeatureData.PositionType=4",
             source,
         )
 

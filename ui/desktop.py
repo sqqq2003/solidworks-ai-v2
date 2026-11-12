@@ -719,7 +719,7 @@ class Workbench:
         self.flat_check.grid(row=0,column=0,columnspan=2,sticky='w',pady=(0,8));self.inputs.append((self.flat_check,'normal'))
         sheet_parameters=tk.Frame(self.sheet_frame,bg=WHITE)
         sheet_parameters.grid(row=1,column=0,columnspan=2,sticky='ew')
-        self.numeric_row(sheet_parameters,[('thickness','板厚 · mm'),('radius','内半径 · mm'),('angle','折弯角度 · °'),('k_factor','K 因子'),('uniform_scale','等比例倍数（留空不变；孔同步缩放）')])
+        self.numeric_row(sheet_parameters,[('thickness','板厚 · mm'),('radius','内半径 · mm'),('angle','折弯角度 · °'),('k_factor','K 因子（留空用本厂扣除表）'),('uniform_scale','等比例倍数（留空不变；孔同步缩放）')])
         ttk.Checkbutton(self.sheet_frame,text='圆孔孔径不变（孔心随外形缩放）',variable=self.preserve_circle_holes).grid(row=2,column=0,columnspan=2,sticky='w',pady=(8,0))
         self.machine_frame=tk.Frame(self.form,bg=WHITE);self.machine_frame.grid(row=6,column=0,sticky='ew',pady=(0,16));self.machine_frame.columnconfigure(0,weight=1)
         model=ttk.Combobox(self.machine_frame,textvariable=self.values['machine'],values=('QL-5050PX','GT-ZX'),state='readonly',width=23)

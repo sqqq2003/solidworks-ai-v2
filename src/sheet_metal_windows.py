@@ -120,12 +120,26 @@ class WindowsSheetMetalPort:
                     evidence['radius_mm'] = float(data.BendRadius) * 1000
                     custom = _as_interface(module, data.GetCustomBendAllowance(), 'ICustomBendAllowance')
                     evidence['bend_allowance_type'] = int(custom.Type)
-                    evidence['k_factor'] = float(custom.KFactor)
-                    from bend_allowance import SW_BEND_ALLOWANCE_K_FACTOR
-                    evidence['editable'] = int(custom.Type) == SW_BEND_ALLOWANCE_K_FACTOR
+                    if int(custom.Type)==2:evidence['k_factor'] = float(custom.KFactor)
+                    elif int(custom.Type)==4:evidence['bend_deduction_mm']=float(custom.BendDeduction)*1000
+                    elif int(custom.Type)==3:evidence['bend_allowance_mm']=float(custom.BendAllowance)*1000
+                    evidence['editable'] = int(custom.Type) in {2,3,4}
                 finally:
                     data.ReleaseSelectionAccess()
                 break
+            positions=[];position_errors=[]
+            for feature,kind in zip(features,types):
+                if kind not in {'SM3dBend','SketchBend'}:continue
+                try:
+                    bend_data=_as_interface(module,feature.GetDefinition(),'ISketchedBendFeatureData')
+                    positions.append(int(bend_data.PositionType))
+                except Exception as error:
+                    from sw_session import is_com_server_disconnect
+                    if is_com_server_disconnect(error):raise
+                    position_errors.append(str(error))
+                finally:bend_data=None
+            evidence['sketched_bend_position_types']=positions
+            evidence['bend_position_readback_errors']=position_errors
             try:
                 evidence['geometry_states'] = measure_folded_and_flat(model, module)
             except Exception as exc:

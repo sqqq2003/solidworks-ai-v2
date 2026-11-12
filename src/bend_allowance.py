@@ -284,3 +284,24 @@ def format_bend_summary(result: BendAllowanceResult) -> str:
         f"BD {result.bend_deduction_mm:.2f} mm（{result.deduction_factor:.2f}×t）"
         f"  BA {result.bend_allowance_mm:.2f}  K {result.k_factor:.2f}"
     )
+
+
+def resolve_fixed_bend_deduction(*,thickness_mm,radius_mm,angle_degrees,deduction_mm,material_name):
+    """Explicit per-bend factory deduction; derived K is informational only.
+
+    Native writes must use Type=4 and BendDeduction, never replace this value
+    with a guessed K or subtract it again from an existing DXF blank outline.
+    """
+    for name,value in (('thickness',thickness_mm),('radius',radius_mm),('angle',angle_degrees),('deduction',deduction_mm)):
+        if type(value) not in (int,float) or not math.isfinite(value):raise ValueError(name+' must be finite numeric')
+    _validate_inputs(thickness_mm,radius_mm,angle_degrees)
+    if deduction_mm<0:raise ValueError('fixed deduction must be nonnegative')
+    if not isinstance(material_name,str) or not material_name.strip():raise ValueError('material source required')
+    setback=outside_setback_mm(thickness_mm,radius_mm,angle_degrees)
+    allowance=2*setback-deduction_mm
+    if allowance<=0:raise ValueError('deduction leaves no positive bend allowance; verify radius/angle/dimension basis')
+    derived=k_factor_from_bend_deduction(thickness_mm,radius_mm,angle_degrees,deduction_mm)
+    spec=BendAllowanceSpec(mode='bend_deduction',k_factor=derived,bend_deduction_mm=float(deduction_mm),
+                           bend_allowance_mm=allowance,material_name=material_name.strip())
+    preview=BendAllowanceResult(thickness_mm,radius_mm,angle_degrees,derived,allowance,float(deduction_mm),setback,deduction_mm/thickness_mm)
+    return spec,preview

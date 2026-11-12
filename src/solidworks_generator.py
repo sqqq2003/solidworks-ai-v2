@@ -60,13 +60,13 @@ SW_OPEN_DOC_SILENT = 1
 SW_END_CONDITION_BLIND = 0
 SW_END_CONDITION_THROUGH_ALL = 1
 SW_END_CONDITION_MID_PLANE = 6
-# InsertSheetMetal3dBend / 草图折弯 PositionType（与属性栏图标顺序一致，同 jog）：
-# 折弯中心线=1，材料在内=2，材料在外=3，折弯在外=4。
-# 注意：不要用边法兰 swFlangePositionTypeBendCenterLine=4，否则会变成「折弯在外」导致 API 折弯失败。
-SW_BEND_POSITION_BEND_CENTERLINE = 1
-SW_BEND_POSITION_MATERIAL_INSIDE = 2
-SW_BEND_POSITION_MATERIAL_OUTSIDE = 3
-SW_BEND_POSITION_BEND_OUTSIDE = 4
+# SW2025 native verification 2026-11-12: creation BendPos=0 reopens as
+# ISketchedBendFeatureData.PositionType=4 (centerline). Creation 1 reopens
+# as material-inside=1, and creation 4 is rejected. Do not conflate enums.
+SW_BEND_POSITION_BEND_CENTERLINE = 0
+SW_BEND_POSITION_MATERIAL_INSIDE = 1
+SW_BEND_POSITION_MATERIAL_OUTSIDE = 2
+SW_BEND_POSITION_BEND_OUTSIDE = 3
 SW_ARC_DIRECTION_CLOCKWISE = -1
 SW_ARC_DIRECTION_COUNTERCLOCKWISE = 1
 SW_START_CONDITION_SKETCH_PLANE = 0
@@ -736,6 +736,7 @@ class GenerationResult:
     auto_bend_failed_count: int = 0
     bend_allowance_verified: bool = False
     k_factor_readback: float | None = None
+    bend_deduction_readback_mm: float | None = None
     relief_step_used: int = 0
     bend_attempts: tuple[dict, ...] = ()
     bend_group_attempts: tuple[dict, ...] = ()
@@ -3597,7 +3598,7 @@ def _create_bend_feature(
     if not planar_faces:
         raise BendRejectedError(bend_indices, relief_step=relief_step)
 
-    # 写死：折弯位置仅 BendCenterline=1，禁止再试其它 BendPos。
+    # 只使用实机验证的中心折弯线创建值0，禁止回退到改变折后尺寸的位置。
     position_candidates = (
         SW_BEND_POSITION_BEND_CENTERLINE,
     )
@@ -5400,6 +5401,7 @@ def generate_sheet_metal(
             cad_imported=cad_imported,
             bend_allowance_verified=bend_allowance is not None,
             k_factor_readback=allowance_readback if bend_allowance is not None and bend_allowance.mode == "k_factor" else None,
+            bend_deduction_readback_mm=allowance_readback*1000 if bend_allowance is not None and bend_allowance.mode=='bend_deduction' else None,
             relief_step_used=relief_step,
             bend_group_attempts=tuple(group_attempts),
             post_save_disconnect=post_save_note,
@@ -5517,19 +5519,22 @@ def export_flat_pattern_dxf(
     dxf_path: str | Path,
     *,
     close_document: bool = True,
+    purpose: str = 'cutting',
 ) -> Path:
     """把钣金零件的展开图导出成 DXF，供激光下料 / 折弯定位使用。
 
-    用 SolidWorks 自己的 ``IPartDoc::ExportFlatPatternView``，也就是
-    「展开 → 另存为 DXF」同一条路径，弯折线与轮廓都按实际展开尺寸输出。
+    使用 ExportToDWG2；切割文件仅轮廓，折弯参考文件另选 bend_reference。
     """
 
+    from sheet_cad_delivery import sheet_export_options,export_native_flat
+    sheet_export_options(purpose)
     if not on_task_sta():
         return run_on_task_sta(
             lambda: export_flat_pattern_dxf(
                 part_path,
                 dxf_path,
                 close_document=close_document,
+                purpose=purpose,
             ),
             timeout=SW_SESSION_CALL_TIMEOUT_SEC,
             task_name="export_flat_pattern_dxf",
@@ -5610,8 +5615,10 @@ def export_flat_pattern_dxf(
             lease.note_owned_document(model_title, handle_id=id(raw_model))
 
         part_doc = _as_interface(type_library, raw_model, "IPartDoc")
-        ok = part_doc.ExportFlatPatternView(str(target), 0)
-        if not ok or not target.is_file():
+        alignment=win32com.client.VARIANT(pythoncom.VT_ARRAY|pythoncom.VT_R8,[0.0]*12)
+        views=win32com.client.VARIANT(pythoncom.VT_EMPTY,None)
+        export_native_flat(part_doc,part,target,purpose=purpose,alignment=alignment,empty_views=views)
+        if not target.is_file():
             raise SolidWorksGenerationError(
                 "导出展开图失败：该零件可能不含钣金展开特征（只有钣金平板/折弯件才能导出）。"
             )

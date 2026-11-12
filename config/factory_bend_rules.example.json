@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "units": "mm",
+  "description": "No production defaults. Add only confirmed shop records: id, material, process, thickness_mm, radius_mm, angle_degrees, deduction_mm, direction(normal/reverse/both), position(centerline), per_bend(true), source, confirmed.",
+  "rules": []
+}

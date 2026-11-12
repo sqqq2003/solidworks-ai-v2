@@ -71,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="启动此 SLDWORKS.exe 并验证新 PID 的独占任务会话")
     parser.add_argument("--k-factor", type=float, default=None,
                         help="钣金：显式 K 因子 0~1，创建时传入并要求原生读回一致")
+    parser.add_argument('--bend-deduction',type=float,help='本厂每弯固定扣除，单位mm；不与K同时使用')
     parser.add_argument("--flat-only",action="store_true",help="已核对所选轮廓无折弯，仅需板厚；发现折弯线则拒绝")
     parser.add_argument('--line-role-review',type=Path,help='所选单件的来源绑定逐线审核 JSON')
     parser.add_argument("--flip", action="store_true", help="钣金：反向折弯")
@@ -210,7 +211,8 @@ def run_sheet(args: argparse.Namespace) -> int:
         index = args.profile - 1 if args.profile is not None else _largest_closed_profile_index(analysis)
         plan = flat_plan or build_plan(analysis, profile_index=index, thickness_mm=args.thickness,
             radius_mm=args.radius, angle_degrees=args.angle, k_factor=args.k_factor,
-            flip_direction=args.flip, bends_confirmed=False,line_role_review=review)
+            flip_direction=args.flip, bends_confirmed=False,line_role_review=review,
+            bend_deduction_mm=getattr(args,'bend_deduction',None))
         emit("plan",kind="sheet",plan=plan,cad_executed=False)
         return 3 if plan['pending'] else 0
     if not args.out:
@@ -237,9 +239,19 @@ def run_sheet(args: argparse.Namespace) -> int:
 
     allowance = None
     if not flat_only and args.k_factor is not None:
+        if getattr(args,'bend_deduction',None) is not None:raise ValueError('固定扣除与K不可同时指定')
         allowance, _ = resolve_bend_allowance_spec(
             thickness_mm=args.thickness, radius_mm=args.radius,
             angle_degrees=args.angle, mode="k_factor", k_factor=args.k_factor)
+    elif not flat_only and bends:
+        if getattr(args,'bend_deduction',None) is not None:
+            from bend_allowance import resolve_fixed_bend_deduction
+            allowance,_=resolve_fixed_bend_deduction(thickness_mm=args.thickness,radius_mm=args.radius,angle_degrees=args.angle,
+                deduction_mm=args.bend_deduction,material_name='explicit_operator_material_unconfirmed')
+        else:
+            from factory_bend_rules import shop_bend_spec
+            allowance,selection=shop_bend_spec(args.thickness,args.radius,args.angle,reverse=args.flip)
+            emit('progress',message=f"本厂每弯扣除 {allowance.bend_deduction_mm:g} mm，中心折弯线；材料牌号仍需确认。")
     generate=generate_sheet_metal if flat_only else generate_sheet_metal_with_relief_retries
     result = generate(
         analysis,
@@ -254,12 +266,12 @@ def run_sheet(args: argparse.Namespace) -> int:
         bend_allowance=allowance,
         cad_import=False if flat_only or scale is not None else None,
     )
-    if allowance is not None and (
-        not result.bend_allowance_verified
-        or result.k_factor_readback is None
-        or not math.isclose(result.k_factor_readback, allowance.k_factor, abs_tol=1e-8)
-    ):
+    if allowance is not None and (not result.bend_allowance_verified or (allowance.mode=='k_factor' and (
+        result.k_factor_readback is None or not math.isclose(result.k_factor_readback, allowance.k_factor, abs_tol=1e-8)))):
         raise RuntimeError("requested K factor was not verified; refusing success event")
+    if allowance is not None and allowance.mode=='bend_deduction' and (getattr(result,'bend_deduction_readback_mm',None) is None or
+            not math.isclose(result.bend_deduction_readback_mm,allowance.bend_deduction_mm,abs_tol=1e-8)):
+        raise RuntimeError('requested fixed deduction was not verified; refusing success event')
     verification = None
     if args.verify_reopen and not result.auto_bend_abandoned:
         from part_verification import verify_saved_part
@@ -334,6 +346,11 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     if args.k_factor is not None:
         allowance,_=resolve_bend_allowance_spec(thickness_mm=args.thickness,radius_mm=args.radius,
             angle_degrees=args.angle,mode='k_factor',k_factor=args.k_factor)
+    if getattr(args,'bend_deduction',None) is not None:
+        if allowance is not None:raise ValueError('固定扣除与K不可同时指定')
+        from bend_allowance import resolve_fixed_bend_deduction
+        allowance,_=resolve_fixed_bend_deduction(thickness_mm=args.thickness,radius_mm=args.radius,angle_degrees=args.angle,
+            deduction_mm=args.bend_deduction,material_name='explicit_operator_material_unconfirmed')
     results = export_all_sheet_parts(
         analysis,
         thickness_mm=args.thickness,
@@ -356,6 +373,7 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         "done",
         kind="sheet_batch",
         requested_k_factor=args.k_factor,
+        requested_bend_deduction_mm=getattr(args,'bend_deduction',None),
         parameter_source="explicit_operator_inputs",
         parameter_defaults_applied=[],
         total=len(results),
@@ -373,6 +391,7 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
                 "bend_count": item.bend_count,
                 "k_factor_readback":item.k_factor_readback,
                 "bend_allowance_verified":item.bend_allowance_verified,
+                "bend_deduction_readback_mm":item.bend_deduction_readback_mm,
                 "error": item.error if not item.ok else "",
             }
             for item in results

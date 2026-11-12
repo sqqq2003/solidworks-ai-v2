@@ -43,12 +43,18 @@ def build_desktop_job(values, action='plan', *, confirmed=False, flip=False, all
              'source':values['source'],'output':values['output'],'sw_exe':values['sw_exe'],
              'confirmed':confirmed,'flip':flip,'allow_inferred':allow_inferred}
         if kind=='sheet' and action!='analyze':
-            labels={'thickness':'板厚','radius':'内半径','angle':'折弯角度','k_factor':'K 因子'}
+            labels={'thickness':'板厚','radius':'内半径','angle':'折弯角度'}
+            if str(values.get('k_factor','')).strip():labels['k_factor']='K 因子'
             if flat_only:
                 labels={'thickness':'板厚'};job['flat_only']=True;job['flip']=False
             for key,label in labels.items():
                 if not str(values[key]).strip():raise ValueError('请填写本次任务的'+label)
                 job[key]=float(values[key])
+            if not flat_only and 'k_factor' not in job:
+                from factory_bend_rules import shop_bend_spec
+                spec,selection=shop_bend_spec(job['thickness'],job['radius'],job['angle'],reverse=flip)
+                job['bend_deduction_mm']=spec.bend_deduction_mm
+                job['factory_bend_selection']=selection
             job['profile']=int(values['profile'])
             scale=str(values.get('uniform_scale','')).strip()
             if scale:job['uniform_scale']=float(scale)

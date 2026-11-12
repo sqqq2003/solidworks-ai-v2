@@ -19,6 +19,10 @@ def main():
     p.add_argument('--profile', type=int, default=0, help='zero-based contour index')
     for key in ('thickness','radius','angle','k-factor'):
         p.add_argument('--'+key, type=float)
+    p.add_argument('--bend-deduction',type=float,help='explicit shop deduction in mm per bend; mutually exclusive with K')
+    p.add_argument('--bend-rule-table',type=Path)
+    p.add_argument('--material',default='')
+    p.add_argument('--process',default='')
     p.add_argument('--direction', choices=('normal','reverse'))
     p.add_argument('--confirm-bends', action='store_true', help='operator confirmed analyzer bend candidates')
     p.add_argument('--line-role-review',type=Path,help='source-bound explicit per-line role review JSON')
@@ -39,11 +43,19 @@ def main():
         analysis = analyze_cad_file(args.source)
         from line_role_review import load_line_role_review
         review=load_line_role_review(args.line_role_review) if args.line_role_review else None
+        factory=None
+        if args.bend_rule_table:
+            from factory_bend_rules import load_factory_bend_rules,select_factory_bend_rule
+            if args.direction is None:raise ValueError('factory selection requires explicit --direction')
+            loaded=load_factory_bend_rules(args.bend_rule_table)
+            factory=select_factory_bend_rule(loaded['table'],material=args.material,process=args.process,
+                thickness_mm=args.thickness,radius_mm=args.radius,angle_degrees=args.angle,direction=args.direction)
+            factory['table_file_sha256']=loaded['file_sha256']
         plan = build_plan(analysis, profile_index=args.profile, thickness_mm=args.thickness,
             radius_mm=args.radius, angle_degrees=args.angle, k_factor=args.k_factor,
             flip_direction=None if args.direction is None else args.direction == 'reverse',
             units_confirmed=args.confirm_unitless_mm, relief_bend_indices=args.relief_bends,
-            bends_confirmed=args.confirm_bends,line_role_review=review)
+            bends_confirmed=args.confirm_bends,line_role_review=review,bend_deduction_mm=args.bend_deduction,factory_rule=factory)
         if plan['source_sha256']!=source_before or file_hash(args.source)!=source_before:
             raise ValueError('source changed during analysis or review; regenerate plan')
         report = {'plan': plan}
