@@ -81,7 +81,11 @@ def inspect_dxf(path: str | Path) -> dict:
                         'status':'inventory_only'})
     if _digest(source) != before:
         raise ValueError('读取期间文件发生变化，请重新检查。')
+    from drawing_understanding import inspect_drawing,summary
+    evidence=inspect_drawing(source)
+    if evidence['source_sha256']!=before:raise ValueError('读取期间文件发生变化，请重新检查。')
     return {'schema_version': 1, 'status': 'review_required', 'source': str(source),
+        'understanding':{**summary(evidence),'open_entity_count':len(evidence['open_entity_ids'])},
         'sha256': before, 'dxf_units_code': document.units,
         'unit_label': 'mm' if document.units == 4 else 'unconfirmed',
         'scope': 'modelspace_only', 'entity_count': len(model),
@@ -94,7 +98,7 @@ def inspect_dxf(path: str | Path) -> dict:
         'caveats': ['只读概览不提取完整轮廓，也不验证零件或尺寸。',
             '显示标注与DXF存储测量值不同仅提示复核，不判定哪个值正确。',
             '布局仅统计实体种类和数量，未核对布局中的标注、几何或块内文字。',
-            '块内文字和外部引用未展开检查。']}
+            '原始图形预览不展开块；图元证据另行展开支持的块，外部引用仍未读取。']}
 
 
 def format_overview(result: dict) -> str:
@@ -114,6 +118,13 @@ def format_overview(result: dict) -> str:
         lines.append('  布局中有内容，当前概览和图形预览不检查布局；请在 CAD 中核对。')
     lines.extend(['', '图中文字（最多100条）：'])
     lines.extend('  ' + item['text'] for item in result['texts'])
+    if result.get('understanding'):
+        evidence=result['understanding']
+        lines.extend(['','图元证据与零件候选（尚未确认）：',
+            f"含块展开和布局共 {evidence['entity_count']} 条记录；开放图元 {evidence['open_entity_count']} 条；待复核 {evidence['flagged_count']} 条。",
+            '候选：'+', '.join(h['family'] for h in evidence['hypotheses']),
+            '待核实：'+(', '.join(evidence['issues']) or '零件类别、视图对应、参数来源与特征用途'),
+            '开放线尚未判为折弯线；候选方案不能直接执行 CAD。'])
     lines.extend(['', *result['caveats'], '本结果不能作为生产参数或制造放行依据。'])
     return '\n'.join(lines)
 
