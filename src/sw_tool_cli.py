@@ -293,6 +293,9 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     一个 JSON 事件。单件失败只标记该件失败并继续下一件，不中断整批；但未知
     原生失败（会话断连等）仍按现有安全策略停止后续 CAD 写入。
     """
+    if getattr(args,'uniform_scale',None) is not None or getattr(args,'preserve_circle_holes',False):
+        emit('error',message='整图批量入口暂不支持缩放或保持孔径选项；请使用单件任务，未执行 CAD。',cad_executed=False)
+        return 2
     if not validate_sheet_generation_parameters(args):
         return 2
     emit("progress", message="正在识别图纸全部钣金轮廓…")
@@ -321,12 +324,17 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         message=f"识别到 {len(jobs)} 块候选轮廓，开始串行导出到 {out_root}…",
     )
 
+    allowance=None
+    if args.k_factor is not None:
+        allowance,_=resolve_bend_allowance_spec(thickness_mm=args.thickness,radius_mm=args.radius,
+            angle_degrees=args.angle,mode='k_factor',k_factor=args.k_factor)
     results = export_all_sheet_parts(
         analysis,
         thickness_mm=args.thickness,
         radius_mm=args.radius,
         angle_degrees=args.angle,
         flip_direction=args.flip,
+        bend_allowance=allowance,
         auto_bend=args.auto_bend,
         output_dir=out_root,
         progress=lambda text: emit("progress", message=text),
@@ -334,25 +342,31 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
 
     ok = sum(1 for item in results if item.ok)
     failed = [item for item in results if not item.ok]
+    completed_indices={item.job.profile_index for item in results}
+    not_run=[job.label for job in jobs if not job.text_frame and job.profile_index not in completed_indices]
     # 单件失败不 emit error（否则 execute_job 会把整批判为 failed）；
     # 通过 done 事件的 failed 计数与 status=degraded 表达局部失败。
     emit(
         "done",
         kind="sheet_batch",
+        requested_k_factor=args.k_factor,
         parameter_source="explicit_operator_inputs",
         parameter_defaults_applied=[],
         total=len(results),
         ok=ok,
         failed=len(failed),
+        not_run=not_run,
         output_dir=str(out_root),
         mechanical_acceptance="unverified",
-        status="degraded" if failed else "passed",
+        status="degraded" if failed or not_run else "passed",
         parts=[
             {
                 "label": item.job.label,
                 "path": str(item.path) if item.path else None,
                 "status": item.status,
                 "bend_count": item.bend_count,
+                "k_factor_readback":item.k_factor_readback,
+                "bend_allowance_verified":item.bend_allowance_verified,
                 "error": item.error if not item.ok else "",
             }
             for item in results
@@ -363,7 +377,7 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
             else f"批量导出完成：成功 {ok}/{len(results)}（{len(failed)} 件失败），目录 {out_root}"
         ),
     )
-    return 3 if failed else 0
+    return 3 if failed or not_run else 0
 
 
 def run_roller(args: argparse.Namespace) -> int:
@@ -493,6 +507,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.batch and (args.mode != 'sheet' or args.plan_only or args.analyze_only):
         emit('error', message='--batch 仅用于钣金生成，不能与 --plan-only 或 --analyze-only 同用；未执行 CAD。')
+        return 2
+    if args.batch and (args.uniform_scale is not None or args.preserve_circle_holes):
+        emit('error',message='整图批量入口暂不支持缩放或保持孔径选项；请使用单件任务，未执行 CAD。',cad_executed=False)
         return 2
     if args.mode == 'sheet' and not args.plan_only and not args.analyze_only:
         if not validate_sheet_generation_parameters(args):

@@ -132,7 +132,8 @@ class ParameterProvenanceTests(unittest.TestCase):
     def test_batch_explicit_generation_preserves_values(self):
         args = sw_tool_cli.build_parser().parse_args(['--mode', 'sheet', '--input', str(self.source), '--batch',
             '--batch-out-dir', str(self.source.parent / 'batch'), '--thickness', '2.5', '--radius', '1', '--angle', '80'])
-        item = SimpleNamespace(ok=True, job=SimpleNamespace(label='synthetic'), path=None, status='passed', bend_count=0)
+        from batch_export import SheetPartResult,discover_sheet_parts
+        item = SheetPartResult(job=discover_sheet_parts(self.analysis)[0],ok=True)
         with patch('sw_tool_cli.emit') as emit, patch('batch_export.export_all_sheet_parts', return_value=[item]) as native:
             self.assertEqual(sw_tool_cli.run_sheet_batch(args), 0)
         self.assertEqual(tuple(native.call_args.kwargs[key] for key in ('thickness_mm', 'radius_mm', 'angle_degrees')), (2.5, 1.0, 80.0))

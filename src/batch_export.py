@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -19,7 +20,7 @@ from solidworks_generator import (
     generate_sheet_metal_with_relief_retries,
     profile_bend_indices,
 )
-from sw_session import SessionOwnershipError, recycle_exclusive_session
+from sw_session import SessionOwnershipError, SwCallTimeoutError, is_com_server_disconnect, recycle_exclusive_session
 from resume_manifest import fingerprint, verified_output, write_record
 
 logger = logging.getLogger(__name__)
@@ -105,6 +106,8 @@ class SheetPartResult:
     bend_sketch_line_count: int = 0
     skipped: bool = False
     resume_verified: bool = False
+    k_factor_readback: float | None = None
+    bend_allowance_verified: bool = False
 
     @property
     def status(self) -> str:
@@ -449,6 +452,7 @@ def _export_jobs(
                 f"折弯 {len(job.bend_indices)} 条，板厚 {part_thickness:g} mm）…"
             )
         t0 = time.monotonic()
+        session_failed=False
         try:
             result: GenerationResult = generate_sheet_metal_with_relief_retries(
                 analysis,
@@ -459,7 +463,7 @@ def _export_jobs(
                 angle_degrees,
                 output,
                 flip_direction=flip_direction,
-                bend_allowance=bend_allowance,
+                bend_allowance=bend_allowance if job.bend_indices else None,
                 auto_bend=auto_bend and bool(job.bend_indices),
                 progress=(
                     (lambda text, label=job.label: progress(f"{label}：{text}"))
@@ -467,9 +471,17 @@ def _export_jobs(
                     else None
                 ),
             )
+            if bend_allowance is not None and job.bend_indices:
+                if not result.bend_allowance_verified:
+                    raise RuntimeError('requested batch bend allowance was not verified')
+                if bend_allowance.mode=='k_factor' and (result.k_factor_readback is None or
+                        not math.isclose(result.k_factor_readback,bend_allowance.k_factor,abs_tol=1e-8)):
+                    raise RuntimeError('requested batch K factor differs from native readback')
             item = SheetPartResult(
                 job=job,
                 ok=True,
+                k_factor_readback=getattr(result,'k_factor_readback',None) if job.bend_indices else None,
+                bend_allowance_verified=bool(getattr(result,'bend_allowance_verified',False)) if job.bend_indices else False,
                 path=result.path,
                 auto_bent=result.auto_bent,
                 auto_bend_abandoned=result.auto_bend_abandoned,
@@ -504,6 +516,7 @@ def _export_jobs(
                     len(job.bend_indices),
                 )
         except Exception as error:  # noqa: BLE001 - 单件失败不中断整批
+            session_failed=isinstance(error,(SessionOwnershipError,SwCallTimeoutError)) or is_com_server_disconnect(error)
             item = SheetPartResult(
                 job=job,
                 ok=False,
@@ -519,6 +532,9 @@ def _export_jobs(
                 on_result(item)
             except Exception:  # noqa: BLE001
                 logger.exception("on_result 回调失败")
+        if session_failed:
+            if progress:progress('原生会话状态不明，已停止后续 CAD 写入；保留已生成文件和失败记录。')
+            break
     ok = sum(1 for item in results if item.ok)
     manual = [item for item in results if item.ok and item.auto_bend_abandoned]
     partial = [
