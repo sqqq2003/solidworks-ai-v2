@@ -19,7 +19,8 @@ def main(argv=None):
         result=inspect_drawing(args.input)
         payloads={'evidence.json':result,'summary.json':summary(result),
                   'regions-and-roles.json':result['region_analysis'],
-                  'callouts.json':result['callout_analysis']}
+                  'callouts.json':result['callout_analysis'],'annotations.json':result['annotation_analysis'],
+                  'hole-patterns.json':result['hole_pattern_analysis']}
         if result['proposed_plan'] is not None:payloads['proposed-plan.json']=result['proposed_plan']
         if result['proposed_tree'] is not None:payloads['proposed-tree.json']=result['proposed_tree']
         encoded={k:json.dumps(v,ensure_ascii=False,indent=2,allow_nan=False) for k,v in payloads.items()}

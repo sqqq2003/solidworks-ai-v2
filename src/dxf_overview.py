@@ -143,6 +143,10 @@ def format_overview(result: dict) -> str:
             statuses=callouts['status_counts']
             lines.extend([f"焊接/打码说明 {callouts['note_count']} 条：引线关联候选 {statuses.get('linked_candidate',0)} 组，歧义 {statuses.get('ambiguous',0)} 组，未定位 {statuses.get('unresolved',0)} 组。",
                           '红色仅是制造标记提示；焊接线、折弯线用途仍需确认。'])
+        if evidence.get('annotation_summary'):
+            a=evidence['annotation_summary'];p=evidence['hole_pattern_summary']
+            lines.extend([f"尺寸来源明确的标注图元 {a['dimension_component_count']} 条；数字附近尺寸线候选 {a['numeric_line_candidate_count']} 条（不自动删除）。",
+                          f"参数化孔阵列候选 {p['count']} 组：种子孔、数量、间距及位置参数已记录；尚未创建原生阵列特征。"])
     lines.extend(['', *result['caveats'], '本结果不能作为生产参数或制造放行依据。'])
     return '\n'.join(lines)
 

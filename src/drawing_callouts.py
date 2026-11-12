@@ -2,18 +2,11 @@
 from collections import Counter
 import math
 
-from drawing_notes import is_non_bend_mark_note
+from drawing_notes import line_instruction_intent
 
 
 def _intent(text):
-    compact = ''.join(text.split())
-    if any(value in compact for value in ('不是焊接', '非焊接', '不是打码', '非打码')):
-        return 'ambiguous_mark_note'
-    if is_non_bend_mark_note(compact):
-        return 'non_bend_mark'
-    if '焊接线' in compact or '打码线' in compact:
-        return 'mark_annotation'
-    return None
+    return line_instruction_intent(text)
 
 
 def _context(row):
@@ -61,7 +54,8 @@ def associate_mark_callouts(rows, *, units_confirmed, max_comparisons=100000, in
     """
     if type(max_comparisons) is not int or not 1 <= max_comparisons <= 1000000:
         raise ValueError('bounded comparison budget required')
-    valid = [row for row in rows if row['geometry'] and not row['flags'] and row.get('style_visible', True)]
+    valid = [row for row in rows if row['geometry'] and not row['flags'] and row.get('style_visible', True)
+             and not row.get('annotation_parent_id')]
     notes = [row for row in valid if row['type'] in {'TEXT', 'MTEXT', 'ATTRIB'} and _intent(row['geometry']['text'])]
     leaders = [row for row in valid if row['type'] == 'LEADER']
     from drawing_exploded_leaders import derive_leaders

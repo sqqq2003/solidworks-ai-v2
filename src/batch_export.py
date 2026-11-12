@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -43,6 +43,8 @@ class SheetPartJob:
     size_hint: str = ""
     # 轮廓内是否含图纸文字：图例框/焊接打码说明框等，不是可生产零件。
     text_frame: bool = False
+    line_role_pending: tuple[str,...] = ()
+    line_role_review_sha256: str | None = None
 
 
 def format_sheet_part_name(sequence: int, quantity: int, thickness_mm: float) -> str:
@@ -186,15 +188,14 @@ def stamping_target_indices(
     analysis: DrawingAnalysis,
     located: list[tuple[int, tuple[float, float, float, float]]],
 ) -> frozenset[int]:
-    """找出被「打码焊接线，不用折弯」文字标注的零件索引。
+    """旧式邻近范围候选；不得作为取消整件折弯的依据。
 
     图纸里这类说明文字通常写在一个文字框（图例框/说明框）内部，紧挨着
     它要说明的那块板。规则：打码文字所在的封闭轮廓是说明框，其「紧邻的
     实体零件」（水平相邻且垂直有重叠、或垂直相邻且水平有重叠、距离最近的
     非文字框候选）就是被标记为打码线、不折弯的零件。
 
-    返回该零件在 profiles 里的下标集合；这些零件的折弯线应视为打码线，
-    不参与折弯。
+    仅为兼容保留，当前生成路径不使用此猜测决定折弯用途。
     """
     stamping_texts = [
         t for t in analysis.text_entities if _stamping_note_keywords(t.text)
@@ -246,23 +247,19 @@ def part_bend_indices(
     profile_index: int,
     *,
     stamping_targets: frozenset[int] | None = None,
+    line_role_review=None,
 ) -> tuple[int, ...]:
-    """该件的折弯线（并集规则；剔除内孔中心十字线）。单件生成与批量共用。
+    """单件和批量共用的折弯选择；特殊注记需明确范围及来源绑定审核。
 
-    若该件被「打码焊接线，不用折弯」文字标注（见 ``stamping_target_indices``），
-    其上的红线是打码线而非折弯线，返回空折弯。
+    stamping_targets 仅保留参数兼容，不再授权清除整件折弯。
     """
-    if stamping_targets and profile_index in stamping_targets:
-        return ()
-    profile = analysis.profiles[profile_index]
-    holes = [
-        analysis.profiles[i]
-        for i in contained_hole_indices(analysis.profiles, profile_index)
-    ]
-    return profile_bend_indices(profile, analysis.bend_lines, holes)
+    from sheet_line_policy import select_sheet_lines
+    decision=select_sheet_lines(analysis,profile_index,line_role_review)
+    if decision['pending']:raise ValueError('焊接/反刀等特殊注记的线段范围或方向待确认：'+','.join(decision['pending']))
+    return decision['bend_indices']
 
 
-def discover_sheet_parts(analysis: DrawingAnalysis) -> tuple[SheetPartJob, ...]:
+def discover_sheet_parts(analysis: DrawingAnalysis, *, line_role_reviews=None) -> tuple[SheetPartJob, ...]:
     """外轮廓候选。顺序从上到下、从左到右；厚度和件数从图纸文字读取。"""
 
     located: list[tuple[int, tuple[float, float, float, float]]] = []
@@ -273,12 +270,14 @@ def discover_sheet_parts(analysis: DrawingAnalysis) -> tuple[SheetPartJob, ...]:
         profile = analysis.profiles[profile_index]
         bounds = primitive_bounds(profile)
         located.append((profile_index, bounds))
-    # 被「打码焊接线，不用折弯」文字标注的零件：其红线是打码线，不算折弯。
-    stamping_targets = stamping_target_indices(analysis, located)
+    # 文字说明保留原候选线，未定位的特殊用途不能按最近零件直接清零。
+    from sheet_line_policy import select_sheet_lines
+    decisions={}
     for profile_index, _bounds in located:
         profile = analysis.profiles[profile_index]
+        decisions[profile_index]=select_sheet_lines(analysis,profile_index,(line_role_reviews or {}).get(profile_index))
         pending[profile_index] = (
-            part_bend_indices(analysis, profile_index, stamping_targets=stamping_targets),
+            decisions[profile_index]['bend_indices'],
             profile_area(profile),
         )
     annotations = annotate_sheet_parts(located, list(analysis.text_entities))
@@ -305,6 +304,8 @@ def discover_sheet_parts(analysis: DrawingAnalysis) -> tuple[SheetPartJob, ...]:
                 quantity_source="" if note is None else note.quantity_source,
                 size_hint=size_hint,
                 text_frame=bool(text_inside),
+                line_role_pending=decisions[profile_index]['pending'],
+                line_role_review_sha256=decisions[profile_index]['review_sha256'],
             )
         )
     return tuple(jobs)
@@ -325,6 +326,7 @@ def export_all_sheet_parts(
     on_result: Callable[[SheetPartResult], None] | None = None,
     selected_labels: Sequence[str] | None = None,
     jobs: Sequence[SheetPartJob] | None = None,
+    line_role_reviews=None,
 ) -> list[SheetPartResult]:
     """对图上每块外轮廓导出一个 SLDPRT；单件失败跳过并继续。
 
@@ -340,7 +342,15 @@ def export_all_sheet_parts(
     ensure_dirs()
     out_root = output_dir or export_dir_for(analysis.path.stem)
     out_root.mkdir(parents=True, exist_ok=True)
-    all_jobs = tuple(jobs) if jobs is not None else discover_sheet_parts(analysis)
+    all_jobs = tuple(jobs) if jobs is not None else discover_sheet_parts(analysis,line_role_reviews=line_role_reviews)
+    from sheet_line_policy import select_sheet_lines,instruction_intents
+    if jobs is not None and (line_role_reviews or instruction_intents(analysis)):
+        selected=[]
+        for job in all_jobs:
+            decision=select_sheet_lines(analysis,job.profile_index,(line_role_reviews or {}).get(job.profile_index))
+            selected.append(replace(job,bend_indices=decision['bend_indices'],line_role_pending=decision['pending'],
+                                    line_role_review_sha256=decision['review_sha256']))
+        all_jobs=tuple(selected)
     # 疑似文字框（图例框、焊接打码说明框）不是可生产零件，默认排除。
     # 调用方若已显式确认这些候选是可生产零件，可传 jobs 时把 text_frame 置 False。
     frames = [job for job in all_jobs if job.text_frame]
@@ -383,7 +393,7 @@ def export_all_sheet_parts(
         return _export_jobs(
             analysis, numbered, out_root, thickness_mm, radius_mm, angle_degrees,
             flip_direction, bend_allowance, auto_bend, progress,
-            skip_existing, on_result,
+            skip_existing, on_result, line_role_reviews,
         )
     finally:
         _swg.CLOSE_SAVED_DOCS = previous_close
@@ -392,10 +402,24 @@ def export_all_sheet_parts(
 def _export_jobs(
     analysis, numbered_jobs, out_root, thickness_mm, radius_mm, angle_degrees,
     flip_direction, bend_allowance, auto_bend, progress,
-    skip_existing=False, on_result=None,
+    skip_existing=False, on_result=None, line_role_reviews=None,
 ) -> list[SheetPartResult]:
     results: list[SheetPartResult] = []
     for sequence, job in numbered_jobs:
+        try:
+            if job.line_role_pending:raise ValueError('焊接/反刀文字范围待核对：'+','.join(job.line_role_pending))
+            if job.line_role_review_sha256:
+                from sheet_line_policy import select_sheet_lines
+                decision=select_sheet_lines(analysis,job.profile_index,(line_role_reviews or {}).get(job.profile_index))
+                if (decision['pending'] or decision['review_sha256']!=job.line_role_review_sha256
+                        or decision['bend_indices']!=job.bend_indices):raise ValueError('逐线审核过期或未随任务提交')
+        except ValueError as error:
+            item=SheetPartResult(job=job,ok=False,error=str(error));results.append(item)
+            if progress:progress(f'{job.label} 未生成：{error}')
+            if on_result:
+                try:on_result(item)
+                except Exception:logger.exception('on_result callback failed for pending line review')
+            continue
         part_thickness = resolved_part_thickness(job, thickness_mm)
         filename = format_sheet_part_name(sequence, job.quantity, part_thickness)
         canonical = out_root / filename

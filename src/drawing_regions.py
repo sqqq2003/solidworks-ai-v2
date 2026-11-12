@@ -84,7 +84,7 @@ def propose_regions(rows, plan, *, units_confirmed, layout_name='Model', callout
             if other is not region and _contains(region['bounds'], other['bounds']):
                 region['nested_region_candidates'].append(other['id'])
         for row in rows:
-            if row['flags']:
+            if row['flags'] or row.get('annotation_parent_id'):
                 continue
             envelope = _geometry_bounds(row)
             if envelope and _contains(region['bounds'], envelope):
@@ -95,7 +95,7 @@ def propose_regions(rows, plan, *, units_confirmed, layout_name='Model', callout
         regions[index]['reading_order'] = number
 
     text_rows = [row for row in rows if row['type'] in {'TEXT', 'MTEXT', 'ATTRIB'}
-                 and row['geometry'] and not row['flags']]
+                 and row['geometry'] and not row['flags'] and not row.get('annotation_parent_id')]
     texts = [SimpleNamespace(text=row['geometry']['text'], x=row['geometry']['insert'][0],
                              y=row['geometry']['insert'][1], height=row['geometry'].get('height', 0))
              for row in text_rows]
@@ -137,7 +137,9 @@ def propose_regions(rows, plan, *, units_confirmed, layout_name='Model', callout
             candidates.append({'role': 'annotation', 'basis': 'entity_type'})
         elif row['type']=='LEADER':
             candidates.append({'role':'leader_annotation','basis':'entity_type'})
-        if row['geometry'] and not row['flags']:
+        if row.get('annotation_parent_id'):
+            candidates.append({'role':'dimension_component','basis':row['annotation_parent_id']})
+        if row['geometry'] and not row['flags'] and not row.get('annotation_parent_id'):
             for feature in features:
                 if row['id'] in feature['sources']:
                     role = {'contour': 'closed_contour', 'hole': 'hole',
@@ -160,17 +162,19 @@ def propose_regions(rows, plan, *, units_confirmed, layout_name='Model', callout
                     candidates.append({'role':'manufacturing_mark','basis':'red_color_hint_only'})
         linked_targets=[]
         for entry in (callouts or {}).get('entries',[]):
-            if entry['status']=='linked_candidate' and entry['intent']=='non_bend_mark':
-                linked_targets.extend(target for target in entry['targets'] if target['entity_id']==row['id'])
+            if entry['status']=='linked_candidate' and entry['intent'] in {'non_bend_mark','reverse_bend'}:
+                linked_targets.extend({**target,'intent':entry['intent']} for target in entry['targets'] if target['entity_id']==row['id'])
         for target in linked_targets:
-            candidates.append({'role':'weld_or_stamp_mark','basis':'leader_annotation',
+            candidates.append({'role':'reverse_bend' if target['intent']=='reverse_bend' else 'weld_or_stamp_mark','basis':'leader_annotation',
                                'segment_index':target['segment_index']})
         hinted = {('weld_mark' if c['role']=='weld_or_stamp_mark' else c['role'])
                   for c in candidates if c['basis'] in {'style_hint_only','leader_annotation'}}
+        if 'reverse_bend' in hinted:hinted.discard('bend')
         roles.append({'entity_id': row['id'], 'candidates': candidates,
                       'pending': ['role_conflict'] if len(hinted) > 1 else ['operator_role_confirmation'],
                       'confirmed': False})
-        if linked_targets:roles[-1]['pending'].append('non_bend_callout_evidence_requires_review')
+        if any(t['intent']=='non_bend_mark' for t in linked_targets):roles[-1]['pending'].append('non_bend_callout_evidence_requires_review')
+        if any(t['intent']=='reverse_bend' for t in linked_targets):roles[-1]['pending'].append('reverse_bend_direction_reference_required')
 
     links = []
     for index, first in enumerate(regions):

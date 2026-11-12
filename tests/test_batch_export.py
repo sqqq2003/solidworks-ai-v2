@@ -92,9 +92,9 @@ class DiscoverSheetPartsTests(unittest.TestCase):
                 self.assertEqual(len(exported), 1)
 
 
-    def test_stamping_note_target_has_no_bends(self) -> None:
+    def test_stamping_note_never_silently_clears_neighbor_part_bends(self) -> None:
         # 「打码焊接线，不用折弯」文字写在一个说明框里，紧邻它标注的零件。
-        # 该零件的红线应判为打码线（折弯清零），其余零件的折弯线保留。
+        # 邻近说明只能提示复核，不能据此把整件所有折弯清零。
         from cad_analyzer import DrawingText
         outer_a = _rect(0, 0, 100, 80)          # 有折弯的普通零件
         bend_a = _line((10, 40), (90, 40), bend=True)
@@ -113,7 +113,9 @@ class DiscoverSheetPartsTests(unittest.TestCase):
         )
         jobs = discover_sheet_parts(analysis)
         by_index = {job.profile_index: job for job in jobs}
-        # part_c（profile#2）折弯应清零。
+        # part_c 的零基索引是1，索引2是说明框；旧测试检查错了对象。
+        self.assertEqual(by_index[1].bend_indices, (1,))
+        self.assertIn('special_line_text_requires_scope_review',by_index[1].line_role_pending)
         self.assertEqual(by_index[2].bend_indices, ())
         # outer_a（profile#0）折弯保留。
         self.assertEqual(by_index[0].bend_indices, (0,))

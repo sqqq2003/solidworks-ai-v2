@@ -72,6 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--k-factor", type=float, default=None,
                         help="钣金：显式 K 因子 0~1，创建时传入并要求原生读回一致")
     parser.add_argument("--flat-only",action="store_true",help="已核对所选轮廓无折弯，仅需板厚；发现折弯线则拒绝")
+    parser.add_argument('--line-role-review',type=Path,help='所选单件的来源绑定逐线审核 JSON')
     parser.add_argument("--flip", action="store_true", help="钣金：反向折弯")
     parser.add_argument(
         "--no-auto-bend",
@@ -173,6 +174,8 @@ def run_sheet(args: argparse.Namespace) -> int:
     if warning:
         emit('error',message=warning)
         return 1
+    from line_role_review import load_line_role_review
+    review=load_line_role_review(args.line_role_review) if getattr(args,'line_role_review',None) else None
 
     scale=getattr(args,'uniform_scale',None)
     preserve_holes=getattr(args,'preserve_circle_holes',False)
@@ -195,7 +198,7 @@ def run_sheet(args: argparse.Namespace) -> int:
     if flat_only:
         from sheet_metal_pipeline import build_plan
         index=args.profile-1 if args.profile is not None else _largest_closed_profile_index(analysis)
-        flat_plan=build_plan(analysis,profile_index=index,thickness_mm=args.thickness,bends_confirmed=True)
+        flat_plan=build_plan(analysis,profile_index=index,thickness_mm=args.thickness,bends_confirmed=True,line_role_review=review)
         if flat_plan['bend_indices']:
             emit('error',message='所选轮廓存在折弯线，不能按无折弯平板生成。',cad_executed=False)
             return 2
@@ -207,7 +210,7 @@ def run_sheet(args: argparse.Namespace) -> int:
         index = args.profile - 1 if args.profile is not None else _largest_closed_profile_index(analysis)
         plan = flat_plan or build_plan(analysis, profile_index=index, thickness_mm=args.thickness,
             radius_mm=args.radius, angle_degrees=args.angle, k_factor=args.k_factor,
-            flip_direction=args.flip, bends_confirmed=False)
+            flip_direction=args.flip, bends_confirmed=False,line_role_review=review)
         emit("plan",kind="sheet",plan=plan,cad_executed=False)
         return 3 if plan['pending'] else 0
     if not args.out:
@@ -226,7 +229,7 @@ def run_sheet(args: argparse.Namespace) -> int:
     profile = analysis.profiles[profile_index]
     from batch_export import part_bend_indices
 
-    bends = part_bend_indices(analysis, profile_index)
+    bends = part_bend_indices(analysis, profile_index,line_role_review=review)
     emit(
         "progress",
         message=f"轮廓 #{profile_index + 1}，折弯线 {len(bends)} 条，开始生成钣金…",
@@ -293,6 +296,9 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     一个 JSON 事件。单件失败只标记该件失败并继续下一件，不中断整批；但未知
     原生失败（会话断连等）仍按现有安全策略停止后续 CAD 写入。
     """
+    if getattr(args,'line_role_review',None):
+        emit('error',message='单份逐线审核不能用于整图；请使用批量逐件审核清单接口。',cad_executed=False)
+        return 2
     if getattr(args,'uniform_scale',None) is not None or getattr(args,'preserve_circle_holes',False):
         emit('error',message='整图批量入口暂不支持缩放或保持孔径选项；请使用单件任务，未执行 CAD。',cad_executed=False)
         return 2
@@ -510,6 +516,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.batch and (args.uniform_scale is not None or args.preserve_circle_holes):
         emit('error',message='整图批量入口暂不支持缩放或保持孔径选项；请使用单件任务，未执行 CAD。',cad_executed=False)
+        return 2
+    if args.line_role_review and (args.batch or args.mode!='sheet' or args.analyze_only or args.uniform_scale is not None):
+        emit('error',message='逐线审核文件当前仅支持未缩放的单件钣金；批量请由清单接口逐件传入审核。',cad_executed=False)
         return 2
     if args.mode == 'sheet' and not args.plan_only and not args.analyze_only:
         if not validate_sheet_generation_parameters(args):

@@ -61,7 +61,7 @@ def code_hash():
     root = Path(__file__).parent
     return digest({name: file_hash(root/name) for name in (
         'sheet_metal_pipeline.py', 'sheet_metal_windows.py', 'cad_analyzer.py',
-        'line_role_review.py','drawing_styles.py',
+        'line_role_review.py','drawing_styles.py','sheet_line_policy.py','drawing_notes.py',
         'solidworks_generator.py', 'profile_sanitize.py', 'profile_selection.py', 'profile_edit.py',
         'bend_allowance.py', 'sw_session.py', 'sw_owned_launch.py',
         'bridge_wiring.py', 'owned_document_lifetime.py',
@@ -87,17 +87,16 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
         if contained_hole_indices(analysis.profiles, index):
             raise ValueError('nested islands require explicit topology review')
     bends = profile_bend_indices(profile, analysis.bend_lines, [analysis.profiles[i] for i in holes])
-    reviewed=None
-    if line_role_review is not None:
-        from line_role_review import resolve_line_role_review
-        reviewed=resolve_line_role_review(analysis,profile_index,line_role_review,require_confirmed=False)
+    from sheet_line_policy import select_sheet_lines
+    decision=select_sheet_lines(analysis,profile_index,line_role_review)
+    reviewed=decision if line_role_review is not None else None
+    if reviewed is not None:
         bends_confirmed=reviewed['confirmed']
         if reviewed['confirmed']:bends=reviewed['bend_indices']
     relief = tuple(dict.fromkeys(relief_bend_indices))
     if any(type(i) is not int or i not in bends for i in relief):
         raise ValueError('relief indices must belong to selected bend lines')
-    pending = []
-    if reviewed is not None and not reviewed['confirmed']:pending.append('line_role_review')
+    pending = list(decision['pending'])
     if bends and not bends_confirmed:
         pending.append('bend_line_classification')
     for index in bends:

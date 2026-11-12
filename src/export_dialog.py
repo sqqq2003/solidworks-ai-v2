@@ -61,10 +61,11 @@ def list_part_rows(
         rows.append(
             PartRow(
                 label=label,
-                size_text=str(getattr(job, "size_hint", "") or ""),
+                size_text=str(getattr(job, "size_hint", "") or "")+('（特殊注记待核对）' if getattr(job,'line_role_pending',()) else ''),
                 thickness_text=text.strip(),
                 bend_count=bend_count,
                 quantity=quantity,
+                default_checked=not bool(getattr(job,'line_role_pending',())),
             )
         )
     return rows

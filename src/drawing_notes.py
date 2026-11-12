@@ -555,6 +555,20 @@ def is_non_bend_mark_note(text: str) -> bool:
     return has_mark and no_bend
 
 
+def line_instruction_intent(text: str):
+    """Text labels take precedence over color; scope still needs geometric evidence."""
+    compact=''.join(decode_solidworks_text(text).split())
+    if any(x in compact for x in ('不是焊接','非焊接','不是打码','非打码','非反刀','不是反刀')):
+        return 'ambiguous_mark_note'
+    reverse=any(x in compact for x in ('反刀','反向折弯','反折弯'))
+    mark=is_non_bend_mark_note(compact) or any(x in compact for x in ('焊接线','打码线','焊缝线'))
+    if reverse and mark:return 'ambiguous_mark_note'
+    if reverse:return 'reverse_bend'
+    if mark:return 'non_bend_mark'
+    if any(x in compact for x in ('焊接','点焊','满焊')):return 'weld_instruction'
+    return None
+
+
 def read_drawing_hints(path: str | Path) -> DrawingHints:
     """读取 DXF 文字提示；DWG 或读不了的文件返回空提示（不抛异常）。"""
 

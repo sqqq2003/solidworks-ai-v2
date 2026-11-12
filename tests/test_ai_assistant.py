@@ -101,7 +101,7 @@ class AssistantTests(unittest.TestCase):
 
     def test_tool_schema_has_no_writer_and_is_strict(self):
         schemas=tool_definitions()
-        self.assertEqual({item['name'] for item in schemas}, {'get_project_capabilities','calculate_mechanics','review_roller_instruction','preview_parametric_functions','analyze_selected_dxf','inspect_selected_dxf_evidence','prepare_selected_dxf_task','get_workbench_context'})
+        self.assertEqual({item['name'] for item in schemas}, {'get_project_capabilities','calculate_mechanics','review_roller_instruction','preview_parametric_functions','analyze_selected_dxf','inspect_selected_dxf_evidence','preview_selected_hole_pattern','prepare_selected_dxf_task','get_workbench_context'})
         for item in schemas:
             self.assertTrue(item['strict']);self.assertFalse(item['parameters']['additionalProperties'])
             self.assertEqual(set(item['parameters']['required']),set(item['parameters']['properties']))

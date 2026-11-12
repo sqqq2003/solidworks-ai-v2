@@ -69,8 +69,9 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
         if kind in {'TEXT','MTEXT','ATTRIB'}:
             text=entity.plain_text() if kind=='MTEXT' else str(entity.dxf.get('text',''))
             height=float(entity.dxf.get('char_height' if kind=='MTEXT' else 'height',0))*factor
+            rotation=entity.get_rotation() if kind=='MTEXT' else float(entity.dxf.get('rotation',0))
             return {'text':text[:2000],'text_truncated':len(text)>2000,
-                    'height':height,'insert':vector(entity.dxf.insert)},False
+                    'height':height,'rotation_degrees':float(rotation),'insert':vector(entity.dxf.insert)},False
         if kind=='DIMENSION':
             # Preserve stored annotations; never treat overrides as measured geometry.
             return {'dimension_type':int(entity.dxf.dimtype),'text':str(entity.dxf.get('text',''))[:2000],
@@ -84,7 +85,7 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
                     'path_type':int(entity.dxf.get('path_type',0))},False
         raise ValueError('unsupported entity retained as evidence')
 
-    def visit(entity,layout,parents=(),names=(),inherited_layer='0',uncertain=False,inherited_linetype='CONTINUOUS',inherited_rgb=None,inherited_visible=True):
+    def visit(entity,layout,parents=(),names=(),inherited_layer='0',uncertain=False,inherited_linetype='CONTINUOUS',inherited_rgb=None,inherited_visible=True,annotation_parent=None):
         nonlocal truncated
         if len(rows)>=max_entities:truncated=True;return
         kind=entity.dxftype();origin=getattr(entity,'origin_of_copy',None)
@@ -106,6 +107,7 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
              'effective_rgb':effective_rgb,'color_source':color_source,'style_visible':visible,
              'linetype':raw_linetype,'effective_linetype':effective_linetype,'flags':[],
              'role':'unconfirmed','geometry':None}
+        if annotation_parent is not None:row['annotation_parent_id']=annotation_parent
         rows.append(row)
         if uncertain:row['flags'].append('ancestor_transform_requires_review')
         if kind=='INSERT':
@@ -124,11 +126,11 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
             if nonuniform:row['flags'].append('nonuniform_block_transform')
             if entity.mcount>1 and entity.attribs:row['flags'].append('array_attributes_not_fully_expanded')
             ancestry=(*parents,{'handle':handle,'name':name,'instance_id':row['id']})
-            for attr in entity.attribs:visit(attr,layout,ancestry,names,layer,uncertain or nonuniform,effective_linetype,effective_rgb,visible)
+            for attr in entity.attribs:visit(attr,layout,ancestry,names,layer,uncertain or nonuniform,effective_linetype,effective_rgb,visible,annotation_parent)
             def skipped(child,reason):
                 # Retain the original entity and explain that its geometry was not transformed.
                 if len(rows)<max_entities:
-                    visit(child,layout,ancestry,(*names,name.casefold()),layer,True,effective_linetype,effective_rgb,visible)
+                    visit(child,layout,ancestry,(*names,name.casefold()),layer,True,effective_linetype,effective_rgb,visible,annotation_parent)
                     rows[-1]['flags'].append('block_transform_skipped:'+str(reason)[:300])
                 else:
                     nonlocal truncated
@@ -139,14 +141,14 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
                     if len(rows)>=max_entities:truncated=True;break
                     instance_path=(*parents,{'handle':handle,'name':name,'instance_id':row['id'],'array_index':instance_index})
                     for child in instance.virtual_entities(skipped_entity_callback=skipped):
-                        visit(child,layout,instance_path,(*names,name.casefold()),layer,uncertain or nonuniform,effective_linetype,effective_rgb,visible)
+                        visit(child,layout,instance_path,(*names,name.casefold()),layer,uncertain or nonuniform,effective_linetype,effective_rgb,visible,annotation_parent)
                         if len(rows)>=max_entities:truncated=True;break
             except (ValueError,ezdxf.DXFError) as error:row['flags'].append('block_expansion_failed:'+str(error)[:300])
             return
         try:
             data,exact=geometry(entity);json.dumps(data,allow_nan=False);row['geometry']=data
             if not exact and kind not in {'TEXT','MTEXT','ATTRIB','DIMENSION','LEADER'}:row['flags'].append('geometry_not_supported_by_2d_planner')
-            if exact and not row['flags']:
+            if exact and not row['flags'] and annotation_parent is None:
                 g=dict(data)
                 for key in ('start','end','center'):
                     if key in g:g[key]=g[key][:2]
@@ -154,6 +156,16 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
                 if 'segments' in g:
                     g['segments']=[{**s,**{key:s[key][:2] for key in ('start','end','center') if key in s}} for s in g['segments']]
                 layout_entities.setdefault(layout,[]).append(Entity(row['id'],kind,layer,g))
+            if kind=='DIMENSION' and annotation_parent is None:
+                if not entity.dxf.get('geometry',None) or entity.dxf.get('text_midpoint',None) is None:
+                    row['flags'].append('dimension_rendering_missing')
+                else:
+                    try:
+                        for child in entity.virtual_entities():
+                            visit(child,layout,parents,names,layer,uncertain,effective_linetype,effective_rgb,visible,row['id'])
+                            if len(rows)>=max_entities:truncated=True;break
+                    except (ValueError,TypeError,ezdxf.DXFError) as error:
+                        row['flags'].append('dimension_rendering_unavailable:'+str(error)[:200])
         except (ValueError,TypeError,OverflowError,ezdxf.DXFError) as error:
             row['flags'].append('unsupported_or_invalid:'+str(error)[:300])
 
@@ -170,9 +182,13 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
         issues.append('paper_views_not_associated_with_model')
     from drawing_callouts import associate_mark_callouts
     callouts=associate_mark_callouts(rows,units_confirmed=bool(unit),inventory_complete=not truncated)
+    from drawing_annotations import inspect_annotations
+    annotations=inspect_annotations(rows,units_confirmed=bool(unit))
     non_bend_targets={target['entity_id'] for entry in callouts['entries']
                       if entry['status']=='linked_candidate' and entry['intent']=='non_bend_mark'
                       for target in entry['targets']}
+    reverse_targets={target['entity_id'] for entry in callouts['entries']
+                     if entry['status']=='linked_candidate' and entry['intent']=='reverse_bend' for target in entry['targets']}
     def propose_layout_plan(entities,layout_name):
         arcs=any(e.type=='ARC' or any(s['kind']=='arc' for s in e.geometry.get('segments',[])) for e in entities)
         ir=GeometryDoc(str(path),'mm',factor,entities,list(issues))
@@ -186,7 +202,10 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
             if layout_name.casefold()!='model':feature['pending_reasons'].append('layout_scale_and_view_mapping_unconfirmed')
             if non_bend_targets.intersection(feature['sources']):
                 feature['pending_reasons'].append('non_bend_callout_evidence_requires_review')
+            if reverse_targets.intersection(feature['sources']):feature['pending_reasons'].append('reverse_bend_direction_reference_required')
         proposal['pending']=list(dict.fromkeys([*proposal.get('pending',[]),*issues,'part_classification_and_view_mapping_required','operator_review_required']))
+        from hole_patterns import patterns_from_plan
+        proposal['hole_patterns']=patterns_from_plan(proposal,entities,layout_name)
         return proposal
     layout_plans={};layout_scopes=[]
     for layout in doc.layouts:
@@ -205,14 +224,14 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
     contours=[f for f in (plan or {}).get('features',[]) if f['type']=='contour']
     if contours:hypotheses.append({'family':'plate_or_sheet_candidate','evidence':[s for f in contours for s in f['sources']],
         'pending':['thickness_source','feature_roles','manufacturing_process']})
-    axes=[r for r in rows if r['type']=='LINE' and r['geometry'] and not r['flags'] and r['layout'].casefold()=='model'
+    axes=[r for r in rows if r['type']=='LINE' and r['geometry'] and not r['flags'] and not r.get('annotation_parent_id') and r['layout'].casefold()=='model'
           and ('CENTER' in r['effective_linetype'].upper() or any(x in r['effective_layer'] for x in ('中心','轴线')))]
     axis_evidence=[]
     for axis in axes:
         a,b=axis['geometry']['start'],axis['geometry']['end'];delta=[b[i]-a[i] for i in range(3)];length2=sum(v*v for v in delta)
         if length2<=1e-12:continue
         for circle in rows:
-            if circle['type']!='CIRCLE' or not circle['geometry'] or circle['flags'] or circle['layout'].casefold()!='model':continue
+            if circle['type']!='CIRCLE' or not circle['geometry'] or circle['flags'] or circle.get('annotation_parent_id') or circle['layout'].casefold()!='model':continue
             c=circle['geometry']['center'];t=sum((c[i]-a[i])*delta[i] for i in range(3))/length2
             if 0<=t<=1 and math.dist(c,[a[i]+t*delta[i] for i in range(3)])<1e-4 and math.sqrt(length2)>=2*circle['geometry']['radius']:
                 axis_evidence.extend([axis['id'],circle['id']])
@@ -229,12 +248,16 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
     role_counts=Counter()
     for a in analyses:role_counts.update(a['role_counts'])
     region_analysis['role_counts']=dict(role_counts)
+    patterns=[pattern for proposal in layout_plans.values() for pattern in proposal['hole_patterns']['patterns']]
     if hashlib.sha256(path.read_bytes()).hexdigest()!=before:raise ValueError('DXF changed during evidence extraction')
     result={'schema_version':1,'status':'review_required','source_name':path.name,'source_sha256':before,
         'backend':'ezdxf '+ezdxf.__version__,'units_code':doc.units,'coordinate_unit':'mm' if unit else 'unconfirmed_drawing_units',
         'entity_count':len(rows),'entity_types':dict(counts),'open_entity_ids':open_lines,'flagged_count':len(flagged),
         'issues':issues,'entities':rows,'hypotheses':hypotheses,'proposed_plan':plan,'proposed_tree':tree,
         'region_analysis':region_analysis,'layout_scopes':layout_scopes,'callout_analysis':callouts,
+        'annotation_analysis':annotations,'hole_pattern_analysis':{'patterns':patterns,
+            'issues':list(dict.fromkeys(issue for proposal in layout_plans.values() for issue in proposal['hole_patterns']['issues'])),
+            'confirmed':False,'native_write_allowed':False},
         'classification_confirmed':False,'cad_executed':False,'native_write_allowed':False,'manufacturing_approved':False}
     result['evidence_sha256']=hashlib.sha256(json.dumps(result,ensure_ascii=False,sort_keys=True,allow_nan=False).encode()).hexdigest()
     return result
@@ -252,4 +275,10 @@ def summary(result):
         'confirmed':False}
     output['callout_summary']={'note_count':result['callout_analysis']['note_count'],
         'status_counts':result['callout_analysis']['status_counts'],'confirmed':False}
+    output['annotation_summary']={'dimension_component_count':len(result['annotation_analysis']['dimension_component_ids']),
+        'numeric_line_candidate_count':len(result['annotation_analysis']['numeric_line_candidates']),
+        'budget_exceeded':result['annotation_analysis']['budget_exceeded']}
+    output['hole_pattern_summary']={'count':len(result['hole_pattern_analysis']['patterns']),
+        'types':dict(Counter(p['type'] for p in result['hole_pattern_analysis']['patterns'])),
+        'issues':result['hole_pattern_analysis']['issues'],'native_feature_created':False}
     return output

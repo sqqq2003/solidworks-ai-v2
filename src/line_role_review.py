@@ -26,7 +26,7 @@ def make_line_role_review(analysis, profile_index, roles=None, *, confirmed=Fals
         if type(raw) is int:index=raw
         elif isinstance(raw,str) and raw.isascii() and raw.isdigit():index=int(raw)
         else:raise ValueError('line index must be an integer')
-        if index in normalized or role not in ('bend','mark','annotation','unreviewed'):
+        if index in normalized or role not in ('bend','reverse_bend','mark','annotation','unreviewed'):
             raise ValueError('duplicate line index or unsupported role')
         normalized[index]=role
     if set(normalized)!=set(indices):raise ValueError('review must classify every selected-profile candidate exactly once')
@@ -54,7 +54,8 @@ def resolve_line_role_review(analysis,profile_index,review,*,require_confirmed=T
     if review!=expected or review.get('review_sha256')!=digest({k:v for k,v in review.items() if k!='review_sha256'}):
         raise ValueError('source, geometry, profile, code or review changed; review again')
     if require_confirmed and not expected['confirmed']:raise ValueError('line role review is not confirmed')
-    return {'bend_indices':tuple(i for i,role in roles.items() if role=='bend'),
+    return {'bend_indices':tuple(i for i,role in roles.items() if role in ('bend','reverse_bend')),
+            'reverse_bend_indices':tuple(i for i,role in roles.items() if role=='reverse_bend'),
             'excluded_indices':tuple(i for i,role in roles.items() if role in ('mark','annotation')),
             'confirmed':expected['confirmed'],'review_sha256':expected['review_sha256']}
 
