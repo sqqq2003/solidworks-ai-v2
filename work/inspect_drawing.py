@@ -17,7 +17,8 @@ def main(argv=None):
     try:
         if args.output.exists():raise ValueError('报告目录已存在，请指定新目录')
         result=inspect_drawing(args.input)
-        payloads={'evidence.json':result,'summary.json':summary(result)}
+        payloads={'evidence.json':result,'summary.json':summary(result),
+                  'regions-and-roles.json':result['region_analysis']}
         if result['proposed_plan'] is not None:payloads['proposed-plan.json']=result['proposed_plan']
         if result['proposed_tree'] is not None:payloads['proposed-tree.json']=result['proposed_tree']
         encoded={k:json.dumps(v,ensure_ascii=False,indent=2,allow_nan=False) for k,v in payloads.items()}

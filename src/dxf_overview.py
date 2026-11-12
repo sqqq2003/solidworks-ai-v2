@@ -82,9 +82,11 @@ def inspect_dxf(path: str | Path) -> dict:
     if _digest(source) != before:
         raise ValueError('读取期间文件发生变化，请重新检查。')
     from drawing_understanding import inspect_drawing,summary
+    from drawing_regions import region_briefs
     evidence=inspect_drawing(source)
     if evidence['source_sha256']!=before:raise ValueError('读取期间文件发生变化，请重新检查。')
     return {'schema_version': 1, 'status': 'review_required', 'source': str(source),
+        'region_candidates':region_briefs(evidence['region_analysis']),
         'understanding':{**summary(evidence),'open_entity_count':len(evidence['open_entity_ids'])},
         'sha256': before, 'dxf_units_code': document.units,
         'unit_label': 'mm' if document.units == 4 else 'unconfirmed',
@@ -122,9 +124,20 @@ def format_overview(result: dict) -> str:
         evidence=result['understanding']
         lines.extend(['','图元证据与零件候选（尚未确认）：',
             f"含块展开和布局共 {evidence['entity_count']} 条记录；开放图元 {evidence['open_entity_count']} 条；待复核 {evidence['flagged_count']} 条。",
-            '候选：'+', '.join(h['family'] for h in evidence['hypotheses']),
+            '候选：'+', '.join({'plate_or_sheet_candidate':'板件或钣金','rotational_candidate':'回转件',
+                               'unknown':'证据不足'}.get(h['family'],h['family']) for h in evidence['hypotheses']),
             '待核实：'+(', '.join(evidence['issues']) or '零件类别、视图对应、参数来源与特征用途'),
             '开放线尚未判为折弯线；候选方案不能直接执行 CAD。'])
+        regions=evidence.get('region_summary',{})
+        if regions:
+            lines.extend([f"轮廓区域候选 {regions['region_count']} 个，视图关联候选 {regions['view_link_count']} 组（尚未确认属于同一零件）。",
+                          f"厚度来源候选 {regions['thickness_candidate_count']} 条，冲突区域 {regions['thickness_conflict_count']} 个；未经确认不作为生产参数。"])
+            for region in result.get('region_candidates',[]):
+                thickness='、'.join(f"{p['value']:g} {p['unit']}" for p in region['parameters']) or '尚未找到来源'
+                conflict='；厚度冲突，请核对' if 'conflicting_thickness_sources' in region['pending'] else ''
+                lines.append(f"  {region['layout']} / 区域 {region['reading_order']}：厚度候选 {thickness}{conflict}（待确认）")
+            if regions['region_count']>len(result.get('region_candidates',[])):
+                lines.append('  仅显示前20个区域；完整证据请使用只读图纸检查报告。')
     lines.extend(['', *result['caveats'], '本结果不能作为生产参数或制造放行依据。'])
     return '\n'.join(lines)
 

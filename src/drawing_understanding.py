@@ -24,7 +24,7 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
         raise ValueError('bounded entity and block depth budgets required')
     before=hashlib.sha256(path.read_bytes()).hexdigest();doc=ezdxf.readfile(path)
     unit=UNITS_TO_MM.get(doc.units);factor=unit[0] if unit else 1.0
-    rows=[];issues=[];model_entities=[];truncated=False
+    rows=[];issues=[];layout_entities={};truncated=False
 
     def vector(value):
         v=[float(x) for x in value]
@@ -67,7 +67,9 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
             return {'points':points,'bulges':bulges,'closed':closed,'segments':segments},planar
         if kind in {'TEXT','MTEXT','ATTRIB'}:
             text=entity.plain_text() if kind=='MTEXT' else str(entity.dxf.get('text',''))
-            return {'text':text[:2000],'text_truncated':len(text)>2000,'insert':vector(entity.dxf.insert)},False
+            height=float(entity.dxf.get('char_height' if kind=='MTEXT' else 'height',0))*factor
+            return {'text':text[:2000],'text_truncated':len(text)>2000,
+                    'height':height,'insert':vector(entity.dxf.insert)},False
         if kind=='DIMENSION':
             # Preserve stored annotations; never treat overrides as measured geometry.
             return {'dimension_type':int(entity.dxf.dimtype),'text':str(entity.dxf.get('text',''))[:2000],
@@ -132,14 +134,14 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
         try:
             data,exact=geometry(entity);json.dumps(data,allow_nan=False);row['geometry']=data
             if not exact and kind not in {'TEXT','MTEXT','ATTRIB','DIMENSION'}:row['flags'].append('geometry_not_supported_by_2d_planner')
-            if layout.casefold()=='model' and exact and not row['flags']:
+            if exact and not row['flags']:
                 g=dict(data)
                 for key in ('start','end','center'):
                     if key in g:g[key]=g[key][:2]
                 if 'points' in g:g['points']=[p[:2] for p in g['points']]
                 if 'segments' in g:
                     g['segments']=[{**s,**{key:s[key][:2] for key in ('start','end','center') if key in s}} for s in g['segments']]
-                model_entities.append(Entity(row['id'],kind,layer,g))
+                layout_entities.setdefault(layout,[]).append(Entity(row['id'],kind,layer,g))
         except (ValueError,TypeError,OverflowError,ezdxf.DXFError) as error:
             row['flags'].append('unsupported_or_invalid:'+str(error)[:300])
 
@@ -154,20 +156,30 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
     if flagged:issues.append('entities_require_review')
     if any(r['layout'].casefold()!='model' and r['type'] in {'LINE','ARC','CIRCLE','INSERT','DIMENSION'} for r in rows):
         issues.append('paper_views_not_associated_with_model')
-    arcs=any(r['type']=='ARC' or any(s['kind']=='arc' for s in (r['geometry'] or {}).get('segments',[])) for r in rows)
-    plan=None;tree=None
-    if unit and len(model_entities)<=150:
-        ir=GeometryDoc(str(path),'mm' if unit else 'unknown',factor if unit else None,model_entities,list(issues))
-        relations=infer_relations(ir);plan=plan_features(ir,relations=relations)
-        for feature in plan['features']:
+    def propose_layout_plan(entities,layout_name):
+        arcs=any(e.type=='ARC' or any(s['kind']=='arc' for s in e.geometry.get('segments',[])) for e in entities)
+        ir=GeometryDoc(str(path),'mm',factor,entities,list(issues))
+        relations=infer_relations(ir);proposal=plan_features(ir,relations=relations)
+        for feature in proposal['features']:
             feature['status']='pending_confirmation'
             feature['pending_reasons'].append('part_classification_and_view_mapping_required')
             if arcs and feature['type']=='contour':feature['pending_reasons'].append('analytic_arcs_require_native_sketch_mapping')
             if feature['type']=='bend_line_candidate':
                 feature['status']='pending_confirmation';feature['pending_reasons'].append('open_line_role_unconfirmed')
-        plan['pending']=list(dict.fromkeys([*plan.get('pending',[]),*issues,'part_classification_and_view_mapping_required','operator_review_required']))
-        tree=convert_plan(plan).to_dict()
-    elif len(model_entities)>150:issues.append('relation_budget_exceeded')
+            if layout_name.casefold()!='model':feature['pending_reasons'].append('layout_scale_and_view_mapping_unconfirmed')
+        proposal['pending']=list(dict.fromkeys([*proposal.get('pending',[]),*issues,'part_classification_and_view_mapping_required','operator_review_required']))
+        return proposal
+    layout_plans={};layout_scopes=[]
+    for layout in doc.layouts:
+        entities=layout_entities.get(layout.name,[])
+        if unit and len(entities)<=150:
+            layout_plans[layout.name]=propose_layout_plan(entities,layout.name)
+        elif len(entities)>150:
+            if 'relation_budget_exceeded' not in issues:issues.append('relation_budget_exceeded')
+        layout_scopes.append({'layout':layout.name,'usable_geometry_count':len(entities),
+            'plan_available':layout.name in layout_plans,'units_code_known':bool(unit),'model_scale_confirmed':False})
+    plan=next((value for name,value in layout_plans.items() if name.casefold()=='model'),None)
+    tree=convert_plan(plan).to_dict() if plan is not None else None
     counts=Counter(r['type'] for r in rows)
     open_lines=[r['id'] for r in rows if r['type'] in {'LINE','ARC'} or (r['geometry'] and r['type'] in {'LWPOLYLINE','POLYLINE'} and not r['geometry'].get('closed'))]
     hypotheses=[]
@@ -189,17 +201,34 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
         hypotheses.append({'family':'rotational_candidate','evidence':list(dict.fromkeys(axis_evidence)),
             'pending':['axis_and_views_must_agree','outer_profile','bore_vs_external_diameter']})
     if not hypotheses:hypotheses.append({'family':'unknown','evidence':[],'pending':['insufficient_geometry_evidence']})
+    from drawing_regions import propose_regions
+    analyses=[propose_regions(rows,layout_plans.get(layout.name),units_confirmed=bool(unit),layout_name=layout.name)
+              for layout in doc.layouts]
+    region_analysis={'status':'review_required','regions':[r for a in analyses for r in a['regions']],
+        'roles':[r for a in analyses for r in a['roles']], 'view_links':[r for a in analyses for r in a['view_links']],
+        'region_count':sum(a['region_count'] for a in analyses),'confirmed':False,'native_write_allowed':False}
+    role_counts=Counter()
+    for a in analyses:role_counts.update(a['role_counts'])
+    region_analysis['role_counts']=dict(role_counts)
     if hashlib.sha256(path.read_bytes()).hexdigest()!=before:raise ValueError('DXF changed during evidence extraction')
     result={'schema_version':1,'status':'review_required','source_name':path.name,'source_sha256':before,
         'backend':'ezdxf '+ezdxf.__version__,'units_code':doc.units,'coordinate_unit':'mm' if unit else 'unconfirmed_drawing_units',
         'entity_count':len(rows),'entity_types':dict(counts),'open_entity_ids':open_lines,'flagged_count':len(flagged),
         'issues':issues,'entities':rows,'hypotheses':hypotheses,'proposed_plan':plan,'proposed_tree':tree,
+        'region_analysis':region_analysis,'layout_scopes':layout_scopes,
         'classification_confirmed':False,'cad_executed':False,'native_write_allowed':False,'manufacturing_approved':False}
     result['evidence_sha256']=hashlib.sha256(json.dumps(result,ensure_ascii=False,sort_keys=True,allow_nan=False).encode()).hexdigest()
     return result
 
 
 def summary(result):
-    return {key:result[key] for key in ('status','source_name','source_sha256','evidence_sha256','coordinate_unit',
+    output={key:result[key] for key in ('status','source_name','source_sha256','evidence_sha256','coordinate_unit',
         'entity_count','entity_types','flagged_count','issues','hypotheses','classification_confirmed',
         'cad_executed','native_write_allowed','manufacturing_approved')}
+    regions=result['region_analysis']
+    output['region_summary']={'region_count':regions['region_count'],'view_link_count':len(regions['view_links']),
+        'role_counts':regions['role_counts'],
+        'thickness_candidate_count':sum(len(r['parameters']) for r in regions['regions']),
+        'thickness_conflict_count':sum('conflicting_thickness_sources' in r['pending'] for r in regions['regions']),
+        'confirmed':False}
+    return output
