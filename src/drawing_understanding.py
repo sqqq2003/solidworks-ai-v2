@@ -169,7 +169,7 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
     if any(r['layout'].casefold()!='model' and r['type'] in {'LINE','ARC','CIRCLE','INSERT','DIMENSION'} for r in rows):
         issues.append('paper_views_not_associated_with_model')
     from drawing_callouts import associate_mark_callouts
-    callouts=associate_mark_callouts(rows,units_confirmed=bool(unit))
+    callouts=associate_mark_callouts(rows,units_confirmed=bool(unit),inventory_complete=not truncated)
     non_bend_targets={target['entity_id'] for entry in callouts['entries']
                       if entry['status']=='linked_candidate' and entry['intent']=='non_bend_mark'
                       for target in entry['targets']}

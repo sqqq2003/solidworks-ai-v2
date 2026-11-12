@@ -61,6 +61,7 @@ def code_hash():
     root = Path(__file__).parent
     return digest({name: file_hash(root/name) for name in (
         'sheet_metal_pipeline.py', 'sheet_metal_windows.py', 'cad_analyzer.py',
+        'line_role_review.py','drawing_styles.py',
         'solidworks_generator.py', 'profile_sanitize.py', 'profile_selection.py', 'profile_edit.py',
         'bend_allowance.py', 'sw_session.py', 'sw_owned_launch.py',
         'bridge_wiring.py', 'owned_document_lifetime.py',
@@ -70,7 +71,7 @@ def code_hash():
 def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
                angle_degrees=None, k_factor=None, flip_direction=None,
                relief_bend_indices=(), units_confirmed=False, bends_confirmed=False,
-               defaulted_parameters=()):
+               defaulted_parameters=(), line_role_review=None):
     if not 0 <= profile_index < len(analysis.profiles):
         raise ValueError('selected profile does not exist')
     if outermost_containing_profile_index(analysis.profiles, profile_index) != profile_index:
@@ -86,10 +87,17 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
         if contained_hole_indices(analysis.profiles, index):
             raise ValueError('nested islands require explicit topology review')
     bends = profile_bend_indices(profile, analysis.bend_lines, [analysis.profiles[i] for i in holes])
+    reviewed=None
+    if line_role_review is not None:
+        from line_role_review import resolve_line_role_review
+        reviewed=resolve_line_role_review(analysis,profile_index,line_role_review,require_confirmed=False)
+        bends_confirmed=reviewed['confirmed']
+        if reviewed['confirmed']:bends=reviewed['bend_indices']
     relief = tuple(dict.fromkeys(relief_bend_indices))
     if any(type(i) is not int or i not in bends for i in relief):
         raise ValueError('relief indices must belong to selected bend lines')
     pending = []
+    if reviewed is not None and not reviewed['confirmed']:pending.append('line_role_review')
     if bends and not bends_confirmed:
         pending.append('bend_line_classification')
     for index in bends:
@@ -155,6 +163,10 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
                 *(['native_sketched_bends'] if bends else []), 'rebuild', 'save',
                 'reopen_and_inspect_editable_features', 'flat_pattern', 'export_dxf'],
             'sw_live_verified': False}
+    if reviewed is not None:
+        plan['line_role_review_sha256']=reviewed['review_sha256']
+        plan['line_role_review_confirmed']=reviewed['confirmed']
+        plan['excluded_non_bend_indices']=list(reviewed['excluded_indices']) if reviewed['confirmed'] else []
     plan['plan_id'] = digest(plan)
     return plan
 

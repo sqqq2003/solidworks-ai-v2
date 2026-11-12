@@ -37,9 +37,30 @@
 
 复用已有“打码/焊接 + 不折弯”关键词规则，但引线缺失、单位不明、否定语句、样式与注记冲突都需要复核。新证据层仅将明确候选目标加入待审核理由，所有角色仍未确认。原生批量导出的旧邻近说明框判断尚未被此模块替换，不能据此宣称执行端已完成逐线控制；后续必须完成来源绑定与门禁再进入实机验证。
 
-不支持的 MLEADER、样条 LEADER、炸开成普通线条的箭头均不会被假称已定位。完整报告新增 `callouts.json`；概览和 AI 工具显示关联候选、歧义、未定位数量。没有引线的说明不会在新证据层直接改变整件的折弯用途。
+不支持的 MLEADER、样条 LEADER 均不会被假称已定位。完整报告新增 `callouts.json`；概览和 AI 工具显示关联候选、歧义、未定位数量。没有引线的说明不会在新证据层直接改变整件的折弯用途。
 
 依据：[ezdxf LEADER](https://ezdxf.readthedocs.io/en/stable/dxfentities/leader.html)、[真彩色优先级](https://ezdxf.readthedocs.io/en/stable/concepts/true_color.html)、[Autodesk LEADER 定义](https://help.autodesk.com/cloudhelp/2024/ENU/AutoCAD-DXF/files/GUID-396B2369-F89F-47D7-8223-8B7FB794F9F3.htm)。本机实现按已安装 ezdxf 1.4.4 验证。
+
+### 炸开引线与逐线审核
+
+`drawing_exploded_leaders.py` 识别由普通 LINE 组成的开放 V 形箭头与不分叉引线链。需要两条短自由翼、一条较长主干，以及同一布局、同一块实例中靠近链末端的明确标记说明。闭环、分叉、缺翼和单位不明不猜测；端点按四位小数建拓扑，不移动任何原图几何。每实例最多处理 2000 条线、链长最多 12 段、最多 64 个候选。识别结果标为 `exploded_open_v_candidate`，保留所有构成实体，箭头自身不参加目标命中；不代表已支持所有炸开箭头（闭合/填充三角箭头仍未覆盖）。截断的图元清单不能输出唯一关联候选。
+
+`line_role_review.py` 提供由本地主控调用的逐线审核，角色为 `bend`、`mark`、`annotation`、`unreviewed`。必须覆盖所选轮廓的每条候选线，不能隐含决定其余线的用途。记录原文件、完整分析结果、代码及每条线几何的哈希；错误轮廓、遗漏/重复线、修改或过期记录均拒绝。确认记录要求明确操作者名称和全部已审核角色；这是主控的审核状态，并非密码学身份签名。AI 只读工具没有确认此记录的权限。
+
+`sheet_metal_pipeline.build_plan(..., line_role_review=review)` 接入该记录。草稿不应用排除规则，并保留待确认状态；已确认记录只排除所列标记/注释线，其余折弯索引保留原值。`WindowsSheetMetalPort` 接收这些索引，继续使用原有会话所有权、STA、串行写入、重建及尺寸核对。`work/run_sheet_metal.py` 增加 `--line-role-review`；任何待确认规划在 `--live` 下都不会启动原生任务或 SolidWorks。
+
+以下命令仅写审核 JSON，不启动 CAD。轮廓和线索引均从 0 开始；示例角色仅适用于已检查对应线的样件，不可照搬给客户图纸：
+
+```powershell
+# 未审核草稿；输出文件必须不存在。
+python -B -X utf8 work/review_sheet_lines.py "D:\图纸\样件.dxf" --profile 0 --output "D:\报告\线段草稿.json"
+# 操作者检查每条线后才明确给出全部用途并确认。
+python -B -X utf8 work/review_sheet_lines.py "D:\图纸\样件.dxf" --profile 0 --roles '{"0":"mark","1":"bend"}' --confirm --confirmed-by "操作者" --output "D:\报告\线段已确认.json"
+```
+
+准备审核和执行入口均在分析前后校验源文件。仍需在同一分析上下文中使用记录；缩放、重新分区、合并折弯线、几何或代码变化后必须重新审核。
+
+本轮仅接入 P0 管线与 `work/run_sheet_metal.py`，尚未接入主界面交互式选线、旧 `sw_tool_cli.py` 或整图批量；旧邻近文字框规则仍需后续替换。测试只验证模拟适配器收到正确索引，不代表 SolidWorks 实机通过。
 
 ## 检查入口
 

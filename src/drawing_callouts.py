@@ -52,7 +52,7 @@ def _segments(row):
             yield index, 'ARC' if segment['kind'] == 'arc' else 'LINE', segment
 
 
-def associate_mark_callouts(rows, *, units_confirmed, max_comparisons=100000):
+def associate_mark_callouts(rows, *, units_confirmed, max_comparisons=100000, inventory_complete=True):
     """Never substitute nearest whole part for a missing/ambiguous leader.
 
     Annotation handles are scoped to their block instance. Targets may be in a
@@ -64,6 +64,9 @@ def associate_mark_callouts(rows, *, units_confirmed, max_comparisons=100000):
     valid = [row for row in rows if row['geometry'] and not row['flags'] and row.get('style_visible', True)]
     notes = [row for row in valid if row['type'] in {'TEXT', 'MTEXT', 'ATTRIB'} and _intent(row['geometry']['text'])]
     leaders = [row for row in valid if row['type'] == 'LEADER']
+    from drawing_exploded_leaders import derive_leaders
+    exploded,topology_issues=derive_leaders(valid,notes) if units_confirmed and inventory_complete else ([],[])
+    leaders.extend(exploded)
     targets = [row for row in valid if row['type'] in {'LINE', 'ARC', 'CIRCLE', 'LWPOLYLINE', 'POLYLINE'}]
     output, seen = [], set()
     comparisons = 0
@@ -85,11 +88,16 @@ def associate_mark_callouts(rows, *, units_confirmed, max_comparisons=100000):
             continue
         seen.update(note['id'] for note in linked)
         entry = {'leader_id': leader['id'], 'layout': leader['layout'],
+                 'leader_origin':leader.get('leader_origin','native_LEADER'),
+                 'leader_sources':geometry.get('exploded_source_entities',[]),
                  'note_ids': [note['id'] for note in linked], 'annotation_basis': basis,
                  'intent': _intent(linked[0]['geometry']['text']) if len(linked) == 1 else 'ambiguous_mark_note',
                  'targets': [], 'target_count': 0, 'status': 'unresolved', 'confirmed': False,
                  'pending': ['operator_role_confirmation']}
         output.append(entry)
+        if not inventory_complete:
+            entry['pending'].append('source_inventory_incomplete')
+            continue
         if len(linked) != 1:
             entry['pending'].append('annotation_ambiguous')
             continue
@@ -107,7 +115,7 @@ def associate_mark_callouts(rows, *, units_confirmed, max_comparisons=100000):
         arrow = geometry['points'][0]
         budget_exceeded = False
         for target in targets:
-            if target['layout'] != leader['layout']:
+            if target['layout'] != leader['layout'] or target['id'] in geometry.get('exploded_source_entities',[]):
                 continue
             for index, kind, segment in _segments(target):
                 if comparisons >= max_comparisons:
@@ -138,10 +146,12 @@ def associate_mark_callouts(rows, *, units_confirmed, max_comparisons=100000):
                            'status': 'unresolved', 'confirmed': False,
                            'pending': ['explicit_leader_association_missing', 'operator_role_confirmation']})
     return {'entries': output, 'status_counts': dict(Counter(e['status'] for e in output)),
+            'topology_issues':topology_issues,
             'note_count': len(notes), 'comparisons': comparisons, 'confirmed': False,
             'native_write_allowed': False}
 
 
 def callout_briefs(analysis):
     return [{key: entry[key] for key in ('leader_id','layout','note_ids','intent','target_count','status','pending','confirmed')}
-            | {'targets':entry['targets'][:4]} for entry in analysis['entries'][:20]]
+            | {'targets':entry['targets'][:4],'leader_origin':entry.get('leader_origin','unresolved'),
+               'leader_sources':entry.get('leader_sources',[])[:16]} for entry in analysis['entries'][:20]]

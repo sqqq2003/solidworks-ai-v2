@@ -7,7 +7,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT/'src')]
 from cad_analyzer import analyze_cad_file
-from sheet_metal_pipeline import build_plan, run_plan, MockSheetMetalPort
+from sheet_metal_pipeline import build_plan, run_plan, MockSheetMetalPort, file_hash
 
 
 def main():
@@ -21,6 +21,7 @@ def main():
         p.add_argument('--'+key, type=float)
     p.add_argument('--direction', choices=('normal','reverse'))
     p.add_argument('--confirm-bends', action='store_true', help='operator confirmed analyzer bend candidates')
+    p.add_argument('--line-role-review',type=Path,help='source-bound explicit per-line role review JSON')
     p.add_argument('--confirm-unitless-mm', action='store_true')
     p.add_argument('--relief-bends', type=int, nargs='*', default=[])
     p.add_argument('--out', type=Path, default=ROOT/'runtime/sheet-metal')
@@ -34,16 +35,21 @@ def main():
             logging.basicConfig(level=logging.INFO, handlers=[
                 logging.FileHandler(args.diagnostic_log, mode='x', encoding='utf-8'),
                 logging.StreamHandler(sys.stderr)], force=True)
+        source_before=file_hash(args.source)
         analysis = analyze_cad_file(args.source)
+        from line_role_review import load_line_role_review
+        review=load_line_role_review(args.line_role_review) if args.line_role_review else None
         plan = build_plan(analysis, profile_index=args.profile, thickness_mm=args.thickness,
             radius_mm=args.radius, angle_degrees=args.angle, k_factor=args.k_factor,
             flip_direction=None if args.direction is None else args.direction == 'reverse',
             units_confirmed=args.confirm_unitless_mm, relief_bend_indices=args.relief_bends,
-            bends_confirmed=args.confirm_bends)
+            bends_confirmed=args.confirm_bends,line_role_review=review)
+        if plan['source_sha256']!=source_before or file_hash(args.source)!=source_before:
+            raise ValueError('source changed during analysis or review; regenerate plan')
         report = {'plan': plan}
         if args.dry_run:
             report['execution'] = run_plan(analysis, plan, args.out, MockSheetMetalPort())
-        elif args.live:
+        elif args.live and not plan['pending']:
             from sheet_metal_windows import WindowsSheetMetalPort
             from sw_session import run_on_task_sta
             def live_job():
