@@ -742,6 +742,8 @@ class GenerationResult:
     bend_group_attempts: tuple[dict, ...] = ()
     # Set when SaveAs left a file and a later rebind saw a dead proxy.
     post_save_disconnect: str = ""
+    native_hole_patterns: tuple[dict, ...] = ()
+    hole_pattern_decisions: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -4980,7 +4982,18 @@ def generate_sheet_metal(
                     logger.warning("基体特征类型为 %s，继续尝试后续步骤", type_name)
             logger.info("基体法兰已创建：%s", base_flange.Name)
 
-        if (hole_profiles and not cad_imported) or relief_cutouts:
+        from native_hole_patterns import plan_native_hole_cuts, create_seed_cut_pattern
+        hole_routing = plan_native_hole_cuts(
+            hole_profiles if not cad_imported else (),
+            rectangular_blank=axis_aligned_rect_bounds(profile) is not None,
+            origin_xy_mm=origin)
+        native_hole_patterns = []
+        cut_jobs = list(hole_routing['jobs'])
+        if relief_cutouts and (not cut_jobs or cut_jobs[0]['pattern'] is not None):
+            cut_jobs.insert(0, {'indices': [], 'pattern': None})
+        for cut_job in cut_jobs:
+            cut_profiles = tuple(hole_profiles[index] for index in cut_job['indices'])
+            cut_reliefs = relief_cutouts if cut_job['pattern'] is None else ()
             known_sketch_names = {
                 feature.Name
                 for feature in _features(model, type_library)
@@ -5023,7 +5036,7 @@ def generate_sheet_metal(
             previous_add_to_db = sketch_manager.AddToDB
             sketch_manager.AddToDB = True
             try:
-                for hole_profile, hole_points in hole_profiles:
+                for hole_profile, hole_points in cut_profiles:
                     if hole_profile.kind == "CIRCLE":
                         center, radius = (
                             (
@@ -5110,7 +5123,7 @@ def generate_sheet_metal(
                             ),
                         )
                         created_curves += 1
-                for cutout in relief_cutouts:
+                for cutout in cut_reliefs:
                     center_sketch = _transform_to_sketch(
                         transform,
                         (
@@ -5148,7 +5161,7 @@ def generate_sheet_metal(
             hole_cut = sheet_metal_through_cut(feature_manager)
             if hole_cut is None:
                 raise SolidWorksGenerationError(
-                    f"SolidWorks 拒绝创建包含 {len(hole_profiles)} 个轮廓的孔位切除。"
+                    f"SolidWorks 拒绝创建包含 {len(cut_profiles)} 个轮廓的孔位切除。"
                 )
             if not _com_read(model, "EditRebuild3"):
                 raise SolidWorksGenerationError("SolidWorks 重建孔位切除失败。")
@@ -5170,7 +5183,18 @@ def generate_sheet_metal(
                     f"切除前/后实体面数 {body_face_count}/{generated_faces}）。"
                     "请检查内部轮廓是否与零件相交。"
                 )
-            logger.info("孔/槽切除完成：%d 个轮廓", len(hole_profiles))
+            logger.info("孔/槽切除完成：%d 个轮廓", len(cut_profiles))
+
+            if cut_job['pattern'] is not None:
+                pattern_feature, observed = create_seed_cut_pattern(
+                    model, type_library, _as_interface(type_library, hole_cut, "IFeature"),
+                    cut_job['pattern'], model_xy_confirmed=True)
+                native_hole_patterns.append({
+                    'feature_name': str(pattern_feature.Name),
+                    'requested': cut_job['pattern'], 'created': observed,
+                    'geometry_preserved': True, 'saved_reopen_verified': False})
+                logger.info("原生孔阵列已创建：%s %s", pattern_feature.Name, observed)
+                pattern_feature = None
 
         group_attempts: list[dict] = []
         bend_sketch_name = ""
@@ -5405,6 +5429,8 @@ def generate_sheet_metal(
             relief_step_used=relief_step,
             bend_group_attempts=tuple(group_attempts),
             post_save_disconnect=post_save_note,
+            native_hole_patterns=tuple(native_hole_patterns),
+            hole_pattern_decisions=tuple(hole_routing["decisions"]),
         )
     except BendRejectedError as error:
         if not error.bend_group_attempts:

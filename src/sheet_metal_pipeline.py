@@ -62,7 +62,7 @@ def code_hash():
     return digest({name: file_hash(root/name) for name in (
         'sheet_metal_pipeline.py', 'sheet_metal_windows.py', 'cad_analyzer.py',
         'line_role_review.py','drawing_styles.py','sheet_line_policy.py','drawing_notes.py','factory_bend_rules.py','sheet_cad_delivery.py',
-        'solidworks_generator.py', 'profile_sanitize.py', 'profile_selection.py', 'profile_edit.py',
+        'solidworks_generator.py', 'native_hole_patterns.py', 'hole_patterns.py', 'ql5050px/drawing_details.py', 'profile_sanitize.py', 'profile_selection.py', 'profile_edit.py',
         'bend_allowance.py', 'sw_session.py', 'sw_owned_launch.py',
         'bridge_wiring.py', 'owned_document_lifetime.py',
         'sw_compat/__init__.py', 'sw_compat/dispatch.py', 'sw_compat/typelib.py')})
@@ -201,7 +201,10 @@ class SheetMetalPort(Protocol):
     def abort(self, stage: Path) -> None: ...
 
 
-def validate_native(plan, evidence):
+def validate_native(plan, evidence, generation=None):
+    if generation and generation.get("native_hole_patterns"):
+        from native_hole_patterns import validate_pattern_receipts
+        validate_pattern_receipts(generation["native_hole_patterns"], evidence.get("native_hole_patterns", []))
     if not evidence.get('reopened') or not evidence.get('rebuilt'):
         raise RuntimeError('reopen/rebuild not verified')
     types = set(evidence.get('feature_types', []))
@@ -283,7 +286,7 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
             if manifest.get('status') != expected_status or manifest.get('sw_live_verified') != (not port.simulated):
                 raise RuntimeError('existing result status inconsistent with backend')
             if not port.simulated:
-                validate_native(plan, manifest['reopen'])
+                validate_native(plan, manifest['reopen'], manifest.get('generation'))
             required = {'part.trace.json', 'flat.trace.json'} if port.simulated else {'part.SLDPRT', 'flat.DXF'}
             if set(manifest['artifact_sha256']) != required:
                 raise RuntimeError('incomplete artifact manifest')
@@ -379,7 +382,7 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
             else:
                 evidence = port.reopen_inspect(part)
             if not port.simulated:
-                validate_native(plan, evidence)
+                validate_native(plan, evidence, generated)
             s2_evidence = {'reopen': evidence}
             if bridge is not None:
                 s2_evidence['bridge'] = s2_bridge

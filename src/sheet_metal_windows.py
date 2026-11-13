@@ -138,6 +138,14 @@ class WindowsSheetMetalPort:
                     if is_com_server_disconnect(error):raise
                     position_errors.append(str(error))
                 finally:bend_data=None
+            from native_hole_patterns import read_pattern
+            pattern_evidence=[]
+            for feature,kind in zip(features,types):
+                effective_kind=str(_com_read(feature,'GetTypeName')) if kind=='ICE' else kind
+                if effective_kind=='LPattern':
+                    observed=read_pattern(feature,model,module)
+                    pattern_evidence.append({**observed,'feature_name':str(feature.Name)})
+            evidence['native_hole_patterns']=pattern_evidence
             evidence['sketched_bend_position_types']=positions
             evidence['bend_position_readback_errors']=position_errors
             try:

@@ -72,3 +72,17 @@ class ParametricDesktopTests(unittest.TestCase):
         with patch('tkinter.messagebox.showerror') as error:
             panel.values['length'].set('');panel.preview_button.invoke()
         error.assert_called_once()
+
+    def test_sidebar_actions_fit_minimum_window_after_resize(self):
+        import tkinter as tk
+        from desktop_ui import Workbench
+        root=tk.Tk();view=Workbench(root);self.addCleanup(view.close)
+        sidebar=view.nav_buttons['parametric'].master
+        for size in ('1000x700','1240x1000','1080x740','1000x700'):
+            root.geometry(size);root.update()
+            for button in sidebar.winfo_children():
+                if not isinstance(button,tk.Button):continue
+                label=button.cget('text')
+                self.assertTrue(button.winfo_ismapped(),label)
+                self.assertGreaterEqual(button.winfo_height(),button.winfo_reqheight(),label)
+                self.assertLessEqual(button.winfo_y()+button.winfo_height(),sidebar.winfo_height(),label)

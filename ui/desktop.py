@@ -571,6 +571,24 @@ class Workbench:
             button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=6)
             button.pack(fill='x',padx=15,pady=1)
         self.label(nav,'V2 · 本地工作副本',size=9,bg=NAV,color=INK3).pack(side='bottom',anchor='w',padx=25,pady=18)
+        # At 125% Windows scaling the fixed-height navigation used to push
+        # settings/logs below the minimum window. Compact spacing is local to
+        # the sidebar; the content workspace and stored window size stay intact.
+        nav_spacing=[(widget,widget.pack_info()['pady'],
+                      widget.cget('pady') if isinstance(widget,tk.Button) else None)
+                     for widget in nav.winfo_children()]
+        nav_compact=[None]
+        def fit_navigation(event):
+            compact=event.height<980
+            if nav_compact[0] is compact:return
+            nav_compact[0]=compact
+            for widget,padding,button_padding in nav_spacing:
+                raw=padding if isinstance(padding,(tuple,list)) else self.root.tk.splitlist(str(padding))
+                values=[int(float(value)) for value in raw]
+                widget.pack_configure(pady=tuple(max(1,round(value*.3)) if value else 0 for value in values)
+                                      if compact else padding)
+                if button_padding is not None:widget.configure(pady=1 if compact else button_padding)
+        nav.bind('<Configure>',fit_navigation)
         shell=tk.Frame(self.root,bg=BG);shell.pack(side='left',fill='both',expand=True)
         bar=tk.Frame(shell,bg=WHITE,padx=24,pady=12);bar.pack(fill='x')
         self.theme_button=self.button(bar,'切换到深色',self.toggle_theme)

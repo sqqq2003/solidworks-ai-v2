@@ -89,3 +89,67 @@ def edit_pattern_parameters(model,module,feature,pattern):
     if observed['counts']!=list(counts) or any(not math.isclose(observed['pitch_xy_mm'][i],pitch[i],abs_tol=1e-6) for i in range(2) if counts[i]>1):
         raise RuntimeError('edited pattern readback differs from request')
     return observed
+
+
+def plan_native_hole_cuts(hole_profiles, *, rectangular_blank, origin_xy_mm):
+    """Group exact source circles without changing geometry or inferring edit policy.
+
+    Only axis-aligned rectangular blanks have the semantic direction edges used
+    by this backend. Approximate recognition stays an ordinary cut: fitting is
+    never permission to snap customer holes onto a regular grid.
+    """
+    from hole_patterns import detect_hole_patterns
+    circles=[]
+    for index,(profile,_) in enumerate(hole_profiles):
+        if profile.kind=='CIRCLE' and profile.circle_center is not None and profile.circle_radius is not None:
+            circles.append({'id':str(index),'center':profile.circle_center,'radius':profile.circle_radius})
+    detected=detect_hole_patterns(circles,scope='selected_blank')
+    jobs=[];claimed=set();decisions=[]
+    by_id={hole['id']:hole for hole in circles}
+    for candidate in detected['patterns']:
+        reason=None
+        if not rectangular_blank:reason='blank_has_no_verified_xy_direction_edges'
+        elif candidate['type'] not in {'linear','rectangular'}:reason='native_pattern_type_not_supported'
+        elif candidate['type']=='linear' and not any(
+                abs(abs(candidate['direction_xy'][axis])-1)<1e-10 and abs(candidate['direction_xy'][1-axis])<1e-10
+                for axis in (0,1)):
+            reason='pattern_direction_not_parallel_to_blank_edges'
+        solved=solve_hole_pattern(candidate)['centers_xy_mm']
+        if reason is None:
+            unmatched=list(solved)
+            for source in candidate['sources']:
+                hole=by_id[source]
+                matches=[i for i,point in enumerate(unmatched) if math.dist(point,hole['center'][:2])<=1e-6]
+                if len(matches)!=1 or abs(hole['radius']-candidate['radius_mm'])>1e-8:
+                    reason='approximate_fit_would_change_source_geometry';break
+                unmatched.pop(matches[0])
+            if unmatched:reason='approximate_fit_would_change_source_geometry'
+        if reason is not None:
+            decisions.append({'sources':candidate['sources'],'strategy':'ordinary_cut','reason':reason})
+            continue
+        indexes=[int(source) for source in candidate['sources']]
+        pattern={**candidate,'origin_xy_mm':[
+            candidate['origin_xy_mm'][axis]-origin_xy_mm[axis] for axis in (0,1)]}
+        jobs.append({'indices':[int(candidate['seed_source'])],'pattern':pattern})
+        claimed.update(indexes)
+        decisions.append({'sources':candidate['sources'],'strategy':'native_seed_cut_pattern',
+            'geometry_preserved':True,'engineering_edit_policy_confirmed':False})
+    ordinary=[index for index in range(len(hole_profiles)) if index not in claimed]
+    if ordinary:jobs.insert(0,{'indices':ordinary,'pattern':None})
+    return {'jobs':jobs,'decisions':decisions,'issues':detected['issues']}
+
+
+def validate_pattern_receipts(expected, reopened):
+    """A creation receipt never counts as saved native feature evidence."""
+    for item in expected:
+        matches=[entry for entry in reopened if entry.get('feature_name')==item['feature_name']]
+        if len(matches)!=1:raise RuntimeError('saved native hole pattern missing or ambiguous')
+        actual=matches[0];wanted=item['created']
+        if actual.get('feature_type')!='LPattern' or actual.get('counts')!=wanted['counts']:
+            raise RuntimeError('saved native hole pattern type/count mismatch')
+        pitch=actual.get('pitch_xy_mm',[])
+        if len(pitch)!=2 or any(not math.isfinite(float(pitch[i])) or
+                not math.isclose(float(pitch[i]),float(wanted['pitch_xy_mm'][i]),abs_tol=1e-6,rel_tol=0)
+                for i in (0,1) if wanted['counts'][i]>1):
+            raise RuntimeError('saved native hole pattern pitch mismatch')
+    return True

@@ -291,6 +291,8 @@ def run_sheet(args: argparse.Namespace) -> int:
         requested_k_factor=None if flat_only else args.k_factor,
         k_factor_readback=result.k_factor_readback,
         bend_allowance_verified=result.bend_allowance_verified,
+        native_hole_patterns=getattr(result,"native_hole_patterns",()),
+        hole_pattern_decisions=getattr(result,"hole_pattern_decisions",()),
         relief_step_used=result.relief_step_used,
         bend_attempts=result.bend_attempts,
         auto_bend_failed_count=result.auto_bend_failed_count,
@@ -392,6 +394,8 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
                 "k_factor_readback":item.k_factor_readback,
                 "bend_allowance_verified":item.bend_allowance_verified,
                 "bend_deduction_readback_mm":item.bend_deduction_readback_mm,
+                "native_hole_patterns":item.native_hole_patterns,
+                "hole_pattern_decisions":item.hole_pattern_decisions,
                 "error": item.error if not item.ok else "",
             }
             for item in results

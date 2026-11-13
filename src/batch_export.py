@@ -112,6 +112,8 @@ class SheetPartResult:
     k_factor_readback: float | None = None
     bend_allowance_verified: bool = False
     bend_deduction_readback_mm: float | None = None
+    native_hole_patterns: tuple[dict, ...] = ()
+    hole_pattern_decisions: tuple[dict, ...] = ()
 
     @property
     def status(self) -> str:
@@ -506,6 +508,8 @@ def _export_jobs(
                 k_factor_readback=getattr(result,'k_factor_readback',None) if job.bend_indices else None,
                 bend_allowance_verified=bool(getattr(result,'bend_allowance_verified',False)) if job.bend_indices else False,
                 bend_deduction_readback_mm=getattr(result,'bend_deduction_readback_mm',None) if job.bend_indices else None,
+                native_hole_patterns=tuple(getattr(result,"native_hole_patterns",())),
+                hole_pattern_decisions=tuple(getattr(result,"hole_pattern_decisions",())),
                 path=result.path,
                 auto_bent=result.auto_bent,
                 auto_bend_abandoned=result.auto_bend_abandoned,
