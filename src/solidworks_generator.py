@@ -744,6 +744,7 @@ class GenerationResult:
     post_save_disconnect: str = ""
     native_hole_patterns: tuple[dict, ...] = ()
     hole_pattern_decisions: tuple[dict, ...] = ()
+    plate_equations: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -4533,6 +4534,7 @@ def generate_sheet_metal(
     auto_bend: bool = False,
     cad_import: bool | None = None,
     close_saved_document: bool = False,
+    plate_equation_policy: str | None = None,
 ) -> GenerationResult:
     if not on_task_sta():
         return run_on_task_sta(
@@ -4552,6 +4554,7 @@ def generate_sheet_metal(
                 auto_bend=auto_bend,
                 cad_import=cad_import,
                 close_saved_document=close_saved_document,
+                plate_equation_policy=plate_equation_policy,
             ),
             timeout=SW_SESSION_CALL_TIMEOUT_SEC,
             task_name="generate_sheet_metal",
@@ -4601,6 +4604,18 @@ def generate_sheet_metal(
         hole_profiles_list.append((hole, _closed_points(hole)))
     hole_profiles = tuple(hole_profiles_list)
     selected_bends = tuple(dict.fromkeys(int(index) for index in bend_indices))
+    if plate_equation_policy is not None:
+        from native_hole_patterns import plan_native_hole_cuts
+        bounds=axis_aligned_rect_bounds(profile)
+        if plate_equation_policy not in {'preserve_edge_margins','fixed_pitch'}:
+            raise ValueError('explicit supported plate equation policy required')
+        if bounds is None or selected_bends or relief_step or tuple(relief_bend_indices) or use_cad_import:
+            raise ValueError('equation template requires a standalone rectangular flat blank without relief/import')
+        routing=plan_native_hole_cuts(hole_profiles,rectangular_blank=True,origin_xy_mm=[0,0])
+        jobs=routing['jobs']
+        if len(jobs)!=1 or not jobs[0]['pattern'] or jobs[0]['pattern']['type']!='rectangular':
+            raise ValueError('equation template requires exactly one precise rectangular circular-hole grid')
+
     if any(index < 0 or index >= len(analysis.bend_lines) for index in selected_bends):
         raise ValueError("所选折弯线编号无效。")
     relief_bends = tuple(
@@ -4689,6 +4704,9 @@ def generate_sheet_metal(
     lease = None
     bend_phase = False
     post_save_note = ""
+    plate_equations = None
+    base_plate_mapping = None
+    input_dimension_pref = None
     try:
         lease = current_lease()
         # The task STA already owns the apartment. A nested CoUninitialize
@@ -4708,6 +4726,11 @@ def generate_sheet_metal(
         if lease is not None:
             lease.note_bound_application(typed_solidworks)
         _set_sw_automation_mode(typed_solidworks, True)
+        if plate_equation_policy is not None:
+            require_model_write(lease)
+            # swconst.tlb SW2025: swInputDimValOnCreate=10. Restore on exit.
+            input_dimension_pref=bool(typed_solidworks.GetUserPreferenceToggle(10))
+            typed_solidworks.SetUserPreferenceToggle(10,False)
         template_path = typed_solidworks.GetUserPreferenceStringValue(
             SW_DEFAULT_TEMPLATE_PART
         )
@@ -4815,16 +4838,34 @@ def generate_sheet_metal(
             ).Select4(False, None):
                 return None
             sketch_manager.InsertSketch(True)
-            _create_sketch(
-                sketch_manager,
-                attempt_points,
-                attempt_origin,
-                closed=True,
-                kind=attempt_profile.kind or "LINE_LOOP",
-                curve_segments=attempt_profile.curve_segments,
-                circle_center=attempt_profile.circle_center,
-                circle_radius=attempt_profile.circle_radius,
-            )
+            if plate_equation_policy is not None:
+                bounds=axis_aligned_rect_bounds(attempt_profile)
+                width,height=bounds[2]-bounds[0],bounds[3]-bounds[1]
+                # Native rectangle creates shared corner topology and H/V
+                # relations. Four independent fixed-position lines cannot
+                # reliably reshape a closed profile when one dimension changes.
+                previous_db=sketch_manager.AddToDB
+                sketch_manager.AddToDB=False
+                try:
+                    created=sketch_manager.CreateCornerRectangle(-width/2000,-height/2000,0,width/2000,height/2000,0)
+                    if not created:raise SolidWorksGenerationError('native parametric rectangle creation failed')
+                finally:sketch_manager.AddToDB=previous_db
+            else:
+                _create_sketch(
+                    sketch_manager,
+                    attempt_points,
+                    attempt_origin,
+                    closed=True,
+                    kind=attempt_profile.kind or "LINE_LOOP",
+                    curve_segments=attempt_profile.curve_segments,
+                    circle_center=attempt_profile.circle_center,
+                    circle_radius=attempt_profile.circle_radius,
+                )
+            if plate_equation_policy is not None:
+                from native_plate_equations import constrain_rectangle
+                nonlocal base_plate_mapping
+                bounds=axis_aligned_rect_bounds(attempt_profile)
+                base_plate_mapping=constrain_rectangle(model,type_library,bounds[2]-bounds[0],bounds[3]-bounds[1])
             model.ClearSelection2(True)
             sketch_manager.InsertSketch(True)
             sketch = _latest_profile_sketch(model, type_library, known_before)
@@ -5142,6 +5183,9 @@ def generate_sheet_metal(
             finally:
                 sketch_manager.AddToDB = previous_add_to_db
 
+            if plate_equation_policy is not None:
+                from native_plate_equations import fully_define_owned_sketch
+                fully_define_owned_sketch(model,type_library)
             model.ClearSelection2(True)
             sketch_manager.InsertSketch(True)
             cut_sketch = _latest_profile_sketch(
@@ -5194,6 +5238,12 @@ def generate_sheet_metal(
                     'requested': cut_job['pattern'], 'created': observed,
                     'geometry_preserved': True, 'saved_reopen_verified': False})
                 logger.info("原生孔阵列已创建：%s %s", pattern_feature.Name, observed)
+                if plate_equation_policy is not None:
+                    from native_plate_equations import bind_plate_equations
+                    bounds=axis_aligned_rect_bounds(profile)
+                    model_bounds=[bounds[0]-origin[0],bounds[1]-origin[1],bounds[2]-origin[0],bounds[3]-origin[1]]
+                    plate_equations=bind_plate_equations(model,type_library,base_plate_mapping,
+                        pattern_feature,cut_job['pattern'],model_bounds,policy=plate_equation_policy)
                 pattern_feature = None
 
         group_attempts: list[dict] = []
@@ -5431,6 +5481,7 @@ def generate_sheet_metal(
             post_save_disconnect=post_save_note,
             native_hole_patterns=tuple(native_hole_patterns),
             hole_pattern_decisions=tuple(hole_routing["decisions"]),
+            plate_equations=plate_equations,
         )
     except BendRejectedError as error:
         if not error.bend_group_attempts:
@@ -5456,6 +5507,12 @@ def generate_sheet_metal(
         ) from error
     finally:
         try:
+            if input_dimension_pref is not None and typed_solidworks is not None:
+                try:
+                    require_model_write(lease)
+                    typed_solidworks.SetUserPreferenceToggle(10,input_dimension_pref)
+                except Exception as error:
+                    logger.warning("could not restore owned-session input-dimension preference: %s",error)
             _release_generation_session(
                 lease,
                 solidworks,
