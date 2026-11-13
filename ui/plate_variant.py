@@ -47,7 +47,9 @@ class PlateVariantWindow:
         ttk.Combobox(body,textvariable=self.values['policy'],values=list(POLICIES),state='readonly').pack(fill='x')
         ttk.Checkbutton(body,text='仅当源图没有单位时：我已核对其坐标单位为 mm',variable=self.units_confirmed).pack(anchor='w',pady=6)
         self.preview_button=ttk.Button(body,text='预览改型（不启动 SolidWorks）',command=self.preview);self.preview_button.pack(anchor='w')
-        self.canvas=tk.Canvas(body,height=205,bg='white',highlightthickness=1,highlightbackground='#d9dfe5');self.canvas.pack(fill='x',pady=8)
+        from desktop_ui import WHITE,LINE
+        self.canvas=tk.Canvas(body,height=205,bg=WHITE,highlightthickness=1,highlightbackground=LINE);self.canvas.pack(fill='x',pady=8)
+        self.canvas.bind('<Configure>',lambda event:self._draw() if not self.closed and self.request is not None else None)
         self.summary=tk.StringVar(value='尚未预览')
         ttk.Label(footer,textvariable=self.summary,wraplength=780).pack(anchor='w')
         self._path(body,'SolidWorks 程序','sw_exe','exe')
@@ -80,7 +82,7 @@ class PlateVariantWindow:
 
     def invalidate(self,*_):
         self.version+=1;self.request=None;self.confirmed.set(False);self.canvas.delete('all')
-        self.summary.set('参数已改变，请重新预览。');self._buttons()
+        self.summary.set('参数已改变，请重新预览。');self.status.set('参数已改变，旧审核已清除，请重新预览。');self._buttons()
 
     def _environment_changed(self,*_):
         self.confirmed.set(False);self._buttons()
@@ -124,32 +126,50 @@ class PlateVariantWindow:
                 self.request=request;self.preview_bounds=bounds
                 self.journal.record('plate_preview_ready',source_sha256=request['source_sha256'],policy=request['policy'],target_size_mm=request['target_size_mm'])
                 pattern=request['solution'];pitch=pattern['parameters']['pitch_xy_mm']
-                self.summary.set(f"目标 {request['target_size_mm'][0]:g} × {request['target_size_mm'][1]:g} mm；孔数 {pattern['instance_count']}，孔径 Φ{2*pattern['radius_mm']:g} mm；孔距 {pitch[0]:g} × {pitch[1]:g} mm。")
+                width,height=request['target_size_mm'];x0,y0,_,_=bounds
+                centers=pattern['centers_xy_mm']
+                left=min(c[0] for c in centers)-x0;right=x0+width-max(c[0] for c in centers)
+                bottom=min(c[1] for c in centers)-y0;top=y0+height-max(c[1] for c in centers)
+                self.summary.set(f"目标 {width:g} × {height:g} mm；板厚 {request['thickness_mm']:g} mm；孔数 {pattern['instance_count']}；孔径 Φ{2*pattern['radius_mm']:g} mm。\n"
+                    f"孔距 {pitch[0]:g} × {pitch[1]:g} mm；孔心边距 左{left:g} / 右{right:g} / 下{bottom:g} / 上{top:g} mm。")
                 self._draw();self.scroll_canvas.update_idletasks();self.scroll_canvas.yview_moveto(1)
                 self.status.set('预览完成，核对后勾选确认，再加入队列。未启动 SolidWorks。');self._buttons()
         except queue.Empty:pass
         self._poll_id=self.window.after(80,self._poll)
 
     def _draw(self):
-        self.canvas.delete('all');width,height=self.request['target_size_mm'];scale=min(700/width,165/height)
-        x,y=35,20;self.canvas.create_rectangle(x,y,x+width*scale,y+height*scale,outline='#36464f')
+        self.canvas.delete('all');width,height=self.request['target_size_mm']
+        scale=min(max(1,self.canvas.winfo_width()-70)/width,max(1,self.canvas.winfo_height()-40)/height)
+        from desktop_ui import INK,ACCENT
+        x,y=35,20;self.canvas.create_rectangle(x,y,x+width*scale,y+height*scale,outline=INK)
         x0,y0,_,_=self.preview_bounds;radius=self.request['solution']['radius_mm']*scale
         for px,py in self.request['solution']['centers_xy_mm']:
             cx=x+(px-x0)*scale;cy=y+(height-(py-y0))*scale
-            self.canvas.create_oval(cx-radius,cy-radius,cx+radius,cy+radius,outline='#087b69')
+            self.canvas.create_oval(cx-radius,cy-radius,cx+radius,cy+radius,outline=ACCENT)
 
     def enqueue(self):
         if self.request is None or not self.confirmed.get() or self.busy:return False
         from tkinter import messagebox
         try:
             from project_workbench import confirm_job,build_command
+            from sheet_metal_pipeline import file_hash,code_hash
+            try:
+                current_source=file_hash(Path(self.values['source'].get()));current_code=code_hash()
+            except OSError:
+                self.invalidate();self.status.set('图纸或建模代码无法读取，旧审核已清除，请检查文件后重新预览。')
+                raise ValueError(self.status.get())
+            if (current_source!=self.request['source_sha256'] or
+                    current_code!=self.request['source_plan']['code_sha256']):
+                self.invalidate();self.status.set('图纸或建模代码已变化，旧审核已清除，请重新预览。')
+                raise ValueError(self.status.get())
             parent=Path(self.values['parent'].get()).expanduser()
             if not parent.is_dir():raise ValueError('请选择已有的结果父目录')
             output=parent/('平板改型-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:6])
             job=confirm_job({'kind':'plate_variant','action':'generate','name':'平板长宽改型 · '+Path(self.values['source'].get()).name,
                 'source':self.values['source'].get(),'sw_exe':self.values['sw_exe'].get(),'output':str(output),'plate_request':self.request})
             build_command(job)
-            if self.on_queue(job) is False:return False
+            if self.on_queue(job) is False:
+                self.confirmed.set(False);self.status.set('未加入队列：主窗口仍在运行任务，请结束后重新勾选确认。');self._buttons();return False
             self.confirmed.set(False);self.status.set('已加入任务队列；在主窗口任务队列点击开始运行。');self._buttons();return True
         except (ValueError,OSError) as error:
             messagebox.showerror('暂不能加入队列',str(error),parent=self.window);return False

@@ -1011,7 +1011,8 @@ class Workbench:
                         next_task=(kind,source)
                         if Path(source).suffix.casefold()=='.dxf':overview_source=source
                 self.running_jobs=[]
-                self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task)
+                output_dir=rows[0].get('output_dir') if len(rows)==1 and rows[0].get('kind')=='plate_variant' and rows[0].get('cad_verified') is True else None
+                self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir)
                 if path:self.report_text+='报告位置：'+path+'\n'
                 self._update_log();self._sync_buttons()
         except queue.Empty:pass
@@ -1088,7 +1089,7 @@ class Workbench:
         self.quick_task(kind);self.values['source'].set(source);self.action.set('生成计划')
         self.status.set('请填写本次建模参数 · 尚未生成模型')
 
-    def add_message(self,title,body,*,request=None,overview_source=None,next_task=None):
+    def add_message(self,title,body,*,request=None,overview_source=None,next_task=None,output_dir=None):
         self.welcome.pack_forget()
         mine=title=='你'
         background=ACCENT_SOFT if mine else SURFACE
@@ -1108,6 +1109,7 @@ class Workbench:
                 self.button(card,'选择滚筒模型',lambda:self.select_roller_model(request),primary=True).pack(anchor='w',pady=(12,0))
             self.button(card,'保存审核请求',lambda:self.save_request(request)).pack(anchor='w',pady=(8,0))
         if overview_source:self.button(card,'查看这张图的概览',lambda:self.open_dxf_overview(overview_source)).pack(anchor='w',pady=(12,0))
+        if output_dir:self.button(card,'打开结果文件夹',lambda:self.open_result_folder(output_dir)).pack(anchor='w',pady=(8,0))
         if next_task:self.button(card,'填写建模参数',lambda:self.prepare_model_settings(*next_task),primary=True).pack(anchor='w',pady=(8,0))
         self.root.update_idletasks();self.feed_canvas.yview_moveto(1)
         if body=='正在思考，请稍候…':
@@ -1115,6 +1117,18 @@ class Workbench:
         else:
             self.saved_messages.append({'title':title,'body':body});self._save_workspace()
         return card
+
+    def open_result_folder(self,path):
+        from tkinter import messagebox
+        try:
+            folder=Path(path).expanduser().resolve(strict=True)
+            if not folder.is_dir():raise ValueError('结果目录不存在，请查看运行记录。')
+            if sys.platform=='win32':os.startfile(str(folder))
+            else:
+                import subprocess
+                subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open',str(folder)],shell=False)
+            self.journal.record('result_folder_opened',path=str(folder))
+        except (OSError,ValueError) as error:messagebox.showerror('无法打开结果目录',str(error),parent=self.root)
 
     def send_instruction(self):
         if self.ai_busy:

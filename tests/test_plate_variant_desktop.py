@@ -133,3 +133,76 @@ class PlateFormTests(unittest.TestCase):
         panel.plate_variant_button.invoke();self.root.update()
         self.assertTrue(any(getattr(w,'title',lambda:'' )()=='平板长宽改型' for w in self.root.winfo_children() if w.winfo_class()=='Toplevel'))
         panel.close()
+
+    def test_fixed_pitch_preview_explains_changed_right_and_top_margins(self):
+        from plate_variant_ui import POLICIES
+        self.panel.values['policy'].set(next(label for label,value in POLICIES.items() if value=='fixed_pitch'))
+        self.panel.preview();self.wait_preview()
+        self.assertEqual(self.panel.request['policy'],'fixed_pitch')
+        self.assertEqual(self.panel.request['solution']['parameters']['pitch_xy_mm'],[80,40])
+        self.assertIn('右70',self.panel.summary.get());self.assertIn('上30',self.panel.summary.get())
+        self.assertIn('板厚 2',self.panel.summary.get())
+
+    def test_wide_plate_preview_fits_real_canvas_at_minimum_window(self):
+        self.panel.window.geometry('760x680');self.panel.values['width'].set('1600');self.root.update()
+        self.panel.preview();self.wait_preview()
+        bounds=self.panel.canvas.bbox('all')
+        self.assertLessEqual(bounds[2],self.panel.canvas.winfo_width())
+        self.assertLessEqual(bounds[3],self.panel.canvas.winfo_height())
+
+    def test_busy_queue_rejection_is_visible_and_requires_fresh_confirmation(self):
+        self.panel.on_queue=lambda job:False
+        self.panel.preview();self.wait_preview();self.panel.confirmed.set(True)
+        self.assertFalse(self.panel.enqueue());self.assertIn('未加入队列',self.panel.status.get())
+        self.assertFalse(self.panel.confirmed.get());self.assertIsNotNone(self.panel.request)
+        self.assertEqual(str(self.panel.queue_button.cget('state')),'disabled')
+
+    def test_externally_changed_source_clears_old_preview_before_queue(self):
+        self.panel.preview();self.wait_preview();self.panel.confirmed.set(True)
+        self.source.write_bytes(self.source.read_bytes()+b'\n')
+        with patch('tkinter.messagebox.showerror') as message:
+            self.assertFalse(self.panel.enqueue())
+        message.assert_called_once();self.assertFalse(self.queued)
+        self.assertIsNone(self.panel.request);self.assertFalse(self.panel.confirmed.get())
+        self.assertIn('旧审核已清除',self.panel.status.get())
+
+    def test_closing_form_during_preview_drops_late_response_without_tk_access(self):
+        entered=threading.Event();release=threading.Event();finished=threading.Event()
+        from plate_variant import prepare_plate_variant as real
+        def delayed(*args,**kwargs):
+            entered.set();release.wait(2)
+            try:return real(*args,**kwargs)
+            finally:finished.set()
+        errors=[];self.root.report_callback_exception=lambda *args:errors.append(args)
+        with patch('plate_variant.prepare_plate_variant',side_effect=delayed):
+            self.panel.preview();self.assertTrue(entered.wait(2));self.panel.close();release.set();self.assertTrue(finished.wait(3));self.root.update()
+        self.assertTrue(self.panel.closed);self.assertIsNone(self.panel.request);self.assertFalse(errors);self.assertFalse(self.queued)
+
+    def test_result_card_opens_exact_directory_only_on_user_click(self):
+        from desktop_ui import Workbench
+        view=Workbench(self.root);self.addCleanup(view.close)
+        with patch('desktop_ui.sys.platform','win32'),patch('desktop_ui.os.startfile',create=True) as launch:
+            card=view.add_message('执行结果','已完成本次样件',output_dir=str(self.folder))
+            launch.assert_not_called()
+            button=next(widget for widget in card.winfo_children() if 'text' in widget.keys() and widget.cget('text')=='打开结果文件夹')
+            button.invoke();launch.assert_called_once_with(str(self.folder.resolve()))
+
+    def test_preview_outlines_remain_visible_when_theme_changes_and_after_redraw(self):
+        import desktop_ui
+        view=desktop_ui.Workbench(self.root);self.addCleanup(view.close)
+        self.panel.preview();self.wait_preview();original=view.theme
+        def luminance(color):
+            channels=[value/65535 for value in self.root.winfo_rgb(color)]
+            values=[v/12.92 if v<=.04045 else ((v+.055)/1.055)**2.4 for v in channels]
+            return sum(a*b for a,b in zip(values,[.2126,.7152,.0722]))
+        with patch('desktop_ui.remember_theme'):
+            try:
+                for theme in ('dark','light'):
+                    view.set_theme(theme);self.root.update()
+                    for redraw in (False,True):
+                        if redraw:self.panel._draw()
+                        background=luminance(self.panel.canvas.cget('bg'))
+                        for item in self.panel.canvas.find_all():
+                            ink=luminance(self.panel.canvas.itemcget(item,'outline'))
+                            self.assertGreaterEqual((max(ink,background)+.05)/(min(ink,background)+.05),3)
+            finally:view.set_theme(original)
