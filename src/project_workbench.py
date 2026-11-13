@@ -20,7 +20,7 @@ MODES = {'sheet','roller','turned'}
 
 def uses_native_session(job):
     """DWG analysis may import/export in SW even without generating a part."""
-    return job.get('kind') in MODES and (job.get('action') in ('generate', 'batch') or (
+    return job.get('kind') == 'plate_variant' or job.get('kind') in MODES and (job.get('action') in ('generate', 'batch') or (
         Path(job.get('source', '')).suffix.casefold() == '.dwg' and bool(job.get('sw_exe'))))
 
 
@@ -132,6 +132,29 @@ def number(value, name):
 
 def build_command(job: dict, *, root=ROOT):
     kind = job.get('kind')
+    if kind == 'plate_variant':
+        from sheet_metal_pipeline import code_hash
+        source=Path(job['source']).expanduser().resolve()
+        request=job.get('plate_request')
+        if not source.is_file() or source.suffix.lower()!='.dxf':raise ValueError('平板改型请选择已有DXF图纸')
+        if not isinstance(request,dict) or request.get('source_sha256')!=hashlib.sha256(source.read_bytes()).hexdigest():
+            raise ValueError('图纸已变化，请重新预览平板改型')
+        if request.get('source_plan',{}).get('code_sha256')!=code_hash():raise ValueError('建模代码已更新，请重新预览')
+        if job.get('confirmed') is not True or job.get('confirmation_digest')!=confirmation_digest(job):
+            raise ValueError('请审核并确认当前平板改型任务')
+        executable=Path(job.get('sw_exe','')).expanduser().resolve()
+        if not executable.is_file() or executable.name.casefold()!='sldworks.exe':raise ValueError('请选择已安装的SLDWORKS.exe')
+        output=Path(job['output']).expanduser().resolve()
+        if output.exists():raise ValueError('平板改型输出目录必须是新目录')
+        text=json.dumps(request,ensure_ascii=False,allow_nan=False)
+        if len(text)>10000:raise ValueError('预览记录过大，不能提交桌面改型队列')
+        width,height=request['target_size_mm']
+        cmd=[sys.executable,'-X','utf8',str(Path(root)/'work/resize_plate.py'),str(source),
+             '--profile',str(request['profile_index']+1),'--thickness',number(request['thickness_mm'],'thickness'),
+             '--width',number(width,'width'),'--height',number(height,'height'),'--policy',request['policy'],
+             '--reviewed-request-json',text,'--live','--sw-exe',str(executable),'--out',str(output)]
+        if request.get('units_confirmed') is True:cmd.append('--confirm-unitless-mm')
+        return cmd
     if kind == 'unified':
         config=Path(job['config']).expanduser().resolve()
         if not config.is_file() or config.suffix.lower()!='.json':raise ValueError('unified configuration requires JSON file')
@@ -320,6 +343,10 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
                 if isinstance(payload,dict) and payload.get('schema_version')==1 and 'stages' in payload:
                     events=[dict(payload,event='plan',kind='unified')];raw=[]
             except ValueError:pass
+        if job.get('kind')=='plate_variant':
+            payload=json.loads(completed.stdout)
+            if not isinstance(payload,dict):raise ValueError('平板改型未返回结果记录')
+            events=[dict(payload,event='done',kind='plate_variant')];raw=[]
         errors = [e for e in events if e.get('event') == 'error']
         done = next((e for e in reversed(events) if e.get('event') in {'done','plan','analysis'}),None)
         if completed.returncode not in (0,3) or errors:
@@ -351,6 +378,23 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
                 raise RuntimeError('generation reported success without a nonempty product')
             result['artifact'] = {'path':str(output),'sha256':hashlib.sha256(output.read_bytes()).hexdigest()}
             result['cad_verified'] = status == 'reopen_geometry_verified'
+        if job.get('kind')=='plate_variant' and status!='failed':
+            if (done.get('status')!='native_variant_verified' or done.get('production_approved') is not False or
+                    done.get('request')!=job['plate_request'] or done.get('equations_persisted') is not True or
+                    done.get('source_and_baseline_unchanged') is not True or
+                    (done.get('reopened_geometry') or {}).get('hole_centers_and_radius_verified') is not True):
+                raise RuntimeError('平板改型缺少保存重开或实际孔位证据')
+            folder=Path(job['output']).resolve()
+            hashes=done.get('artifact_sha256',{})
+            required={'baseline.SLDPRT','variant.SLDPRT','cutting.DXF','尺寸与工艺说明.txt'}
+            if set(hashes)!=required:raise RuntimeError('平板改型交付文件不完整')
+            for name,expected in hashes.items():
+                path=folder/name
+                if not path.is_file() or path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest()!=expected:
+                    raise RuntimeError('平板改型文件缺失或哈希不符：'+name)
+            result.update(status='reopen_geometry_verified',cad_verified=True,
+                artifact={'path':str(folder/'variant.SLDPRT'),'sha256':hashes['variant.SLDPRT']},output_dir=str(folder))
+            status=result['status']
         journal.record('job_finished',job_id=job_id,level='ERROR' if status=='failed' else 'INFO',status=status,returncode=completed.returncode,
                        elapsed_seconds=result['elapsed_seconds'],artifact=result.get('artifact'),stderr=completed.stderr,errors=errors)
         return result

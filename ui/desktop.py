@@ -187,6 +187,8 @@ def explain_task_result(row):
     """Summarize failures without turning an incomplete result into a pass."""
     status=row.get('status','review_required')
     title=STATUS_LABELS.get(status,status)+' · '+str(row.get('name',row.get('kind','任务')))
+    if row.get('kind')=='plate_variant' and status=='reopen_geometry_verified':
+        return title+'\n已核对保存重开、原生方程和实际孔位。\n结果目录：'+str(row.get('output_dir',''))+'\n目录含模型、下料DXF及尺寸说明；仍需工程验收。'
     if status=='analyzed':
         analysis=next((event for event in row.get('events',[]) if isinstance(event,dict) and event.get('event')=='analysis'),None)
         if analysis:
@@ -1409,7 +1411,30 @@ class Workbench:
 
     def open_parametric_modeling(self):
         from parametric_modeling_ui import open_parametric_modeling
-        return open_parametric_modeling(self.root,self.add_message)
+        return open_parametric_modeling(self.root,self.add_message,on_plate_variant=self.open_plate_variant)
+
+    def open_plate_variant(self):
+        from plate_variant_ui import PlateVariantWindow
+        previous=getattr(self,'plate_variant_window',None)
+        if previous is not None and not previous.closed:
+            previous.window.deiconify();previous.window.lift();return previous
+        self.plate_variant_window=PlateVariantWindow(self.root,self._queue_plate_variant,{key:self.values[key].get() for key in ('source','thickness','sw_exe')})
+        return self.plate_variant_window
+
+    def _queue_plate_variant(self,job):
+        if self.state['busy']:
+            self.status.set('当前任务仍在运行，请结束后再加入改型任务。');return False
+        from project_workbench import build_command
+        build_command(job)
+        if not self.state['jobs']:
+            for item in self.table.get_children():self.table.delete(item)
+            self.row_ids=[]
+        self.state['jobs'].append(job)
+        self.row_ids.append(self.table.insert('','end',values=('平板长宽改型',Path(job['source']).name,'待运行')))
+        self.empty.place_forget();self.queue_count.set(f"{len(self.state['jobs'])} 项待运行")
+        self.journal.record('job_queued',job=job);self._sync_buttons()
+        self.add_message('平板改型已加入队列','核对后的参数已绑定图纸；在任务队列开始运行。结果目录：'+job['output'])
+        return True
 
     def open_drawing(self):
         from drawing_setup import open_drawing_setup

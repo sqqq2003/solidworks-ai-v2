@@ -13,6 +13,7 @@ def main():
     p.add_argument('--thickness',type=float,required=True);p.add_argument('--width',type=float,required=True);p.add_argument('--height',type=float,required=True)
     p.add_argument('--policy',choices=('preserve_edge_margins','fixed_pitch'),required=True)
     p.add_argument('--confirm-unitless-mm',action='store_true');p.add_argument('--sw-exe',type=Path)
+    p.add_argument('--reviewed-request-json',help='exact reviewed request supplied by the desktop queue')
     p.add_argument('--out',type=Path);p.add_argument('--live',action='store_true')
     args=p.parse_args();logging.basicConfig(level=logging.INFO,stream=sys.stderr)
     from app_logging import bootstrap
@@ -23,6 +24,10 @@ def main():
         from plate_variant import prepare_plate_variant,generate_plate_variant
         analysis=analyze_cad_file(args.source)
         request=prepare_plate_variant(analysis,args.profile-1,args.thickness,args.width,args.height,args.policy,units_confirmed=args.confirm_unitless_mm)
+        if args.reviewed_request_json is not None:
+            from sheet_metal_pipeline import digest
+            if len(args.reviewed_request_json)>10000 or digest(json.loads(args.reviewed_request_json))!=digest(request):
+                raise ValueError('reviewed plate request changed; preview again before native execution')
         if not args.live:result={'status':'ready_for_native_review','request':request,'cad_executed':False}
         else:
             if args.sw_exe is None or args.out is None:raise ValueError('--live requires --sw-exe and a new --out directory')

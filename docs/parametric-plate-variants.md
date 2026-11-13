@@ -18,6 +18,8 @@ python -B -X utf8 work/resize_plate.py "C:\图纸\四孔板.dxf" --profile 1 --t
 
 执行时另外提供 `--live --sw-exe "实际SLDWORKS.exe路径" --out "新的隔离输出目录"`。固定孔距用 `--policy fixed_pitch`。不明确单位的源图须经人工核对后再提供 `--confirm-unitless-mm`。
 
-共用入口：`plate_variant.prepare_plate_variant` 和 `plate_variant.generate_plate_variant`。图形界面的专用改型表单尚未接入；独立API/CLI已可调用，普通CAD转钣金入口保持原逻辑。
+共用入口：`plate_variant.prepare_plate_variant` 和 `plate_variant.generate_plate_variant`。主界面入口为“参数化建模 → 平板长宽改型”。表单提供DXF选择、板厚与目标长宽、两种孔距规则、只读异步预览与几何简图。核对后勾选确认、加入现有任务队列，再从主窗口开始运行。输入变化后旧预览失效；图纸哈希或后台建模代码变化会阻断旧审核。队列将完整预览记录交给CLI复核，串行运行并保留日志；结果只有同时具备重开证据与四个文件的正确哈希才显示已重开验证。独立API/CLI仍可调用，普通CAD转钣金入口保持原逻辑。
+
+新表单实现位于ui/plate_variant.py，src/plate_variant_ui.py只保留兼容导入。预览阶段不启动SolidWorks，不自动运行排队任务；关闭窗口后丢弃迟到响应。专用表单复用主窗口的串行控制、超时恢复标记、工作日志及结果反馈。
 
 实机样件100×60mm、四孔Φ4、边距10mm，改成160×80mm：保持边距模式孔距140×60mm；固定孔距模式仍为80×40mm。两者完成保存重开、方程持久化、实体孔位、DXF数值比例及源图/基准模型哈希检查。材料、正式图号、公差及机械验收仍待确认。本能力不覆盖折弯件、整机装配与生产工程图验收。
