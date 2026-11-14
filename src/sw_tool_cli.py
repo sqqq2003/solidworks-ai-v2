@@ -162,6 +162,22 @@ def describe_drawing(analysis) -> dict[str, object]:
     }
 
 
+def verify_saved_sheet(result,*,bends,thickness_mm,radius_mm,angle_degrees,allowance):
+    """The desktop CLI must verify child bends after reopening, like the port."""
+    from part_verification import verify_saved_part
+    from sheet_metal_windows import WindowsSheetMetalPort
+    from sheet_metal_pipeline import validate_native
+    geometry=verify_saved_part(result.path)
+    port=WindowsSheetMetalPort();port.completed_bend_count=result.bend_count
+    native=port.reopen_inspect(result.path)
+    spec=asdict(allowance) if allowance is not None else {}
+    expected={'bend_indices':list(bends),'parameters':{'thickness_mm':thickness_mm,'radius_mm':radius_mm,
+        'angle_degrees':angle_degrees,'k_factor':spec.get('k_factor'),'bend_deduction_mm':spec.get('bend_deduction_mm')},
+        'bend_allowance':{'spec':spec}}
+    validate_native(expected,native,{'native_hole_patterns':getattr(result,'native_hole_patterns',())})
+    return {**geometry,'sheet_native':native,'sheet_parameters_verified':True}
+
+
 def run_sheet(args: argparse.Namespace) -> int:
     if not args.analyze_only and not args.plan_only and not validate_sheet_generation_parameters(args):
         return 2
@@ -275,8 +291,8 @@ def run_sheet(args: argparse.Namespace) -> int:
         raise RuntimeError('requested fixed deduction was not verified; refusing success event')
     verification = None
     if args.verify_reopen and not result.auto_bend_abandoned:
-        from part_verification import verify_saved_part
-        verification = verify_saved_part(result.path)
+        verification = verify_saved_sheet(result,bends=bends,thickness_mm=args.thickness,
+            radius_mm=args.radius,angle_degrees=args.angle,allowance=allowance)
     emit(
         "done",
         kind="sheet",

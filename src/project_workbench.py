@@ -386,9 +386,21 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
             status = 'generated_unverified'
             if (done.get('reopen') or {}).get('status') == 'reopen_geometry_verified':
                 status = 'reopen_geometry_verified'
+            elif job.get('kind')=='sheet' and done.get('kind')=='sheet' and (done.get('reopen') or {}).get('sheet_parameters_verified') is True:
+                from sheet_metal_pipeline import validate_native
+                count=done.get('bend_count')
+                if type(count) is not int or not 0<=count<=4096:raise ValueError('invalid sheet bend count in reopen receipt')
+                deduction=job.get('bend_deduction_mm')
+                expected={'bend_indices':list(range(count)),
+                    'parameters':{'thickness_mm':job.get('thickness'),'radius_mm':job.get('radius'),
+                        'angle_degrees':job.get('angle'),'k_factor':job.get('k_factor'),'bend_deduction_mm':deduction},
+                    'bend_allowance':{'spec':{'mode':'bend_deduction' if deduction is not None else 'k_factor'}}}
+                validate_native(expected,(done.get('reopen') or {}).get('sheet_native') or {})
+                status='reopen_sheet_parameters_verified'
         result = {**base,'status':status,'returncode':completed.returncode,'events':events,
                   'stderr':completed.stderr,'non_json_output':raw,'command':command,
                   'elapsed_seconds':round(time.monotonic()-started,3)}
+        if status=='reopen_sheet_parameters_verified':result['native_parameters_verified']=True
         if job.get('action') == 'generate' and job.get('kind') in MODES and status != 'failed':
             output = Path(job['output']).resolve()
             if not output.is_file() or output.stat().st_size == 0:

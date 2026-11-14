@@ -22,6 +22,7 @@ QL_ACTIONS={label:action for label,action in QL_ACTIONS.items() if action in BAC
 STATUS_LABELS = {'passed':'通过','failed':'失败','review_required':'待复核','pending_mapping':'待映射',
     'planned':'已规划','analyzed':'已识别','generated_unverified':'已生成 · 待验收',
     'reopen_geometry_verified':'已重开验证','degraded':'部分完成','timed_out':'等待超时',
+    'reopen_sheet_parameters_verified':'已重开 · 参数通过',
     'not_run':'未运行','ready_for_native':'待原生验收','completed':'完成','cancelled':'已停止',
     'unverified':'待验证','stopped':'已停止'}
 

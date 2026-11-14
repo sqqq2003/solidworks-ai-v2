@@ -189,6 +189,8 @@ def explain_task_result(row):
     title=STATUS_LABELS.get(status,status)+' · '+str(row.get('name',row.get('kind','任务')))
     if row.get('kind')=='plate_variant' and status=='reopen_geometry_verified':
         return title+'\n已核对保存重开、原生方程和实际孔位。\n结果目录：'+str(row.get('output_dir',''))+'\n目录含模型、下料DXF及尺寸说明；仍需工程验收。'
+    if status=='reopen_sheet_parameters_verified':
+        return title+'\n已核对保存重开、板厚及适用的折弯半径、角度、位置和扣除参数。\n输出文件：'+str((row.get('artifact') or {}).get('path',''))+'\n完整尺寸链、孔槽及机械验收仍待核对，未批准生产。'
     if status=='analyzed':
         analysis=next((event for event in row.get('events',[]) if isinstance(event,dict) and event.get('event')=='analysis'),None)
         if analysis:
@@ -738,8 +740,8 @@ class Workbench:
         self.flat_check=ttk.Checkbutton(self.sheet_frame,text='平板，无折弯（后端将再次核对）',variable=self.flat_only)
         self.flat_check.grid(row=0,column=0,columnspan=2,sticky='w',pady=(0,8));self.inputs.append((self.flat_check,'normal'))
         self.line_review_status=tk.StringVar(value='逐线审核：未绑定')
-        review_button=self.button(self.sheet_frame,'逐线用途核对',self.open_line_role_review);review_button.grid(row=2,column=0,columnspan=2,sticky='ew',pady=5);self.inputs.append((review_button,'normal'))
-        self.label(self.sheet_frame,'',size=9,wraplength=260,textvariable=self.line_review_status).grid(row=3,column=0,columnspan=2,sticky='w')
+        review_button=self.button(self.sheet_frame,'逐线用途核对',self.open_line_role_review);review_button.grid(row=3,column=0,columnspan=2,sticky='ew',pady=5);self.inputs.append((review_button,'normal'))
+        self.label(self.sheet_frame,'',size=9,wraplength=260,textvariable=self.line_review_status).grid(row=4,column=0,columnspan=2,sticky='w')
         sheet_parameters=tk.Frame(self.sheet_frame,bg=WHITE)
         sheet_parameters.grid(row=1,column=0,columnspan=2,sticky='ew')
         self.numeric_row(sheet_parameters,[('thickness','板厚 · mm'),('radius','内半径 · mm'),('angle','折弯角度 · °'),('k_factor','K 因子（留空用本厂扣除表）'),('uniform_scale','等比例倍数（留空不变；孔同步缩放）')])
