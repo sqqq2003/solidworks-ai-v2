@@ -132,6 +132,42 @@ print(snapshot['analysis_sha256'])
         self.assertEqual(digest(value),digest(canonical))
         self.assertNotEqual(digest({'points':[(0,0),(1,0)]}),digest({'points':[(1,0),(0,0)]}))
 
+    def test_note_context_uses_segment_distance_and_preserves_unlocated_instructions(self):
+        from dataclasses import replace
+        from cad_analyzer import DrawingText
+        from line_role_review import make_line_role_review
+        from line_note_context import build_line_note_context,format_line_note_context
+        analysis=replace(self.analysis,texts=('打码焊接线，不用折弯',),text_entities=(
+            DrawingText('板厚 2mm',20,20,2),DrawingText('反刀折弯',21,60,2),DrawingText('尺寸',80,20,2)))
+        snapshot=make_line_role_review(analysis,0);before=json.dumps(snapshot)
+        context=build_line_note_context(analysis,snapshot,0,limit=2)
+        self.assertEqual(context['positioned_note_count'],3)
+        self.assertEqual(context['nearest_notes'][0]['distance_to_line_mm'],0)
+        self.assertAlmostEqual(context['nearest_notes'][1]['distance_to_line_mm'],401**.5)
+        special={note['text']:note for note in context['special_notes']}
+        self.assertEqual(special['打码焊接线，不用折弯']['positions_mm'],[])
+        self.assertIn('无有效位置',format_line_note_context(context))
+        self.assertFalse(context['scope_confirmed']);self.assertFalse(context['native_write_allowed'])
+        self.assertEqual(json.dumps(snapshot),before)
+
+    def test_note_context_refuses_stale_source_and_foreign_line(self):
+        from line_note_context import build_line_note_context
+        with self.assertRaises(ValueError):build_line_note_context(self.analysis,self.snapshot,999)
+        self.source.write_bytes(self.source.read_bytes()+b'\n')
+        with self.assertRaises(ValueError):build_line_note_context(self.analysis,self.snapshot,0)
+
+    def test_nonfinite_note_position_is_not_plotted_or_used_as_distance(self):
+        from dataclasses import replace
+        from cad_analyzer import DrawingText
+        from line_role_review import make_line_role_review
+        from line_note_context import build_line_note_context
+        # Such malformed analysis is itself rejected by the baseline hash;
+        # ordinary missing-position notes remain visible via global text.
+        analysis=replace(self.analysis,text_entities=(DrawingText('反刀折弯',float('nan'),0,2),))
+        with self.assertRaises(ValueError):make_line_role_review(analysis,0)
+        context=build_line_note_context(self.analysis,self.snapshot,0)
+        self.assertEqual(context['nearest_notes'],[])
+
 
 @unittest.skipUnless(os.name=='nt' or os.environ.get('DISPLAY'),'desktop unavailable')
 class LineRoleFormTests(unittest.TestCase):
@@ -160,6 +196,18 @@ class LineRoleFormTests(unittest.TestCase):
         guard.assert_not_called();self.assertFalse(self.applied)
         self.assertFalse(load_line_role_review(self.form.saved_path)['confirmed'])
         self.assertGreater(len(self.form.canvas.find_all()),0)
+
+    def test_note_context_is_readonly_and_closes_when_source_selection_changes(self):
+        self.load();self.form.tree.selection_set('0');self.root.update()
+        roles=dict(self.form.roles)
+        with patch('sw_session.require_model_write') as guard:
+            window=self.form.context_button.invoke();self.root.update()
+            self.assertIsNotNone(self.form.context_window)
+            self.assertTrue(self.form.context_window.winfo_exists())
+        guard.assert_not_called();self.assertEqual(self.form.roles,roles)
+        self.assertFalse(self.form.approved.get());self.assertFalse(self.applied)
+        self.form.profile.set('2');self.root.update()
+        self.assertIsNone(self.form.context_window)
 
     def test_all_roles_and_identity_are_required_then_apply_remains_nonexecuting(self):
         self.load();self.assertFalse(self.form.save(True))

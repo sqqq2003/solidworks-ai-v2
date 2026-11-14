@@ -19,6 +19,7 @@ class LineRoleWindow:
         self.record_dir=Path(record_dir) if record_dir else ROOT/'runtime/line-reviews'
         self.analysis=None;self.snapshot=None;self.roles={};self.saved_path=None;self.saved_sha=None;self.saved_confirmed=False
         self.busy=False;self.closed=False;self.version=0;self.events=queue.Queue()
+        self.context_window=None
         self.window=tk.Toplevel(parent);self.window.title('逐线用途核对');self.window.geometry('980x720');self.window.minsize(850,650)
         self.window.protocol('WM_DELETE_WINDOW',self.close);self.window.bind('<Destroy>',self._destroyed,add='+')
         self.source=tk.StringVar(value=source);self.profile=tk.StringVar(value=str(profile));self.identity=tk.StringVar()
@@ -37,6 +38,7 @@ class LineRoleWindow:
         editor=ttk.Frame(footer);editor.pack(fill='x')
         ttk.Combobox(editor,textvariable=self.role_choice,values=list(ROLES),state='readonly',width=18).pack(side='left')
         self.role_button=ttk.Button(editor,text='应用到选中线',command=self.assign);self.role_button.pack(side='left',padx=6)
+        self.context_button=ttk.Button(editor,text='文字依据',command=self.show_context);self.context_button.pack(side='left')
         if on_overview:ttk.Button(editor,text='查看完整图纸概览',command=lambda:on_overview(self.source.get())).pack(side='right')
         reviewer=ttk.Frame(footer);reviewer.pack(fill='x',pady=7)
         ttk.Label(reviewer,text='审核人').pack(side='left');ttk.Entry(reviewer,textvariable=self.identity,width=24).pack(side='left',padx=6)
@@ -67,6 +69,7 @@ class LineRoleWindow:
         if path:self.source.set(path)
 
     def invalidate(self,*_):
+        self.close_context()
         self.version+=1;self.analysis=None;self.snapshot=None;self.roles={};self.saved_path=None;self.saved_confirmed=False
         self.approved.set(False);self.tree.delete(*self.tree.get_children());self.canvas.delete('all');self._buttons()
         self.status.set('输入已变化，原审核已清除，请重新读取候选线。')
@@ -78,6 +81,7 @@ class LineRoleWindow:
         ready=self.analysis is not None and not self.busy
         self.load_button.configure(state='disabled' if self.busy else 'normal')
         self.role_button.configure(state='normal' if ready else 'disabled');self.draft_button.configure(state='normal' if ready else 'disabled')
+        self.context_button.configure(state='normal' if ready and len(self.tree.selection())==1 else 'disabled')
         confirm=ready and bool(self.roles) and all(role!='unreviewed' for role in self.roles.values()) and self.identity.get().strip() and self.approved.get()
         self.confirm_button.configure(state='normal' if confirm else 'disabled')
         self.apply_button.configure(state='normal' if ready and self.saved_path and self.saved_confirmed else 'disabled')
@@ -118,7 +122,55 @@ class LineRoleWindow:
     def select_line(self,*_):
         selected=self.tree.selection()
         if len(selected)==1:self.role_choice.set(LABELS[self.roles[int(selected[0])]])
-        self.draw()
+        self.draw();self._buttons()
+
+    def close_context(self):
+        if self.context_window is not None:
+            try:self.context_window.destroy()
+            except self.tk.TclError:pass
+            self.context_window=None
+
+    def show_context(self):
+        if self.analysis is None or self.busy:return None
+        selected=self.tree.selection()
+        if len(selected)!=1:self.status.set('请先选中一条候选线，再查看文字依据。');return None
+        from tkinter import ttk,messagebox
+        from tkinter.scrolledtext import ScrolledText
+        from line_note_context import build_line_note_context,format_line_note_context
+        try:context=build_line_note_context(self.analysis,self.snapshot,int(selected[0]))
+        except (OSError,ValueError) as error:
+            messagebox.showerror('文字依据不能读取',str(error),parent=self.window);return None
+        self.close_context()
+        window=self.tk.Toplevel(self.window);self.context_window=window
+        window.title(f"文字依据 — 轮廓#{context['profile_index']+1} / L{context['bend_index']+1}")
+        window.geometry('920x700');window.minsize(760,560)
+        ttk.Label(window,text='只读定位参考：文字距离不等于引线关联，不会自动分配用途。',padding=10).pack(fill='x')
+        canvas=self.tk.Canvas(window,bg='#fcfcfc',height=240,highlightthickness=0);canvas.pack(fill='x',padx=10)
+        text=ScrolledText(window,wrap='word',height=14,font=('Microsoft YaHei UI',10));text.pack(fill='both',expand=True,padx=10,pady=10)
+        text.insert('1.0',format_line_note_context(context));text.configure(state='disabled')
+        ttk.Button(window,text='返回逐线核对',command=self.close_context).pack(pady=(0,10))
+        from profile_selection import contained_hole_indices
+        from cad_analyzer import primitive_bounds
+        profiles=[self.analysis.profiles[i] for i in [self.snapshot['profile_index'],*contained_hole_indices(self.analysis.profiles,self.snapshot['profile_index'])]]
+        bounds=primitive_bounds(profiles[0]);notes=[(i,n) for i,n in enumerate(context['nearest_notes'],1) if i in context['plot_note_numbers']]
+        x0=min([bounds[0]]+[n['position_mm'][0] for _,n in notes]);x1=max([bounds[2]]+[n['position_mm'][0] for _,n in notes])
+        y0=min([bounds[1]]+[n['position_mm'][1] for _,n in notes]);y1=max([bounds[3]]+[n['position_mm'][1] for _,n in notes])
+        def paint(event=None):
+            canvas.delete('all');scale=min(max(1,canvas.winfo_width()-80)/max(1,x1-x0),max(1,canvas.winfo_height()-50)/max(1,y1-y0))
+            def xy(point):return 30+(point[0]-x0)*scale,25+(y1-point[1])*scale
+            for profile in profiles:
+                if profile.kind=='CIRCLE':
+                    x,y=xy(profile.circle_center);r=profile.circle_radius*scale;canvas.create_oval(x-r,y-r,x+r,y+r,outline='#8b969e')
+                else:
+                    points=[xy(p) for p in profile.points]
+                    if points:canvas.create_line(*[v for p in points+[points[0]] for v in p],fill='#8b969e')
+            a,b=xy(context['line_start_mm']),xy(context['line_end_mm']);canvas.create_line(*a,*b,fill='#c13737',width=3)
+            canvas.create_text((a[0]+b[0])/2,(a[1]+b[1])/2-10,text=f"L{context['bend_index']+1}",fill='#c13737')
+            for number,note in notes:
+                x,y=xy(note['position_mm']);canvas.create_oval(x-3,y-3,x+3,y+3,outline='#146ab0');canvas.create_text(x+6,y,text=f'N{number}',anchor='w',fill='#146ab0')
+        canvas.bind('<Configure>',paint);paint()
+        self.journal.record('line_note_context_viewed',source_sha256=context['source_sha256'],profile=context['profile_index'],bend_index=context['bend_index'],scope_confirmed=False)
+        return window
 
     def assign(self):
         if self.analysis is None or self.busy:return
@@ -208,6 +260,7 @@ class LineRoleWindow:
 
     def close(self,destroy=True):
         if self.closed:return
+        self.close_context()
         self.closed=True;self.version+=1
         try:self.window.after_cancel(self._poll_id)
         except (self.tk.TclError,AttributeError):pass
