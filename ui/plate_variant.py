@@ -15,7 +15,7 @@ class PlateVariantWindow:
         self.tk=tk;self.on_queue=on_queue;context=context or {}
         from app_logging import get_journal
         self.journal=get_journal()
-        self.request=None;self.preview_bounds=None;self.busy=False;self.closed=False;self.version=0;self.events=queue.Queue()
+        self.request=None;self.preview_bounds=None;self.part_assessment=None;self.part_rows=[];self.busy=False;self.closed=False;self.version=0;self.events=queue.Queue()
         self.window=tk.Toplevel(parent);self.window.title('平板长宽改型');self.window.geometry('850x740');self.window.minsize(760,680)
         self.window.protocol('WM_DELETE_WINDOW',self.close)
         self.window.bind('<Destroy>',self._destroyed,add='+')
@@ -39,6 +39,11 @@ class PlateVariantWindow:
         ttk.Label(body,text='平板长宽改型',font=('Microsoft YaHei UI',17)).pack(anchor='w')
         ttk.Label(body,text='支持无折弯矩形板的双向圆孔阵列或沿X单排孔；单排孔只改长度、板宽不变。',wraplength=780).pack(anchor='w',pady=(3,12))
         self._path(body,'源图 DXF','source','dxf')
+        candidates=ttk.Frame(body);candidates.pack(fill='x',pady=4)
+        self.discover_button=ttk.Button(candidates,text='识别图中零件',command=self.discover);self.discover_button.pack(side='left')
+        self.part_choice=tk.StringVar()
+        self.part_box=ttk.Combobox(candidates,textvariable=self.part_choice,state='readonly');self.part_box.pack(side='left',fill='x',expand=True,padx=(8,0))
+        self.part_box.bind('<<ComboboxSelected>>',self.select_part)
         fields=ttk.Frame(body);fields.pack(fill='x',pady=8)
         for col,(key,label) in enumerate([('profile','外轮廓序号'),('thickness','板厚 mm'),('width','目标长 X · mm'),('height','目标宽 Y · mm')]):
             ttk.Label(fields,text=label).grid(row=0,column=col,padx=(0,14),sticky='w')
@@ -61,8 +66,9 @@ class PlateVariantWindow:
         ttk.Button(actions,text='返回修改参数',command=lambda:self.scroll_canvas.yview_moveto(0)).pack(side='right')
         ttk.Label(footer,textvariable=self.status,wraplength=780).pack(anchor='w',pady=8)
         ttk.Label(footer,text='模型与DXF读回不等于生产验收，材料、图号和公差仍需核对。',wraplength=780).pack(anchor='w')
-        for key in ('source','profile','thickness','width','height','policy'):
+        for key in ('profile','thickness','width','height','policy'):
             self.values[key].trace_add('write',self.invalidate)
+        self.values['source'].trace_add('write',self.source_changed)
         self.units_confirmed.trace_add('write',self.invalidate)
         for key in ('sw_exe','parent'):self.values[key].trace_add('write',self._environment_changed)
         self._poll_id=self.window.after(80,self._poll)
@@ -80,7 +86,37 @@ class PlateVariantWindow:
         else:path=filedialog.askopenfilename(parent=self.window,filetypes=[('DXF图纸','*.dxf')] if kind=='dxf' else [('SolidWorks','SLDWORKS.exe')])
         if path:self.values[key].set(path)
 
-    def invalidate(self,*_):
+    def source_changed(self,*_):
+        self.part_assessment=None;self.part_rows=[];self.part_choice.set('');self.part_box.configure(values=())
+        self.invalidate()
+
+    def discover(self):
+        if self.busy:return
+        source=Path(self.values['source'].get()).expanduser()
+        if not source.is_file() or source.suffix.lower()!='.dxf':
+            self.status.set('请先选择已有DXF图纸。');return
+        self.invalidate();version=self.version;self.busy=True;self._buttons();self.status.set('正在只读识别零件及适用性，不启动CAD。')
+        def worker():
+            try:
+                from cad_analyzer import analyze_dxf
+                from plate_candidates import assess_plate_candidates
+                result=assess_plate_candidates(analyze_dxf(source))
+                self.events.put((version,{'_part_assessment':result},None,None))
+            except Exception as error:self.events.put((version,None,None,error))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def select_part(self,*_):
+        index=self.part_box.current()
+        if not 0<=index<len(self.part_rows):return
+        part=self.part_rows[index];self.values['profile'].set(str(part['profile']))
+        hint=part['thickness_hint']
+        thickness=f"；图中文字板厚提示 {hint['value_mm']:g} mm（请自行核对填写）" if hint['value_mm'] is not None else '；板厚待填写'
+        self.status.set(('几何适用，可填写目标尺寸并预览。' if part['geometry_supported'] else '当前入口不适用：'+'；'.join(part['reasons']))+thickness)
+
+    def invalidate(self,*args):
+        if args and args[0]==str(self.values['profile']):
+            index=self.part_box.current()
+            if index>=0 and self.values['profile'].get()!=str(self.part_rows[index]['profile']):self.part_choice.set('')
         self.version+=1;self.request=None;self.confirmed.set(False);self.canvas.delete('all')
         self.summary.set('参数已改变，请重新预览。');self.status.set('参数已改变，旧审核已清除，请重新预览。');self._buttons()
 
@@ -89,6 +125,7 @@ class PlateVariantWindow:
 
     def _buttons(self):
         self.preview_button.configure(state='disabled' if self.busy else 'normal')
+        self.discover_button.configure(state='disabled' if self.busy else 'normal')
         self.queue_button.configure(state='normal' if self.request is not None and self.confirmed.get() and not self.busy else 'disabled')
 
     def preview(self):
@@ -96,12 +133,19 @@ class PlateVariantWindow:
         from tkinter import messagebox
         try:
             values={key:var.get() for key,var in self.values.items()}
+            if self.part_assessment is not None:
+                from sheet_metal_pipeline import file_hash
+                try:current_hash=file_hash(Path(values['source']).expanduser())
+                except OSError:
+                    self.source_changed();raise ValueError('图纸无法读取，请检查文件后重新识别。')
+                if current_hash!=self.part_assessment['source_sha256']:
+                    self.source_changed();raise ValueError('图纸已变化，请重新识别零件。')
             if any(not values[key].strip() for key in ('profile','thickness','width','height')):raise ValueError('请填写外轮廓序号、板厚和目标长宽。')
             try:profile=int(values['profile']);thickness=float(values['thickness']);width=float(values['width']);height=float(values['height'])
             except ValueError:raise ValueError('外轮廓序号须为整数，板厚和目标长宽须为有效数字。')
             policy=POLICIES[values['policy']];source=Path(values['source']).expanduser()
             if source.suffix.lower()!='.dxf' or not source.is_file():raise ValueError('请选择已有DXF图纸；此预览不会调用CAD转换DWG。')
-        except (ValueError,KeyError) as error:
+        except (OSError,ValueError,KeyError) as error:
             messagebox.showerror('请检查改型参数',str(error),parent=self.window);return
         self.invalidate();version=self.version;units=self.units_confirmed.get();self.busy=True;self.status.set('正在读取图纸并计算孔位，不启动 SolidWorks。');self._buttons()
         def worker():
@@ -123,6 +167,14 @@ class PlateVariantWindow:
                 if error is not None:
                     self.journal.exception('plate_preview_failed',error)
                     self.status.set('预览未通过：'+str(error));self._buttons();continue
+                if '_part_assessment' in request:
+                    self.part_assessment=request['_part_assessment'];self.part_rows=self.part_assessment['parts']
+                    labels=[f"#{p['profile']} · {p['size_mm'][0]:g}×{p['size_mm'][1]:g} · "+('可参数改型' if p['geometry_supported'] else '需普通平板流程' if p['ordinary_flat_candidate'] else '含折弯/待核对') for p in self.part_rows]
+                    self.part_box.configure(values=labels)
+                    supported=sum(p['geometry_supported'] for p in self.part_rows)
+                    self.status.set(f"识别到 {len(self.part_rows)} 个零件候选，{supported} 个适用当前改型入口；另有 {len(self.part_assessment['excluded'])} 个含字轮廓待核对。请选择零件查看原因。")
+                    self.journal.record('plate_candidates_ready',source_sha256=self.part_assessment['source_sha256'],count=len(self.part_rows),supported=supported)
+                    self._buttons();continue
                 self.request=request;self.preview_bounds=bounds
                 self.journal.record('plate_preview_ready',source_sha256=request['source_sha256'],policy=request['policy'],target_size_mm=request['target_size_mm'])
                 pattern=request['solution'];parameters=pattern['parameters']

@@ -217,3 +217,20 @@ class PlateFormTests(unittest.TestCase):
         self.assertEqual(self.panel.request['solution']['instance_count'],10)
         self.panel.confirmed.set(True);self.assertTrue(self.panel.enqueue())
         self.assertEqual(self.queued[0]['kind'],'plate_variant')
+
+    def test_part_inventory_is_readonly_and_does_not_fill_thickness_or_auto_queue(self):
+        self.panel.values['thickness'].set('')
+        with patch('sw_session.require_model_write') as guard:
+            self.panel.discover();self.wait_preview()
+        guard.assert_not_called();self.assertIsNotNone(self.panel.part_assessment)
+        self.assertTrue(self.panel.part_rows[0]['geometry_supported']);self.assertIsNone(self.panel.request)
+        self.panel.part_box.current(0);self.panel.select_part()
+        self.assertEqual(self.panel.values['profile'].get(),str(self.panel.part_rows[0]['profile']))
+        self.assertEqual(self.panel.values['thickness'].get(),'');self.assertFalse(self.queued)
+        self.panel.values['profile'].set('999');self.assertEqual(self.panel.part_choice.get(),'')
+
+    def test_discovery_cache_is_cleared_when_source_changes_or_disappears(self):
+        self.panel.discover();self.wait_preview();self.assertIsNotNone(self.panel.part_assessment)
+        self.source.unlink()
+        with patch('tkinter.messagebox.showerror') as message:self.panel.preview()
+        message.assert_called_once();self.assertIsNone(self.panel.part_assessment);self.assertFalse(self.queued)
