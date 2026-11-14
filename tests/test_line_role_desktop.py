@@ -1,4 +1,4 @@
-import hashlib,json,os,time
+import hashlib,json,os,time,subprocess,sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -61,6 +61,76 @@ class LineRoleDesktopContracts(unittest.TestCase):
         with patch('sw_owned_launch.owned_solidworks') as launch,patch('sw_tool_cli.emit'):
             self.assertEqual(sw_tool_cli.main(args),2)
         launch.assert_not_called()
+
+    def native_args(self,path):
+        return ['--mode','sheet','--input',str(self.source),'--profile','1',
+            '--out',str(self.root/'part.SLDPRT'),'--thickness','2','--radius','1','--angle','90',
+            '--sw-exe',str(self.root/'SLDWORKS.exe'),'--line-role-review',str(path)]
+
+    def assert_prelaunch_rejected(self,args):
+        import sw_tool_cli
+        with patch('sw_owned_launch.owned_solidworks') as launch, \
+                patch('sw_session.run_on_task_sta',return_value=77) as sta,patch('sw_tool_cli.emit') as emit:
+            self.assertEqual(sw_tool_cli.main(args),2)
+        launch.assert_not_called();sta.assert_not_called()
+        self.assertTrue(any(call.args[0]=='error' and call.kwargs.get('cad_executed') is False for call in emit.call_args_list))
+
+    def test_direct_cli_draft_is_rejected_before_owned_sta(self):
+        self.assert_prelaunch_rejected(self.native_args(self.saved(False)))
+
+    def test_direct_cli_reverse_is_rejected_before_owned_sta(self):
+        self.assert_prelaunch_rejected(self.native_args(self.saved(roles={0:'reverse_bend',1:'bend'})))
+
+    def test_direct_cli_stale_source_is_rejected_before_owned_sta(self):
+        path=self.saved();self.source.write_bytes(self.source.read_bytes()+b'\n')
+        self.assert_prelaunch_rejected(self.native_args(path))
+
+    def test_direct_cli_tampered_geometry_is_rejected_before_owned_sta(self):
+        path=self.saved();record=load_line_role_review(path);record['lines'][0]['start'][0]+=1
+        path.write_text(json.dumps(record),encoding='utf-8')
+        self.assert_prelaunch_rejected(self.native_args(path))
+
+    def test_direct_cli_review_cannot_clear_bends_in_flat_only_mode(self):
+        self.assert_prelaunch_rejected(self.native_args(self.saved())+['--flat-only'])
+
+    def test_direct_cli_valid_review_still_reaches_owned_sta(self):
+        import sw_tool_cli
+        with patch('sw_session.run_on_task_sta',return_value=77) as sta,patch('sw_tool_cli.emit'):
+            self.assertEqual(sw_tool_cli.main(self.native_args(self.saved())),77)
+        sta.assert_called_once()
+
+    def test_review_of_filename_inferences_survives_process_hash_randomization(self):
+        # Production sheet filenames also produce roller metadata containing
+        # frozensets. Those must not make the entire sheet review process-local.
+        source=self.root/'1米无动力滚筒线钣金下料图.dxf'
+        source.write_bytes(self.source.read_bytes());review=self.root/'cross-process.json'
+        script='''
+import sys,json
+from pathlib import Path
+sys.path[:0]=[str(Path.cwd()/'src'),str(Path.cwd())]
+from line_role_review import read_line_role_snapshot,save_line_role_record,load_line_role_review,resolve_line_role_review
+analysis,snapshot=read_line_role_snapshot(sys.argv[1],0)
+assert analysis.roller_variants and analysis.roller_variants[0].inferred_fields
+path=Path(sys.argv[2])
+if sys.argv[3]=='save':
+    save_line_role_record(analysis,snapshot,{0:'mark',1:'bend'},path)
+else:
+    resolve_line_role_review(analysis,0,load_line_role_review(path),require_confirmed=False)
+print(snapshot['analysis_sha256'])
+'''
+        hashes=[]
+        for seed in ('1','2','3'):
+            run=subprocess.run([sys.executable,'-X','utf8','-c',script,str(source),str(review),'save' if seed=='1' else 'check'],
+                cwd=Path(__file__).resolve().parents[1],env=dict(os.environ,PYTHONHASHSEED=seed),capture_output=True,text=True,encoding='utf-8',timeout=25)
+            self.assertEqual(run.returncode,0,run.stderr);hashes.append(run.stdout.strip())
+        self.assertEqual(len(set(hashes)),1)
+
+    def test_digest_canonicalizes_nested_sets_but_preserves_ordered_geometry(self):
+        from sheet_metal_pipeline import digest
+        value={'fields':frozenset({'length','thickness','diameter'}),'nested':{'roles':{'bend','mark'}}}
+        canonical={'fields':['diameter','length','thickness'],'nested':{'roles':['bend','mark']}}
+        self.assertEqual(digest(value),digest(canonical))
+        self.assertNotEqual(digest({'points':[(0,0),(1,0)]}),digest({'points':[(1,0),(0,0)]}))
 
 
 @unittest.skipUnless(os.name=='nt' or os.environ.get('DISPLAY'),'desktop unavailable')

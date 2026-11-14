@@ -29,8 +29,16 @@ from solidworks_generator import (profile_bend_indices, minimal_relief_width_mm,
                                  minimal_relief_depth_past_centerline_mm)
 
 
+def _digest_default(value):
+    # Inferred roller fields also occur on sheet drawings. Their set repr is
+    # randomized per Python process and must not invalidate saved CAD reviews.
+    if isinstance(value,(set,frozenset)):
+        return sorted(value,key=lambda item:json.dumps(item,sort_keys=True,default=_digest_default,allow_nan=False))
+    return str(value)
+
+
 def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str, allow_nan=False).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=_digest_default, allow_nan=False).encode()).hexdigest()
 
 
 def file_hash(path):

@@ -530,6 +530,37 @@ def run_turned(args: argparse.Namespace) -> int:
     return 3 if build.warnings or verification is None else 0
 
 
+def _preflight_reviewed_sheet(args):
+    """Reject invalid reviewed geometry before allocating an owned CAD session.
+
+    The generation path repeats these checks against the bytes it actually uses;
+    this early read must never become an authority cache across session launch.
+    """
+    if not args.line_role_review or args.plan_only or args.analyze_only:
+        return
+    from line_role_review import load_line_role_review
+    from sheet_metal_pipeline import file_hash
+    from batch_export import part_bend_indices
+    source=Path(args.input).expanduser().resolve(strict=True)
+    if source.suffix.casefold()!='.dxf':
+        raise ValueError('逐线审核生成请先转换并核对DXF工作副本，不启动CAD转换会话。')
+    review=load_line_role_review(args.line_role_review,expected_file_sha256=args.line_role_review_sha256)
+    before=file_hash(source)
+    if review.get('source_sha256')!=before:
+        raise ValueError('逐线审核与当前图纸不一致，请重新读取并核对。')
+    analysis=analyze_cad_file(source)
+    if file_hash(source)!=before:
+        raise ValueError('图纸读取期间发生变化，请重新读取并核对。')
+    index=args.profile-1 if args.profile is not None else _largest_closed_profile_index(analysis)
+    if not 0<=index<len(analysis.profiles) or outermost_containing_profile_index(analysis.profiles,index)!=index:
+        raise ValueError('逐线审核需要有效的零件外轮廓编号。')
+    warning=bend_note_warning(analysis)
+    if warning:raise ValueError(warning)
+    bends=part_bend_indices(analysis,index,line_role_review=review)
+    if args.flat_only and bends:
+        raise ValueError('所选轮廓存在折弯线，不能按无折弯平板生成。')
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.line_role_review_sha256:
@@ -553,6 +584,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.mode == 'sheet' and not args.plan_only and not args.analyze_only:
         if not validate_sheet_generation_parameters(args):
+            return 2
+        try:
+            _preflight_reviewed_sheet(args)
+        except (OSError,ValueError) as error:
+            emit('error',message=str(error),cad_executed=False)
             return 2
     configured = configure_logging()
     if args.verbose:
