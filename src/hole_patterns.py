@@ -149,8 +149,36 @@ def solve_hole_pattern(pattern,parameters=None):
             'cad_executed':False,'manufacturing_approved':False}
 
 
+def _resize_linear_row_for_plate(pattern,source_bounds,target_width_mm,target_height_mm,*,policy):
+    if len(source_bounds)!=4:raise ValueError('plate bounds required')
+    x0,y0,x1,y1=[_finite(v,'plate bounds') for v in source_bounds]
+    if x1<=x0 or y1<=y0:raise ValueError('positive source plate size required')
+    width=_finite(target_width_mm,'width',True);height=_finite(target_height_mm,'height',True)
+    source=solve_hole_pattern(pattern)
+    direction=_vector(pattern['direction_xy'],'direction')
+    if abs(direction[0]-1)>1e-10 or abs(direction[1])>1e-10:
+        raise ValueError('单排孔目前只支持沿X方向改长度；竖向或斜向孔列需另行核对。')
+    if not math.isclose(height,y1-y0,abs_tol=1e-6,rel_tol=0):
+        raise ValueError(f'单排孔改长时请保持板宽Y为源图的 {y1-y0:g} mm。')
+    origin=_vector(pattern['origin_xy_mm'],'origin');count=_count(pattern['count'])
+    if count<2:raise ValueError('linear row requires at least two holes')
+    radius=source['radius_mm'];left=origin[0]-x0;right=x1-source['centers_xy_mm'][-1][0]
+    if min(left,right,origin[1]-y0,y1-origin[1])<radius:raise ValueError('source hole crosses plate bounds')
+    if policy=='preserve_edge_margins':pitch=(width-left-right)/(count-1)
+    elif policy=='fixed_pitch':pitch=_finite(pattern['pitch_mm'],'pitch',True)
+    else:raise ValueError('choose preserve_edge_margins or fixed_pitch explicitly')
+    parameters={'origin_xy_mm':origin,'pitch_mm':pitch}
+    solution=solve_hole_pattern(pattern,parameters)
+    if any(not (x0+radius<=point[0]<=x0+width-radius and y0+radius<=point[1]<=y0+height-radius)
+           for point in solution['centers_xy_mm']):raise ValueError('resized hole pattern crosses plate bounds')
+    return {**solution,'parameters':parameters,'constraint_policy':policy,
+            'geometry_validation':'rectangle_bounds_only','single_row_width_unchanged':True}
+
+
 def resize_pattern_for_plate(pattern,source_bounds,target_width_mm,target_height_mm,*,policy):
-    """Resize a rectangular grid with an explicit constraint policy; never guess."""
+    """Resize a grid or an X-axis row with an explicit policy; never guess."""
+    if pattern['type']=='linear':
+        return _resize_linear_row_for_plate(pattern,source_bounds,target_width_mm,target_height_mm,policy=policy)
     if pattern['type']!='rectangular':raise ValueError('plate edge policy currently requires a rectangular grid')
     if len(source_bounds)!=4:raise ValueError('plate bounds required')
     x0,y0,x1,y1=[_finite(v,'plate bounds') for v in source_bounds]

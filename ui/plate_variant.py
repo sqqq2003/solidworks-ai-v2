@@ -37,7 +37,7 @@ class PlateVariantWindow:
         self.scroll_canvas.bind('<Configure>',lambda event:self.scroll_canvas.itemconfigure(item,width=event.width))
         self.window.bind('<MouseWheel>',lambda event:self.scroll_canvas.yview_scroll(-int(event.delta/120),'units') if event.widget.winfo_class()!='TCombobox' else None,add='+')
         ttk.Label(body,text='平板长宽改型',font=('Microsoft YaHei UI',17)).pack(anchor='w')
-        ttk.Label(body,text='目前支持矩形平板的一组规则圆孔；孔径、孔数保持不变。',wraplength=780).pack(anchor='w',pady=(3,12))
+        ttk.Label(body,text='支持无折弯矩形板的双向圆孔阵列或沿X单排孔；单排孔只改长度、板宽不变。',wraplength=780).pack(anchor='w',pady=(3,12))
         self._path(body,'源图 DXF','source','dxf')
         fields=ttk.Frame(body);fields.pack(fill='x',pady=8)
         for col,(key,label) in enumerate([('profile','外轮廓序号'),('thickness','板厚 mm'),('width','目标长 X · mm'),('height','目标宽 Y · mm')]):
@@ -125,13 +125,14 @@ class PlateVariantWindow:
                     self.status.set('预览未通过：'+str(error));self._buttons();continue
                 self.request=request;self.preview_bounds=bounds
                 self.journal.record('plate_preview_ready',source_sha256=request['source_sha256'],policy=request['policy'],target_size_mm=request['target_size_mm'])
-                pattern=request['solution'];pitch=pattern['parameters']['pitch_xy_mm']
+                pattern=request['solution'];parameters=pattern['parameters']
+                pitch_text=f"单排孔距 {parameters['pitch_mm']:g} mm" if 'pitch_mm' in parameters else f"孔距 {parameters['pitch_xy_mm'][0]:g} × {parameters['pitch_xy_mm'][1]:g} mm"
                 width,height=request['target_size_mm'];x0,y0,_,_=bounds
                 centers=pattern['centers_xy_mm']
                 left=min(c[0] for c in centers)-x0;right=x0+width-max(c[0] for c in centers)
                 bottom=min(c[1] for c in centers)-y0;top=y0+height-max(c[1] for c in centers)
                 self.summary.set(f"目标 {width:g} × {height:g} mm；板厚 {request['thickness_mm']:g} mm；孔数 {pattern['instance_count']}；孔径 Φ{2*pattern['radius_mm']:g} mm。\n"
-                    f"孔距 {pitch[0]:g} × {pitch[1]:g} mm；孔心边距 左{left:g} / 右{right:g} / 下{bottom:g} / 上{top:g} mm。")
+                    f"{pitch_text}；孔心边距 左{left:g} / 右{right:g} / 下{bottom:g} / 上{top:g} mm。")
                 self._draw();self.scroll_canvas.update_idletasks();self.scroll_canvas.yview_moveto(1)
                 self.status.set('预览完成，核对后勾选确认，再加入队列。未启动 SolidWorks。');self._buttons()
         except queue.Empty:pass

@@ -112,11 +112,15 @@ def bind_plate_equations(model,module,base_mapping,pattern_feature,pattern,sourc
     cast,read,guard=_api();guard(model)
     x0,y0,x1,y1=source_bounds;width=x1-x0;height=y1-y0
     resize_pattern_for_plate(pattern,source_bounds,width,height,policy=policy)
-    if pattern['type']!='rectangular':raise ValueError('two-direction grid required')
-    nx,ny=pattern['counts'];dx,dy=pattern['pitch_xy_mm'];ox,oy=pattern['origin_xy_mm']
+    linear=pattern['type']=='linear'
+    if linear:nx,ny,dx,dy=pattern['count'],1,pattern['pitch_mm'],0.0
+    elif pattern['type']=='rectangular':nx,ny=pattern['counts'];dx,dy=pattern['pitch_xy_mm']
+    else:raise ValueError('rectangular grid or X-axis linear row required')
+    ox,oy=pattern['origin_xy_mm']
     left,bottom=ox-x0,oy-y0;right=x1-(ox+(nx-1)*dx);top=y1-(oy+(ny-1)*dy)
     rows=dimension_rows(pattern_feature,module)
-    dimensions={**base_mapping['dimensions'],'pitch_x':_unique_dimension(rows,dx),'pitch_y':_unique_dimension(rows,dy)}
+    dimensions={**base_mapping['dimensions'],'pitch_x':_unique_dimension(rows,dx)}
+    if not linear:dimensions['pitch_y']=_unique_dimension(rows,dy)
     manager=cast(module,read(model,'GetEquationMgr'),'IEquationMgr')
     if int(read(manager,'GetCount'))!=0:raise ValueError('fresh template must not have existing equations')
     variables={'PlateWidth':width,'PlateHeight':height,'LeftMargin':left,'RightMargin':right,
@@ -124,8 +128,10 @@ def bind_plate_equations(model,module,base_mapping,pattern_feature,pattern,sourc
     equations=[f'"{key}" = {value:.12g}mm' for key,value in variables.items()]
     equations.extend([f'"{dimensions["width"]}" = "PlateWidth"',f'"{dimensions["height"]}" = "PlateHeight"'])
     rhs_x=f'("PlateWidth" - "LeftMargin" - "RightMargin") / {nx-1}' if policy=='preserve_edge_margins' else f'{dx:.12g}mm'
-    rhs_y=f'("PlateHeight" - "BottomMargin" - "TopMargin") / {ny-1}' if policy=='preserve_edge_margins' else f'{dy:.12g}mm'
-    equations.extend([f'"{dimensions["pitch_x"]}" = {rhs_x}',f'"{dimensions["pitch_y"]}" = {rhs_y}'])
+    equations.append(f'"{dimensions["pitch_x"]}" = {rhs_x}')
+    if not linear:
+        rhs_y=f'("PlateHeight" - "BottomMargin" - "TopMargin") / {ny-1}' if policy=='preserve_edge_margins' else f'{dy:.12g}mm'
+        equations.append(f'"{dimensions["pitch_y"]}" = {rhs_y}')
     for equation in equations:
         if int(manager.Add2(-1,equation,True))<0:raise RuntimeError('native equation rejected: '+equation)
     manager.EvaluateAll()
@@ -160,8 +166,10 @@ def resize_bound_plate(model,module,binding,width_mm,height_mm):
         manager.EvaluateAll()
         if not model.ForceRebuild3(False):raise RuntimeError('resized equation model full rebuild failed')
         observed={}
-        expected={'width':width_mm,'height':height_mm,'pitch_x':solution['parameters']['pitch_xy_mm'][0],
-                  'pitch_y':solution['parameters']['pitch_xy_mm'][1]}
+        parameters=solution['parameters']
+        expected={'width':width_mm,'height':height_mm}
+        if 'pitch_mm' in parameters:expected['pitch_x']=parameters['pitch_mm']
+        else:expected.update(pitch_x=parameters['pitch_xy_mm'][0],pitch_y=parameters['pitch_xy_mm'][1])
         for key,name in binding['dimensions'].items():
             dim=cast(module,model.Parameter(name),'IDimension')
             value=float(dim.SystemValue)*1000

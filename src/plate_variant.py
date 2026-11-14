@@ -21,8 +21,8 @@ def prepare_plate_variant(analysis,profile_index,thickness_mm,width_mm,height_mm
     if bounds is None:raise ValueError('exact axis-aligned rectangular blank required')
     profiles=[(analysis.profiles[i],()) for i in contained_hole_indices(analysis.profiles,profile_index)]
     jobs=plan_native_hole_cuts(profiles,rectangular_blank=True,origin_xy_mm=[0,0])['jobs']
-    if len(jobs)!=1 or not jobs[0]['pattern'] or jobs[0]['pattern']['type']!='rectangular':
-        raise ValueError('one exact circular-hole rectangular grid required; mixed cutouts use the ordinary workflow')
+    if len(jobs)!=1 or not jobs[0]['pattern'] or jobs[0]['pattern']['type'] not in {'rectangular','linear'}:
+        raise ValueError('需要一组精确的双向圆孔阵列或沿X的单排圆孔；混合孔槽请使用普通建模流程')
     pattern=jobs[0]['pattern']
     solution=resize_pattern_for_plate(pattern,bounds,width_mm,height_mm,policy=policy)
     return {'source_sha256':_hash(analysis.path),'source_plan':plan,'profile_index':profile_index,
@@ -48,7 +48,7 @@ def generate_plate_variant(analysis,request,output_dir):
     if digest(checked)!=digest(request):raise ValueError('plate variant request changed or is stale')
     lease=require_model_write()
     root=Path(output_dir).resolve();root.mkdir(parents=True,exist_ok=False)
-    report={'scope':'native_rectangular_flat_grid_variant','production_approved':False,'request':request}
+    report={'scope':'native_rectangular_flat_pattern_variant','production_approved':False,'request':request}
     model=None;title=None;app=None
     try:
         import pythoncom,win32com.client

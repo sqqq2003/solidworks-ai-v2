@@ -4613,8 +4613,10 @@ def generate_sheet_metal(
             raise ValueError('equation template requires a standalone rectangular flat blank without relief/import')
         routing=plan_native_hole_cuts(hole_profiles,rectangular_blank=True,origin_xy_mm=[0,0])
         jobs=routing['jobs']
-        if len(jobs)!=1 or not jobs[0]['pattern'] or jobs[0]['pattern']['type']!='rectangular':
+        if len(jobs)!=1 or not jobs[0]['pattern'] or jobs[0]['pattern']['type'] not in {'rectangular','linear'}:
             raise ValueError('equation template requires exactly one precise rectangular circular-hole grid')
+        from hole_patterns import resize_pattern_for_plate
+        resize_pattern_for_plate(jobs[0]['pattern'],bounds,bounds[2]-bounds[0],bounds[3]-bounds[1],policy=plate_equation_policy)
 
     if any(index < 0 or index >= len(analysis.bend_lines) for index in selected_bends):
         raise ValueError("所选折弯线编号无效。")

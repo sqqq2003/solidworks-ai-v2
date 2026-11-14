@@ -206,3 +206,14 @@ class PlateFormTests(unittest.TestCase):
                             ink=luminance(self.panel.canvas.itemcget(item,'outline'))
                             self.assertGreaterEqual((max(ink,background)+.05)/(min(ink,background)+.05),3)
             finally:view.set_theme(original)
+
+    def test_linear_row_uses_same_form_and_reports_one_spacing(self):
+        from test_linear_plate_variant import row_dxf
+        row_dxf(self.source)
+        self.panel.values['width'].set('1200');self.panel.values['height'].set('140')
+        self.panel.preview();self.wait_preview()
+        self.assertIsNotNone(self.panel.request)
+        self.assertIn('单排孔距',self.panel.summary.get());self.assertIn('孔数 10',self.panel.summary.get())
+        self.assertEqual(self.panel.request['solution']['instance_count'],10)
+        self.panel.confirmed.set(True);self.assertTrue(self.panel.enqueue())
+        self.assertEqual(self.queued[0]['kind'],'plate_variant')
