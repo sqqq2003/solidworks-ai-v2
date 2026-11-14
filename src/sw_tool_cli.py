@@ -74,6 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--bend-deduction',type=float,help='本厂每弯固定扣除，单位mm；不与K同时使用')
     parser.add_argument("--flat-only",action="store_true",help="已核对所选轮廓无折弯，仅需板厚；发现折弯线则拒绝")
     parser.add_argument('--line-role-review',type=Path,help='所选单件的来源绑定逐线审核 JSON')
+    parser.add_argument('--line-role-review-sha256',help='桌面任务绑定的审核文件哈希')
     parser.add_argument("--flip", action="store_true", help="钣金：反向折弯")
     parser.add_argument(
         "--no-auto-bend",
@@ -176,7 +177,7 @@ def run_sheet(args: argparse.Namespace) -> int:
         emit('error',message=warning)
         return 1
     from line_role_review import load_line_role_review
-    review=load_line_role_review(args.line_role_review) if getattr(args,'line_role_review',None) else None
+    review=load_line_role_review(args.line_role_review,expected_file_sha256=getattr(args,'line_role_review_sha256',None)) if getattr(args,'line_role_review',None) else None
 
     scale=getattr(args,'uniform_scale',None)
     preserve_holes=getattr(args,'preserve_circle_holes',False)
@@ -531,6 +532,13 @@ def run_turned(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.line_role_review_sha256:
+        try:
+            if not args.line_role_review:raise ValueError('审核文件哈希需要对应的审核文件')
+            from line_role_review import load_line_role_review
+            load_line_role_review(args.line_role_review,expected_file_sha256=args.line_role_review_sha256)
+        except (OSError,ValueError) as error:
+            emit('error',message=str(error),cad_executed=False);return 2
     if args.flat_only and (args.mode!='sheet' or args.batch):
         emit('error',message='无折弯平板选项仅支持单个钣金轮廓；未执行 CAD。',cad_executed=False)
         return 2

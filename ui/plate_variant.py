@@ -9,7 +9,7 @@ POLICIES={'保持四边孔边距':'preserve_edge_margins','保持孔距（左下
 
 
 class PlateVariantWindow:
-    def __init__(self,parent,on_queue,context=None):
+    def __init__(self,parent,on_queue,context=None,on_line_review=None):
         import tkinter as tk
         from tkinter import ttk
         self.tk=tk;self.on_queue=on_queue;context=context or {}
@@ -44,6 +44,8 @@ class PlateVariantWindow:
         self.part_choice=tk.StringVar()
         self.part_box=ttk.Combobox(candidates,textvariable=self.part_choice,state='readonly');self.part_box.pack(side='left',fill='x',expand=True,padx=(8,0))
         self.part_box.bind('<<ComboboxSelected>>',self.select_part)
+        if on_line_review is not None:
+            ttk.Button(candidates,text='逐线用途核对',command=lambda:on_line_review(self.values['source'].get(),self.values['profile'].get())).pack(side='right',padx=(6,0))
         fields=ttk.Frame(body);fields.pack(fill='x',pady=8)
         for col,(key,label) in enumerate([('profile','外轮廓序号'),('thickness','板厚 mm'),('width','目标长 X · mm'),('height','目标宽 Y · mm')]):
             ttk.Label(fields,text=label).grid(row=0,column=col,padx=(0,14),sticky='w')

@@ -210,6 +210,23 @@ def build_command(job: dict, *, root=ROOT):
         raise ValueError('source must be an existing DWG/DXF file')
     cmd = [sys.executable,'-X','utf8',str(Path(root)/'src/sw_tool_cli.py'),
            '--mode',kind,'--input',str(source)]
+    if job.get('line_role_review'):
+        if kind!='sheet' or action not in {'plan','generate'} or 'uniform_scale' in job:
+            raise ValueError('逐线审核仅用于未缩放的单件钣金计划或生成')
+        from line_role_review import load_line_role_review
+        from sheet_metal_pipeline import code_hash
+        review_path=Path(job['line_role_review']).expanduser().resolve(strict=True)
+        expected=job.get('line_role_review_file_sha256')
+        if not expected:raise ValueError('逐线审核缺少文件哈希绑定')
+        review=load_line_role_review(review_path,expected_file_sha256=expected)
+        if type(job.get('profile')) is not int or job['profile']<1:raise ValueError('逐线审核需要有效的单件外轮廓编号')
+        if review.get('source_sha256')!=hashlib.sha256(source.read_bytes()).hexdigest() or review.get('profile_index')!=job['profile']-1 or review.get('code_sha256')!=code_hash():
+            raise ValueError('逐线审核与当前图纸、轮廓或建模代码不一致，请重新核对')
+        if action=='generate':
+            if review.get('confirmed') is not True:raise ValueError('逐线审核仍是草稿，不能原生生成')
+            if any(line.get('role')=='reverse_bend' for line in review.get('lines',[])):
+                raise ValueError('反刀折弯方向基准尚未实机验证，本次记录不能直接原生生成')
+        cmd.extend(['--line-role-review',str(review_path),'--line-role-review-sha256',expected])
     if job.get('flat_only') and (kind!='sheet' or action=='batch'):
         raise ValueError('flat-only applies to a single sheet contour')
     if action == 'batch':

@@ -59,6 +59,10 @@ def build_desktop_job(values, action='plan', *, confirmed=False, flip=False, all
             scale=str(values.get('uniform_scale','')).strip()
             if scale:job['uniform_scale']=float(scale)
             if preserve_circle_holes:job['preserve_circle_holes']=True
+        if kind=='sheet' and action!='analyze' and str(values.get('line_role_review','')).strip():
+            import hashlib
+            review_path=Path(values['line_role_review']).expanduser().resolve(strict=True)
+            job['line_role_review']=str(review_path);job['line_role_review_file_sha256']=hashlib.sha256(review_path.read_bytes()).hexdigest()
         if kind in {'roller','turned'}:job['variant']=int(values['variant'])
         if action=='generate' and confirmed:job=confirm_job(job)
     build_command(job)

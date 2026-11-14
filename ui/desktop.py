@@ -234,7 +234,7 @@ class Workbench:
         self.values={k:tk.StringVar(value=v) for k,v in {
             'kind':'sheet','source':'','output':'','sw_exe':'','machine':'QL-5050PX','ql_action':'plan',
             'profile':'1','variant':'0','thickness':'','radius':'','angle':'','k_factor':'',
-            'uniform_scale':'',
+            'uniform_scale':'','line_role_review':'',
             'length':'1800','width':'900','height':'1500'}.items()}
         self.confirmed=tk.BooleanVar();self.flip=tk.BooleanVar();self.inferred=tk.BooleanVar();self.preserve_circle_holes=tk.BooleanVar();self.flat_only=tk.BooleanVar()
         self.native_open=False;self.advanced_open=False;self.detail_open=False
@@ -737,6 +737,9 @@ class Workbench:
         self.sheet_frame=tk.Frame(self.form,bg=WHITE);self.sheet_frame.grid(row=5,column=0,sticky='ew',pady=(0,16))
         self.flat_check=ttk.Checkbutton(self.sheet_frame,text='平板，无折弯（后端将再次核对）',variable=self.flat_only)
         self.flat_check.grid(row=0,column=0,columnspan=2,sticky='w',pady=(0,8));self.inputs.append((self.flat_check,'normal'))
+        self.line_review_status=tk.StringVar(value='逐线审核：未绑定')
+        review_button=self.button(self.sheet_frame,'逐线用途核对',self.open_line_role_review);review_button.grid(row=2,column=0,columnspan=2,sticky='ew',pady=5);self.inputs.append((review_button,'normal'))
+        self.label(self.sheet_frame,'',size=9,wraplength=260,textvariable=self.line_review_status).grid(row=3,column=0,columnspan=2,sticky='w')
         sheet_parameters=tk.Frame(self.sheet_frame,bg=WHITE)
         sheet_parameters.grid(row=1,column=0,columnspan=2,sticky='ew')
         self.numeric_row(sheet_parameters,[('thickness','板厚 · mm'),('radius','内半径 · mm'),('angle','折弯角度 · °'),('k_factor','K 因子（留空用本厂扣除表）'),('uniform_scale','等比例倍数（留空不变；孔同步缩放）')])
@@ -810,7 +813,11 @@ class Workbench:
     def _flat_mode_changed(self,*_):
         self._invalidate();self._sync_buttons()
 
-    def _invalidate(self,*_):
+    def _invalidate(self,*args):
+        if args and args[0] in {str(self.values['source']),str(self.values['profile'])} and self.values['line_role_review'].get():
+            self.values['line_role_review'].set('')
+        if hasattr(self,'line_review_status'):
+            path=self.values['line_role_review'].get();self.line_review_status.set('逐线审核：'+(Path(path).name if path else '未绑定'))
         self.confirmed.set(False)
         if hasattr(self,'attachment'):
             name=Path(self.values['source'].get()).name
@@ -1427,12 +1434,28 @@ class Workbench:
         from parametric_modeling_ui import open_parametric_modeling
         return open_parametric_modeling(self.root,self.add_message,on_plate_variant=self.open_plate_variant)
 
+    def open_line_role_review(self,source=None,profile=None):
+        from ui.line_roles import LineRoleWindow
+        return LineRoleWindow(self.root,self._apply_line_role_review,
+            source=source if source is not None else self.values['source'].get(),
+            profile=profile if profile is not None else self.values['profile'].get(),on_overview=self.open_dxf_overview)
+
+    def _apply_line_role_review(self,data):
+        if self.state['busy']:return False
+        self.switch_mode('sheet');self.values['source'].set(data['source']);self.values['profile'].set(str(data['profile']))
+        self.values['line_role_review'].set(data['path'])
+        self.flat_only.set(not any(line['role'] in {'bend','reverse_bend'} for line in data['record']['lines']))
+        self.confirmed.set(False)
+        if not self.settings_open:self.toggle_settings()
+        self.add_message('逐线用途审核已绑定','外轮廓 #'+str(data['profile'])+'；请继续核对板厚、折弯参数和方向，再确认当前任务。审核记录：'+data['path'])
+        return True
+
     def open_plate_variant(self):
         from plate_variant_ui import PlateVariantWindow
         previous=getattr(self,'plate_variant_window',None)
         if previous is not None and not previous.closed:
             previous.window.deiconify();previous.window.lift();return previous
-        self.plate_variant_window=PlateVariantWindow(self.root,self._queue_plate_variant,{key:self.values[key].get() for key in ('source','thickness','sw_exe')})
+        self.plate_variant_window=PlateVariantWindow(self.root,self._queue_plate_variant,{key:self.values[key].get() for key in ('source','thickness','sw_exe')},on_line_review=self.open_line_role_review)
         return self.plate_variant_window
 
     def _queue_plate_variant(self,job):

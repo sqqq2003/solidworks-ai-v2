@@ -60,11 +60,44 @@ def resolve_line_role_review(analysis,profile_index,review,*,require_confirmed=T
             'confirmed':expected['confirmed'],'review_sha256':expected['review_sha256']}
 
 
-def load_line_role_review(path):
+def load_line_role_review(path, *, expected_file_sha256=None):
     path=Path(path).resolve(strict=True)
     if not path.is_file() or path.stat().st_size>512*1024:raise ValueError('review file must be at most 512 KB')
     with path.open('rb') as stream:data=stream.read(512*1024+1)
     if len(data)>512*1024:raise ValueError('review file must be at most 512 KB')
+    if expected_file_sha256 is not None:
+        import hashlib,re
+        if not isinstance(expected_file_sha256,str) or not re.fullmatch('[0-9a-f]{64}',expected_file_sha256):raise ValueError('invalid expected review file hash')
+        if hashlib.sha256(data).hexdigest()!=expected_file_sha256:raise ValueError('逐线审核文件已变化，请重新审核并加入队列。')
     result=json.loads(data.decode('utf-8-sig'))
     if not isinstance(result,dict):raise ValueError('review file must contain an object')
     return result
+
+
+def read_line_role_snapshot(source,profile_index):
+    from cad_analyzer import analyze_dxf
+    from sheet_metal_pipeline import file_hash
+    source=Path(source).expanduser().resolve(strict=True)
+    if source.suffix.lower()!='.dxf':raise ValueError('逐线核对请使用DXF工作副本')
+    before=file_hash(source);analysis=analyze_dxf(source)
+    from profile_selection import outermost_containing_profile_index
+    if type(profile_index) is not int or not 0<=profile_index<len(analysis.profiles) or outermost_containing_profile_index(analysis.profiles,profile_index)!=profile_index:
+        raise ValueError('请选择零件外轮廓编号，不能审核内部孔轮廓')
+    snapshot=make_line_role_review(analysis,profile_index)
+    if len(snapshot['lines'])>512:raise ValueError('候选线超过512条，请先分区再核对')
+    if snapshot['source_sha256']!=before:raise ValueError('图纸读取期间发生变化，请重新读取')
+    return analysis,snapshot
+
+
+def save_line_role_record(analysis,snapshot,roles,destination,*,confirmed=False,confirmed_by=''):
+    resolve_line_role_review(analysis,snapshot['profile_index'],snapshot,require_confirmed=False)
+    review=make_line_role_review(analysis,snapshot['profile_index'],roles,confirmed=confirmed,confirmed_by=confirmed_by)
+    if any(review[key]!=snapshot[key] for key in ('source_sha256','analysis_sha256','code_sha256')):
+        raise ValueError('图纸或建模代码已变化，请重新读取并核对')
+    data=json.dumps(review,ensure_ascii=False,indent=2).encode('utf-8')
+    if len(data)>512*1024:raise ValueError('逐线审核记录过大')
+    destination=Path(destination).expanduser().resolve()
+    if destination.suffix.lower()!='.json':raise ValueError('审核记录请保存为新的JSON文件')
+    destination.parent.mkdir(parents=True,exist_ok=True)
+    with destination.open('xb') as stream:stream.write(data)
+    return review
