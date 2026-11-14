@@ -300,7 +300,8 @@ class PipelineTests(unittest.TestCase):
     def test_native_gate_rejects_incomplete_bend_and_wrong_k(self):
         plan = self.plan()
         evidence = dict(reopened=True, rebuilt=True, feature_types=['SheetMetal','FlatPattern','SMBaseFlange'],
-                        editable=True, bend_feature_count=1, thickness_mm=2.5, radius_mm=1, k_factor=.4)
+                        editable=True, bend_feature_count=1, thickness_mm=2.5, radius_mm=1, k_factor=.4,
+                        sketched_bend_parameters=[{'radius_mm':1,'angle_degrees':90}])
         validate_native(plan, evidence)
         for bad in ({'k_factor':.5}, {'editable':False}, {'rebuilt':False},
                     {'bend_feature_count':0}, {'thickness_mm':None}):
@@ -355,7 +356,8 @@ class WindowsBridgeContractTests(unittest.TestCase):
         lease.owned_docs = {}
         lease.foreign_titles = set()
         lease.note_owned_document.side_effect = lambda title, **kwargs: lease.owned_docs.update({title: object()})
-        data = SimpleNamespace(Thickness=.0025, BendRadius=.001,
+        data = SimpleNamespace(Thickness=.0025, BendRadius=.001, BendAngle=__import__('math').pi/2,
+            PositionType=4,UseDefaultBendRadius=False,
             AccessSelections=lambda *args: True, ReleaseSelectionAccess=lambda: None,
             GetCustomBendAllowance=lambda: SimpleNamespace(Type=SW_BEND_ALLOWANCE_K_FACTOR, KFactor=.4))
         def feature(kind):

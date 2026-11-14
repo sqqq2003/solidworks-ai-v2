@@ -230,6 +230,7 @@ MOCK_READBACK = {
     "feature_types": ["SheetMetal", "FlatPattern", "SMBaseFlange"],
     "editable": True, "bend_feature_count": 1, "completed_bend_count": 1,
     "thickness_mm": 2.5, "radius_mm": 1.0, "k_factor": 0.4,
+    "sketched_bend_parameters": [{"radius_mm": 1.0, "angle_degrees": 90.0}],
 }
 
 

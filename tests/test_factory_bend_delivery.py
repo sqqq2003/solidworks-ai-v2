@@ -61,10 +61,13 @@ class FactoryTests(unittest.TestCase):
             self.assertEqual(plan['dimension_basis'],'source_flat_blank_no_second_deduction')
             evidence={'reopened':True,'rebuilt':True,'feature_types':['SheetMetal','FlatPattern','SMBaseFlange'],'editable':True,
                 'bend_feature_count':1,'completed_bend_count':1,'thickness_mm':2,'radius_mm':1,'bend_allowance_type':4,
-                'bend_deduction_mm':3.3,'sketched_bend_position_types':[4],'bend_position_readback_errors':[]}
+                'bend_deduction_mm':3.3,'sketched_bend_position_types':[4],'bend_position_readback_errors':[],
+                'sketched_bend_parameters':[{'radius_mm':1,'angle_degrees':90}]}
             validate_native(plan,evidence)
             for key,value in (('bend_allowance_type',2),('bend_deduction_mm',3),('sketched_bend_position_types',[1])):
                 with self.assertRaises(RuntimeError):validate_native(plan,{**evidence,key:value})
+            for rows in ([],[{'radius_mm':0,'angle_degrees':90}],[{'radius_mm':1,'angle_degrees':45}]):
+                with self.assertRaisesRegex(RuntimeError,'sketched bend radius/angle'):validate_native(plan,{**evidence,'sketched_bend_parameters':rows})
             with self.assertRaises(ValueError):build_plan(analysis,thickness_mm=2,radius_mm=1,angle_degrees=90,k_factor=.36,flip_direction=False,factory_rule=selection)
 
 

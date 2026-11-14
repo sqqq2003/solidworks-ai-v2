@@ -78,7 +78,7 @@ class BatchIntakeTests(unittest.TestCase):
         from sheet_metal_pipeline import digest
         plan=self.report['plan']
         plan.update(bend_indices=[0])
-        plan['parameters'].update(thickness_mm=2.5,radius_mm=1)
+        plan['parameters'].update(thickness_mm=2.5,radius_mm=1,angle_degrees=90)
         plan['plan_id']=digest(plan)
         products={}
         for name in ('part.SLDPRT','flat.DXF'):
@@ -89,7 +89,8 @@ class BatchIntakeTests(unittest.TestCase):
             execution=dict(status='native_features_verified',simulated_only=False,plan_id=plan['plan_id'],
                 generation=dict(auto_bent=True,bend_count=1),output_dir=str(self.root),artifact_sha256=products,
                 reopen=dict(reopened=True,rebuilt=True,editable=True,bend_feature_count=1,
-                    feature_types=['SheetMetal','FlatPattern','SMBaseFlange'],thickness_mm=2.5,radius_mm=1,k_factor=.4)))
+                    feature_types=['SheetMetal','FlatPattern','SMBaseFlange'],thickness_mm=2.5,radius_mm=1,k_factor=.4,
+                    sketched_bend_parameters=[{'radius_mm':1,'angle_degrees':90}])))
         self.save()
         self.assertEqual(self.run_batch()['counts']['consistent'],1)
         self.report['session']['cleanup_exit_code']=139

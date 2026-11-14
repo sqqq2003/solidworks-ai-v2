@@ -148,6 +148,8 @@ class WindowsSheetMetalPort:
             evidence['native_hole_patterns']=pattern_evidence
             evidence['sketched_bend_position_types']=positions
             evidence['bend_position_readback_errors']=position_errors
+            from solidworks_generator import _read_sketched_bend_parameters
+            evidence['sketched_bend_parameters']=_read_sketched_bend_parameters(model,module)
             try:
                 evidence['geometry_states'] = measure_folded_and_flat(model, module)
             except Exception as exc:

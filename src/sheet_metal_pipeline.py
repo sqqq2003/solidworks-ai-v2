@@ -224,6 +224,13 @@ def validate_native(plan, evidence, generation=None):
     if not plan['bend_indices'] and evidence.get('bend_feature_count',0)!=0:
         raise RuntimeError('flat-only plan unexpectedly created bend features')
     mode=(plan.get('bend_allowance') or {}).get('spec',{}).get('mode','k_factor')
+    if plan['bend_indices']:
+        rows=evidence.get('sketched_bend_parameters',[])
+        if (not rows or len(rows)!=evidence.get('bend_feature_count') or
+            any(type(row.get(key)) not in (int,float) or not math.isfinite(row[key]) or
+                not math.isclose(row[key],plan['parameters'][parameter],rel_tol=0,abs_tol=1e-6)
+                for row in rows for key,parameter in (('radius_mm','radius_mm'),('angle_degrees','angle_degrees')))):
+            raise RuntimeError('saved sketched bend radius/angle missing or mismatched')
     for key in (('thickness_mm','radius_mm') if plan['bend_indices'] and mode=='bend_deduction' else ('thickness_mm','radius_mm','k_factor') if plan['bend_indices'] else ('thickness_mm',)):
         actual = evidence.get(key)
         if type(actual) not in (float, int) or not math.isfinite(actual) or not math.isclose(actual, plan['parameters'][key], abs_tol=1e-6):

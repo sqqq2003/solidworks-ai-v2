@@ -108,10 +108,11 @@ class GorkRegressions(unittest.TestCase):
         self.assertTrue(all(r['completed_bend_count'] == 2 for r in result.bend_attempts))
 
     def test_many_bend_lines_can_be_one_native_feature(self):
-        plan = {'bend_indices':[13,14,15,16,27,28], 'parameters':{'thickness_mm':2.5,'radius_mm':1,'k_factor':.25}}
+        plan = {'bend_indices':[13,14,15,16,27,28], 'parameters':{'thickness_mm':2.5,'radius_mm':1,'angle_degrees':90,'k_factor':.25}}
         evidence = dict(reopened=True,rebuilt=True,editable=True,
             feature_types=['SMBaseFlange','SheetMetal','SM3dBend','FlatPattern'],
-            bend_feature_count=1,completed_bend_count=6, thickness_mm=2.5,radius_mm=1,k_factor=.25)
+            bend_feature_count=1,completed_bend_count=6, thickness_mm=2.5,radius_mm=1,k_factor=.25,
+            sketched_bend_parameters=[{'radius_mm':1,'angle_degrees':90}])
         validate_native(plan,evidence)
         with self.assertRaises(RuntimeError):
             validate_native(plan,{**evidence,'completed_bend_count':2})

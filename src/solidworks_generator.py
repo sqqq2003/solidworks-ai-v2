@@ -3341,6 +3341,27 @@ def _select_bend_sketch_for_feature(
         return False
 
 
+def _read_sketched_bend_parameters(model,module):
+    rows=[]
+    for feature in _features(model,module):
+        if _com_read(feature,'GetTypeName2') not in {'SM3dBend','SketchBend'}:continue
+        data=_as_interface(module,feature.GetDefinition(),'ISketchedBendFeatureData')
+        try:
+            rows.append({'radius_mm':float(data.BendRadius)*1000,
+                'angle_degrees':math.degrees(float(data.BendAngle)),
+                'position_type':int(data.PositionType),'use_default_radius':bool(data.UseDefaultBendRadius)})
+        finally:data=None
+    return rows
+
+
+def _verify_sketched_bend_geometry(model,module,radius_mm,angle_degrees):
+    rows=_read_sketched_bend_parameters(model,module)
+    if not rows or any(not math.isfinite(row[key]) or not math.isclose(row[key],expected,rel_tol=0,abs_tol=1e-6)
+        for row in rows for key,expected in (('radius_mm',radius_mm),('angle_degrees',angle_degrees))):
+        raise SolidWorksGenerationError('sketched bend radius/angle readback mismatch; refusing save')
+    return rows
+
+
 def _try_insert_sheet_metal_bend(
     model: Any,
     feature_manager: Any,
@@ -5248,6 +5269,9 @@ def generate_sheet_metal(
                         pattern_feature,cut_job['pattern'],model_bounds,policy=plate_equation_policy)
                 pattern_feature = None
 
+        # Modifying the parent SheetMetal after creating sketched bends resets
+        # their explicit radii to zero on SW2025. Set the allowance first.
+        _apply_sheet_metal_bend_allowance(model, type_library, bend_allowance)
         group_attempts: list[dict] = []
         bend_sketch_name = ""
         bend_sketch_line_count = 0
@@ -5296,7 +5320,6 @@ def generate_sheet_metal(
             auto_bent = completed_bends == len(selected_bends)
 
         # 基体法兰创建后写入全局钣金扣除，展开图与折弯特征一致。
-        _apply_sheet_metal_bend_allowance(model, type_library, bend_allowance)
 
         try:
             rebuild_ok = _com_read(model, "EditRebuild3")
@@ -5370,6 +5393,7 @@ def generate_sheet_metal(
         if output.exists():
             raise FileExistsError(f"输出文件已存在：{output}")
         allowance_readback = _verify_sheet_metal_bend_allowance(model, type_library, bend_allowance)
+        if auto_bent:_verify_sketched_bend_geometry(model,type_library,radius_mm,angle_degrees)
         require_model_write(lease)
         save_errors = model.SaveAs3(str(output), 0, 1)
         if save_errors != 0 or not output.is_file() or output.stat().st_size == 0:
