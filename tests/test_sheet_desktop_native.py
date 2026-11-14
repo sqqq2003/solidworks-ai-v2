@@ -66,6 +66,21 @@ class SheetDesktopReopenTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name=='nt' or os.environ.get('DISPLAY'),'desktop unavailable')
 class SheetControlLayoutTests(unittest.TestCase):
+    def test_new_task_and_history_restore_leave_delivery_and_approval_disabled(self):
+        import tkinter as tk
+        from desktop_ui import Workbench
+        root=tk.Tk();view=Workbench(root);self.addCleanup(view.close)
+        view.sheet_delivery.set(True);view.flat_only.set(True);view.confirmed.set(True)
+        view.new_task();root.update()
+        self.assertFalse(view.sheet_delivery.get());self.assertFalse(view.flat_only.get());self.assertFalse(view.confirmed.get())
+        state={'values':{'source':'synthetic.dxf','thickness':'1.5','sheet_delivery':'1'},'confirmed':True,'messages':[]}
+        before=json.dumps(state)
+        view.sheet_delivery.set(True);view.confirmed.set(True)
+        view.restore_workspace(NS(load=lambda _:state));root.update()
+        view.workspace_store=None
+        self.assertFalse(view.sheet_delivery.get());self.assertFalse(view.confirmed.get());self.assertFalse(view.state['jobs'])
+        self.assertEqual(json.dumps(state),before)
+
     def test_changing_delivery_option_invalidates_confirmation_without_queuing(self):
         import tkinter as tk
         from desktop_ui import Workbench

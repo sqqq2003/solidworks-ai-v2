@@ -67,7 +67,11 @@ def preview(part,path,binding,*,expected_bends=None,thickness=None):
                     arcs.append((circle[6]*1000,math.dist(params[:3],params[3:6])*1000))
             topology=verify_bend_arcs(arcs,thickness,expected_bends)
         if model.ShowNamedView2('*Isometric',-1) is False:raise RuntimeError('isometric view unavailable')
-        model.ViewZoomtofit2();model.GraphicsRedraw2()
+        model.ViewZoomtofit2()
+        # SaveBMP's requested aspect can crop a wide work viewport. Leave a
+        # margin using the native document zoom; never save this camera change.
+        for _ in range(3):model.ViewZoomout()
+        model.GraphicsRedraw2()
         if Path(path).exists():raise FileExistsError(path)
         if model.SaveBMP(str(path),1200,900) is not True:raise RuntimeError('native bitmap export failed')
         if not Path(path).is_file() or Path(path).stat().st_size==0:raise RuntimeError('empty native bitmap')
