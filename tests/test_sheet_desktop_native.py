@@ -66,6 +66,14 @@ class SheetDesktopReopenTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name=='nt' or os.environ.get('DISPLAY'),'desktop unavailable')
 class SheetControlLayoutTests(unittest.TestCase):
+    def test_changing_delivery_option_invalidates_confirmation_without_queuing(self):
+        import tkinter as tk
+        from desktop_ui import Workbench
+        root=tk.Tk();view=Workbench(root);self.addCleanup(view.close)
+        self.assertFalse(view.sheet_delivery.get())
+        view.confirmed.set(True);view.sheet_delivery.set(True);root.update()
+        self.assertFalse(view.confirmed.get());self.assertFalse(view.state['jobs'])
+
     def test_line_review_button_does_not_overlap_hole_scaling_checkbox(self):
         import tkinter as tk
         from desktop_ui import Workbench

@@ -190,7 +190,8 @@ def explain_task_result(row):
     if row.get('kind')=='plate_variant' and status=='reopen_geometry_verified':
         return title+'\n已核对保存重开、原生方程和实际孔位。\n结果目录：'+str(row.get('output_dir',''))+'\n目录含模型、下料DXF及尺寸说明；仍需工程验收。'
     if status=='reopen_sheet_parameters_verified':
-        return title+'\n已核对保存重开、板厚及适用的折弯半径、角度、位置和扣除参数。\n输出文件：'+str((row.get('artifact') or {}).get('path',''))+'\n完整尺寸链、孔槽及机械验收仍待核对，未批准生产。'
+        bundle=('\n下料资料目录：'+str(row.get('output_dir',''))+'\n已导出下料DXF、适用的折弯参考和工艺说明。') if row.get('sheet_delivery_verified') is True else ''
+        return title+'\n已核对保存重开、板厚及适用的折弯半径、角度、位置和扣除参数。\n输出文件：'+str((row.get('artifact') or {}).get('path',''))+bundle+'\n完整尺寸链、孔槽及机械验收仍待核对，未批准生产。'
     if status=='analyzed':
         analysis=next((event for event in row.get('events',[]) if isinstance(event,dict) and event.get('event')=='analysis'),None)
         if analysis:
@@ -239,6 +240,7 @@ class Workbench:
             'uniform_scale':'','line_role_review':'',
             'length':'1800','width':'900','height':'1500'}.items()}
         self.confirmed=tk.BooleanVar();self.flip=tk.BooleanVar();self.inferred=tk.BooleanVar();self.preserve_circle_holes=tk.BooleanVar();self.flat_only=tk.BooleanVar()
+        self.sheet_delivery=tk.BooleanVar(value=False)
         self.native_open=False;self.advanced_open=False;self.detail_open=False
         self.report_text='';self.inputs=[];self.nav_buttons={};self.row_ids=[];self.parameter_entries={}
         self.running_rows=[];self.running_jobs=[];self.queue_running=False;self.last_request=None
@@ -282,6 +284,7 @@ class Workbench:
         for var in self.values.values():var.trace_add('write',self._invalidate)
         self.flip.trace_add('write',self._invalidate);self.inferred.trace_add('write',self._invalidate)
         self.preserve_circle_holes.trace_add('write',self._invalidate)
+        self.sheet_delivery.trace_add('write',self._invalidate)
         self.flat_only.trace_add('write',self._flat_mode_changed)
         self.action.trace_add('write',self._action_changed)
         self.status.trace_add('write',self._status_tone);self._status_tone()
@@ -746,6 +749,8 @@ class Workbench:
         sheet_parameters.grid(row=1,column=0,columnspan=2,sticky='ew')
         self.numeric_row(sheet_parameters,[('thickness','板厚 · mm'),('radius','内半径 · mm'),('angle','折弯角度 · °'),('k_factor','K 因子（留空用本厂扣除表）'),('uniform_scale','等比例倍数（留空不变；孔同步缩放）')])
         ttk.Checkbutton(self.sheet_frame,text='圆孔孔径不变（孔心随外形缩放）',variable=self.preserve_circle_holes).grid(row=2,column=0,columnspan=2,sticky='w',pady=(8,0))
+        delivery_check=ttk.Checkbutton(self.sheet_frame,text='同时导出下料DXF与工艺说明',variable=self.sheet_delivery)
+        delivery_check.grid(row=5,column=0,columnspan=2,sticky='w',pady=(8,0));self.inputs.append((delivery_check,'normal'))
         self.machine_frame=tk.Frame(self.form,bg=WHITE);self.machine_frame.grid(row=6,column=0,sticky='ew',pady=(0,16));self.machine_frame.columnconfigure(0,weight=1)
         model=ttk.Combobox(self.machine_frame,textvariable=self.values['machine'],values=('QL-5050PX','GT-ZX'),state='readonly',width=23)
         model.grid(row=0,column=0,sticky='ew',pady=(0,12));self.inputs.append((model,'readonly'))
@@ -915,7 +920,7 @@ class Workbench:
         from tkinter import messagebox
         try:
             job=build_desktop_job({k:v.get() for k,v in self.values.items()},ACTIONS.get(self.action.get(),'plan'),
-                 confirmed=self.confirmed.get(),flip=self.flip.get(),allow_inferred=self.inferred.get(),preserve_circle_holes=self.preserve_circle_holes.get(),flat_only=self.flat_only.get() and self.values['kind'].get()=='sheet')
+                 confirmed=self.confirmed.get(),flip=self.flip.get(),allow_inferred=self.inferred.get(),preserve_circle_holes=self.preserve_circle_holes.get(),flat_only=self.flat_only.get() and self.values['kind'].get()=='sheet',sheet_delivery=self.sheet_delivery.get())
             if not self.state['jobs']:
                 for item in self.table.get_children():self.table.delete(item)
                 self.row_ids=[]
@@ -1020,7 +1025,7 @@ class Workbench:
                         next_task=(kind,source)
                         if Path(source).suffix.casefold()=='.dxf':overview_source=source
                 self.running_jobs=[]
-                output_dir=rows[0].get('output_dir') if len(rows)==1 and rows[0].get('kind')=='plate_variant' and rows[0].get('cad_verified') is True else None
+                output_dir=rows[0].get('output_dir') if len(rows)==1 and ((rows[0].get('kind')=='plate_variant' and rows[0].get('cad_verified') is True) or rows[0].get('sheet_delivery_verified') is True) else None
                 self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir)
                 if path:self.report_text+='报告位置：'+path+'\n'
                 self._update_log();self._sync_buttons()
@@ -1058,6 +1063,7 @@ class Workbench:
             except Exception as exc:self.status.set('对话归档失败，已保留当前对话');return
         self.flat_only.set(False)
         self.ai_cancel.set();self.ai_generation+=1;self.ai_busy=False
+        self.sheet_delivery.set(False)
         self._stop_thinking_animation()
         if self.ai_session is not None:
             from ai_assistant import AssistantSession
@@ -1693,6 +1699,7 @@ class Workbench:
             self.journal.record('workspace_save_failed',error_type=type(exc).__name__);self.status.set('记录暂未保存，请保留当前窗口并检查日志');return False
 
     def restore_workspace(self,store,session_id=None):
+        self.sheet_delivery.set(False)
         self.workspace_store=None
         self.flat_only.set(False)
         try:

@@ -1,0 +1,77 @@
+"""Optional single-sheet exports; publish a receipt only after every file passes."""
+import hashlib
+import json
+import math
+from pathlib import Path
+
+
+def sha(path):return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def delivery_directory(part):
+    part=Path(part).expanduser().resolve()
+    if part.suffix.casefold()!='.sldprt':raise ValueError('sheet delivery requires a SLDPRT model')
+    return part.parent/(part.stem+'-下料资料')
+
+
+def delivery_rule(thickness,radius,angle,*,flat_only=False,k_factor=None,deduction=None,reverse=False):
+    if flat_only:return None
+    if k_factor is not None:raise ValueError('下料资料入口目前要求本厂固定BD表；K模式请取消同时导出选项。')
+    from factory_bend_rules import shop_bend_spec
+    spec,selection=shop_bend_spec(thickness,radius,angle,reverse=reverse)
+    if deduction is not None and not math.isclose(deduction,spec.bend_deduction_mm,rel_tol=0,abs_tol=1e-6):
+        raise ValueError('下料资料扣除值与本厂已确认表不一致')
+    return selection
+
+
+def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness_mm,bend_count,selection,reopen):
+    from solidworks_generator import export_flat_pattern_dxf
+    from sheet_cad_delivery import audit_cutting_dxf
+    from shop_notes import write_shop_notes
+    if reopen.get('sheet_parameters_verified') is not True:raise ValueError('导出下料资料前必须完成保存重开参数验证')
+    part=Path(part).resolve(strict=True);source=Path(source).resolve(strict=True)
+    if sha(source)!=source_sha256:raise ValueError('来源已变化，不能导出下料资料')
+    before=sha(part);folder=delivery_directory(part);folder.mkdir(exist_ok=False)
+    def write(name,data):
+        with (folder/name).open('x',encoding='utf-8') as stream:json.dump(data,stream,ensure_ascii=False,indent=2,allow_nan=False)
+    write('started.json',{'model_sha256':before,'production_approved':False})
+    try:
+        cutting=folder/'下料.DXF';export_flat_pattern_dxf(part,cutting,purpose='cutting')
+        audit=audit_cutting_dxf(cutting,expected_size_mm=expected_size_mm)
+        if audit['issues'] or not audit['numeric_scale_verified']:raise ValueError('下料DXF单位/外形/实体检查未通过：'+str(audit['issues']))
+        products=[cutting]
+        if bend_count:
+            reference=folder/'折弯参考.DXF';export_flat_pattern_dxf(part,reference,purpose='bend_reference');products.append(reference)
+        notes=folder/'尺寸与工艺说明.txt'
+        write_shop_notes(notes,cutting_dxf=cutting,expected_size_mm=expected_size_mm,thickness_mm=thickness_mm,
+            bend_count=bend_count,factory_selection=selection);products.append(notes)
+        if sha(part)!=before or sha(source)!=source_sha256:raise ValueError('导出期间模型或来源发生变化')
+        manifest={'schema_version':1,'status':'exported_pending_engineering_review','production_approved':False,
+            'model_path':str(part),'model_sha256':before,'source_sha256':source_sha256,'bend_count':bend_count,
+            'thickness_mm':thickness_mm,'factory_selection':selection,
+            'cutting_audit':audit,'verification_scope':'native_flat_extent_units_entity_types_only',
+            'artifacts':{p.name:sha(p) for p in products}}
+        write('manifest.json',manifest)
+        return {'directory':str(folder),'manifest_sha256':sha(folder/'manifest.json')}
+    except Exception as error:
+        write('failure.json',{'status':'incomplete','error':str(error),'model_preserved':True,'production_approved':False})
+        raise
+
+
+def validate_delivery_receipt(receipt,part,source_sha256,*,bend_count):
+    folder=delivery_directory(part)
+    if not isinstance(receipt,dict) or receipt.get('directory')!=str(folder):raise ValueError('下料资料目录与模型不匹配')
+    manifest=folder/'manifest.json'
+    if folder.is_symlink() or manifest.is_symlink() or (folder/'failure.json').exists():raise ValueError('下料资料不完整或路径不安全')
+    if not manifest.is_file() or manifest.stat().st_size>1024*1024 or sha(manifest)!=receipt.get('manifest_sha256'):raise ValueError('下料资料清单缺失或哈希不符')
+    data=json.loads(manifest.read_text(encoding='utf-8'))
+    if (data.get('schema_version')!=1 or data.get('status')!='exported_pending_engineering_review' or
+        data.get('production_approved') is not False or data.get('model_path')!=str(Path(part).resolve()) or
+        data.get('model_sha256')!=sha(part) or data.get('source_sha256')!=source_sha256 or data.get('bend_count')!=bend_count):
+        raise ValueError('下料资料与当前模型/来源不一致')
+    expected={'下料.DXF','尺寸与工艺说明.txt'}|({'折弯参考.DXF'} if bend_count else set())
+    if set(data.get('artifacts',{}))!=expected:raise ValueError('下料资料文件不完整')
+    for name,expected_hash in data['artifacts'].items():
+        path=folder/name
+        if path.is_symlink() or not path.is_file() or sha(path)!=expected_hash:raise ValueError('下料资料文件缺失或已变化：'+name)
+    return str(folder)

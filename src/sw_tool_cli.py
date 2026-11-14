@@ -25,6 +25,11 @@ import json
 import sys
 from pathlib import Path
 
+# Direct script launch puts only src/ on sys.path. Shared DXF packages live
+# at the project root; do not depend on the parent's cwd or PYTHONPATH.
+_PROJECT_ROOT=Path(__file__).resolve().parents[1]
+if str(_PROJECT_ROOT) not in sys.path:sys.path.insert(0,str(_PROJECT_ROOT))
+
 from bend_allowance import resolve_bend_allowance_spec
 from cad_analyzer import analyze_cad_file
 from logging_setup import configure_logging, log_file_path
@@ -75,6 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--flat-only",action="store_true",help="已核对所选轮廓无折弯，仅需板厚；发现折弯线则拒绝")
     parser.add_argument('--line-role-review',type=Path,help='所选单件的来源绑定逐线审核 JSON')
     parser.add_argument('--line-role-review-sha256',help='桌面任务绑定的审核文件哈希')
+    parser.add_argument('--sheet-delivery',action='store_true',help='单件生成后另存下料DXF、折弯参考和工艺说明，限本厂BD或平板')
     parser.add_argument("--flip", action="store_true", help="钣金：反向折弯")
     parser.add_argument(
         "--no-auto-bend",
@@ -182,7 +188,15 @@ def run_sheet(args: argparse.Namespace) -> int:
     if not args.analyze_only and not args.plan_only and not validate_sheet_generation_parameters(args):
         return 2
     emit("progress", message="正在识别图纸…")
+    delivery_requested=bool(getattr(args,'sheet_delivery',False))
+    if delivery_requested:
+        from sheet_desktop_delivery import sha,delivery_rule
+        source_sha=sha(args.input)
     analysis = analyze_cad_file(args.input)
+    if delivery_requested:
+        if sha(args.input)!=source_sha or analysis.units_name!='Millimeters':raise ValueError('导出下料资料需要来源未变化且单位明确为毫米')
+        delivery_selection=delivery_rule(args.thickness,args.radius,args.angle,flat_only=args.flat_only,
+            k_factor=args.k_factor,deduction=args.bend_deduction,reverse=args.flip)
 
     if args.analyze_only:
         emit("analysis", **describe_drawing(analysis))
@@ -293,12 +307,22 @@ def run_sheet(args: argparse.Namespace) -> int:
     if args.verify_reopen and not result.auto_bend_abandoned:
         verification = verify_saved_sheet(result,bends=bends,thickness_mm=args.thickness,
             radius_mm=args.radius,angle_degrees=args.angle,allowance=allowance)
+    delivery=None
+    if delivery_requested:
+        if result.auto_bend_abandoned:raise ValueError('折弯未完整完成，已保留模型但不导出下料资料')
+        from cad_analyzer import primitive_bounds
+        from sheet_desktop_delivery import export_sheet_delivery
+        x0,y0,x1,y1=primitive_bounds(analysis.profiles[profile_index])
+        delivery=export_sheet_delivery(result.path,source=args.input,source_sha256=source_sha,
+            expected_size_mm=[x1-x0,y1-y0],thickness_mm=args.thickness,bend_count=len(bends),
+            selection=delivery_selection,reopen=verification or {})
     emit(
         "done",
         kind="sheet",
         parameter_source="explicit_operator_inputs",
         parameter_defaults_applied=[],
         reopen=verification,
+        sheet_delivery=delivery,
         mechanical_acceptance="unverified",
         status="degraded" if result.auto_bend_abandoned else "passed",
         auto_bend_attempts=result.auto_bend_attempts,
@@ -579,6 +603,16 @@ def _preflight_reviewed_sheet(args):
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.sheet_delivery:
+        try:
+            if args.mode!='sheet' or args.batch or args.plan_only or args.analyze_only or not args.verify_reopen or (not args.auto_bend and not args.flat_only):
+                raise ValueError('下料资料仅支持保存重开验证的单件完整钣金生成')
+            from sheet_desktop_delivery import delivery_directory,delivery_rule
+            if not args.out or delivery_directory(args.out).exists():raise ValueError('下料资料目录已存在或模型输出路径未填写')
+            delivery_rule(args.thickness,args.radius,args.angle,flat_only=args.flat_only,
+                k_factor=args.k_factor,deduction=args.bend_deduction,reverse=args.flip)
+        except (OSError,ValueError,TypeError) as error:
+            emit('error',message=str(error),cad_executed=False);return 2
     if args.line_role_review_sha256:
         try:
             if not args.line_role_review:raise ValueError('审核文件哈希需要对应的审核文件')

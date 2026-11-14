@@ -273,6 +273,13 @@ def build_command(job: dict, *, root=ROOT):
         if output == source or output.exists() or output.suffix.casefold() != '.sldprt':
             raise ValueError('output must be a new .SLDPRT path, distinct from source')
         cmd.extend(['--out',str(output),'--sw-exe',str(executable),'--verify-reopen'])
+    if job.get('sheet_delivery'):
+        if job.get('sheet_delivery') is not True or kind!='sheet' or action!='generate':raise ValueError('下料资料只支持单件钣金原生生成')
+        from sheet_desktop_delivery import delivery_directory,delivery_rule
+        delivery_rule(job.get('thickness'),job.get('radius'),job.get('angle'),flat_only=job.get('flat_only',False),
+            k_factor=job.get('k_factor'),deduction=job.get('bend_deduction_mm'),reverse=bool(job.get('flip')))
+        if delivery_directory(job['output']).exists():raise ValueError('下料资料目录已存在，请选择新的模型输出路径')
+        cmd.append('--sheet-delivery')
     if action in {'analyze','plan'} and source.suffix.casefold() == '.dwg' and job.get('sw_exe'):
         executable = Path(job['sw_exe']).expanduser().resolve()
         if not executable.is_file() or executable.name.casefold() != 'sldworks.exe':
@@ -407,6 +414,11 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
                 raise RuntimeError('generation reported success without a nonempty product')
             result['artifact'] = {'path':str(output),'sha256':hashlib.sha256(output.read_bytes()).hexdigest()}
             result['cad_verified'] = status == 'reopen_geometry_verified'
+            if job.get('sheet_delivery'):
+                if status!='reopen_sheet_parameters_verified':raise ValueError('下料资料缺少保存重开参数证据')
+                from sheet_desktop_delivery import validate_delivery_receipt
+                result['output_dir']=validate_delivery_receipt(done.get('sheet_delivery'),output,job['source_sha256'],bend_count=done.get('bend_count'))
+                result['sheet_delivery_verified']=True
         if job.get('kind')=='plate_variant' and status!='failed':
             if (done.get('status')!='native_variant_verified' or done.get('production_approved') is not False or
                     done.get('request')!=job['plate_request'] or done.get('equations_persisted') is not True or

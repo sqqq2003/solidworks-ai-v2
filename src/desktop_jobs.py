@@ -27,8 +27,9 @@ STATUS_LABELS = {'passed':'通过','failed':'失败','review_required':'待复�
     'unverified':'待验证','stopped':'已停止'}
 
 
-def build_desktop_job(values, action='plan', *, confirmed=False, flip=False, allow_inferred=False, preserve_circle_holes=False, flat_only=False):
+def build_desktop_job(values, action='plan', *, confirmed=False, flip=False, allow_inferred=False, preserve_circle_holes=False, flat_only=False,sheet_delivery=False):
     if type(flat_only) is not bool:raise ValueError('flat_only must be boolean')
+    if type(sheet_delivery) is not bool:raise ValueError('sheet_delivery must be boolean')
     kind=values['kind']
     if kind not in MODES:raise ValueError('请选择有效的任务类型')
     if kind=='unified':
@@ -65,6 +66,7 @@ def build_desktop_job(values, action='plan', *, confirmed=False, flip=False, all
             review_path=Path(values['line_role_review']).expanduser().resolve(strict=True)
             job['line_role_review']=str(review_path);job['line_role_review_file_sha256']=hashlib.sha256(review_path.read_bytes()).hexdigest()
         if kind in {'roller','turned'}:job['variant']=int(values['variant'])
+        if kind=='sheet' and action=='generate' and sheet_delivery:job['sheet_delivery']=True
         if action=='generate' and confirmed:job=confirm_job(job)
     build_command(job)
     return job
