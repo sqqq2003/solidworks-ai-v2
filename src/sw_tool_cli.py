@@ -184,6 +184,20 @@ def verify_saved_sheet(result,*,bends,thickness_mm,radius_mm,angle_degrees,allow
     return {**geometry,'sheet_native':native,'sheet_parameters_verified':True}
 
 
+def scaled_sheet_analysis(analysis,*,profile,scale,preserve_holes):
+    if preserve_holes and scale is None:raise ValueError('保持孔径需要填写缩放倍数')
+    if scale is None:return analysis
+    if not math.isfinite(scale) or scale<=0:raise ValueError('缩放比例必须是正的有限数值')
+    from cad_analyzer import primitive_bounds
+    from profile_edit import resize_profile_dimensions
+    index=profile-1 if profile is not None else _largest_closed_profile_index(analysis)
+    if not 0<=index<len(analysis.profiles):raise ValueError('轮廓序号超出范围')
+    if outermost_containing_profile_index(analysis.profiles,index)!=index:raise ValueError('请选择零件外轮廓，而不是内部孔')
+    bounds=primitive_bounds(analysis.profiles[index])
+    return resize_profile_dimensions(analysis,index,width_mm=(bounds[2]-bounds[0])*scale,
+        height_mm=(bounds[3]-bounds[1])*scale,preserve_circle_holes=preserve_holes)
+
+
 def run_sheet(args: argparse.Namespace) -> int:
     if not args.analyze_only and not args.plan_only and not validate_sheet_generation_parameters(args):
         return 2
@@ -211,17 +225,8 @@ def run_sheet(args: argparse.Namespace) -> int:
 
     scale=getattr(args,'uniform_scale',None)
     preserve_holes=getattr(args,'preserve_circle_holes',False)
-    if preserve_holes and scale is None:raise ValueError('保持孔径需要填写缩放倍数')
+    analysis=scaled_sheet_analysis(analysis,profile=args.profile,scale=scale,preserve_holes=preserve_holes)
     if scale is not None:
-        if not math.isfinite(scale) or scale<=0:raise ValueError('缩放比例必须是正的有限数值')
-        from cad_analyzer import primitive_bounds
-        from profile_edit import resize_profile_dimensions
-        index=args.profile-1 if args.profile is not None else _largest_closed_profile_index(analysis)
-        if not 0<=index<len(analysis.profiles):raise ValueError('轮廓序号超出范围')
-        if outermost_containing_profile_index(analysis.profiles,index)!=index:
-            raise ValueError('请选择零件外轮廓，而不是内部孔')
-        bounds=primitive_bounds(analysis.profiles[index])
-        analysis=resize_profile_dimensions(analysis,index,width_mm=(bounds[2]-bounds[0])*scale,height_mm=(bounds[3]-bounds[1])*scale,preserve_circle_holes=preserve_holes)
         hole_rule='圆孔孔径不变、孔心随外形缩放' if preserve_holes else '孔槽同步缩放'
         emit('progress',message=f'已按 {scale:g} 倍缩放所选轮廓；{hole_rule}；板厚不变，结果待复核。')
 
@@ -311,11 +316,11 @@ def run_sheet(args: argparse.Namespace) -> int:
     if delivery_requested:
         if result.auto_bend_abandoned:raise ValueError('折弯未完整完成，已保留模型但不导出下料资料')
         from cad_analyzer import primitive_bounds
-        from sheet_desktop_delivery import export_sheet_delivery
+        from sheet_desktop_delivery import export_sheet_delivery,resize_metadata
         x0,y0,x1,y1=primitive_bounds(analysis.profiles[profile_index])
         delivery=export_sheet_delivery(result.path,source=args.input,source_sha256=source_sha,
             expected_size_mm=[x1-x0,y1-y0],thickness_mm=args.thickness,bend_count=len(bends),
-            selection=delivery_selection,reopen=verification or {})
+            selection=delivery_selection,reopen=verification or {},resize=resize_metadata(scale,preserve_holes))
     emit(
         "done",
         kind="sheet",
@@ -607,10 +612,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.mode!='sheet' or args.batch or args.plan_only or args.analyze_only or not args.verify_reopen or (not args.auto_bend and not args.flat_only):
                 raise ValueError('下料资料仅支持保存重开验证的单件完整钣金生成')
-            from sheet_desktop_delivery import delivery_directory,delivery_rule
+            from sheet_desktop_delivery import delivery_directory,delivery_rule,resize_metadata
             if not args.out or delivery_directory(args.out).exists():raise ValueError('下料资料目录已存在或模型输出路径未填写')
             delivery_rule(args.thickness,args.radius,args.angle,flat_only=args.flat_only,
                 k_factor=args.k_factor,deduction=args.bend_deduction,reverse=args.flip)
+            resize_metadata(args.uniform_scale,args.preserve_circle_holes)
         except (OSError,ValueError,TypeError) as error:
             emit('error',message=str(error),cad_executed=False);return 2
     if args.line_role_review_sha256:
@@ -636,8 +642,10 @@ def main(argv: list[str] | None = None) -> int:
         if not validate_sheet_generation_parameters(args):
             return 2
         try:
+            if (args.uniform_scale is not None or args.preserve_circle_holes) and Path(args.input).suffix.casefold()=='.dxf':
+                scaled_sheet_analysis(analyze_cad_file(args.input),profile=args.profile,scale=args.uniform_scale,preserve_holes=args.preserve_circle_holes)
             _preflight_reviewed_sheet(args)
-        except (OSError,ValueError) as error:
+        except Exception as error:
             emit('error',message=str(error),cad_executed=False)
             return 2
     configured = configure_logging()

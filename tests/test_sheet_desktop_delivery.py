@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import ezdxf
-from sheet_desktop_delivery import delivery_directory,delivery_rule,export_sheet_delivery,validate_delivery_receipt,sha
+from sheet_desktop_delivery import delivery_directory,delivery_rule,export_sheet_delivery,validate_delivery_receipt,sha,resize_metadata
 
 
 class SheetDeliveryTests(unittest.TestCase):
@@ -20,10 +20,37 @@ class SheetDeliveryTests(unittest.TestCase):
         if purpose=='bend_reference':s.add_line((40,0),(40,40))
         doc.saveas(target)
 
-    def export(self,exporter=None,*,bend_count=1):
+    def export(self,exporter=None,*,bend_count=1,resize=None):
         with patch('solidworks_generator.export_flat_pattern_dxf',side_effect=exporter or self.exporter):
             return export_sheet_delivery(self.part,source=self.source,source_sha256=sha(self.source),expected_size_mm=[80,40],
-                thickness_mm=3,bend_count=bend_count,selection=delivery_rule(3,1,90,deduction=5) if bend_count else None,reopen={'sheet_parameters_verified':True})
+                thickness_mm=3,bend_count=bend_count,selection=delivery_rule(3,1,90,deduction=5) if bend_count else None,reopen={'sheet_parameters_verified':True},resize=resize)
+
+    def test_resize_policy_is_recorded_in_notes_and_checked_against_task(self):
+        for preserve in (False,True):
+            with self.subTest(preserve=preserve):
+                self.part=self.root/f'policy-{preserve}.SLDPRT';self.part.write_bytes(b'synthetic model')
+                expected=resize_metadata(1.5,preserve);receipt=self.export(resize=expected)
+                folder=Path(validate_delivery_receipt(receipt,self.part,sha(self.source),bend_count=1,resize=expected))
+                text=(folder/'尺寸与工艺说明.txt').read_text(encoding='utf-8-sig')
+                self.assertIn('1.5 倍',text);self.assertIn('板厚保持 3 mm',text)
+                self.assertIn('孔径保持不变' if preserve else '孔径随比例缩放',text)
+                if preserve:self.assertIn('槽宽/槽长也保持不变',text)
+                with self.assertRaisesRegex(ValueError,'策略'):
+                    validate_delivery_receipt(receipt,self.part,sha(self.source),bend_count=1,resize=resize_metadata(1.5,not preserve))
+
+    def test_invalid_resize_and_scaled_thickness_are_rejected_before_export(self):
+        for scale,preserve in ((None,True),(0,False),(float('nan'),False),(1.5,'yes')):
+            with self.subTest(scale=scale,preserve=preserve):
+                with self.assertRaises(ValueError):resize_metadata(scale,preserve)
+        with self.assertRaises(ValueError):self.export(resize={'uniform_scale':1.5,'preserve_circle_holes':False,'thickness_scaled':True})
+        self.assertFalse(delivery_directory(self.part).exists())
+
+    def test_legacy_manifest_can_be_read_but_does_not_satisfy_new_task_resize_receipt(self):
+        receipt=self.export();path=Path(receipt['directory'])/'manifest.json'
+        data=json.loads(path.read_text(encoding='utf-8'));data.pop('resize')
+        path.write_text(json.dumps(data),encoding='utf-8');receipt['manifest_sha256']=sha(path)
+        validate_delivery_receipt(receipt,self.part,sha(self.source),bend_count=1)
+        with self.assertRaises(ValueError):validate_delivery_receipt(receipt,self.part,sha(self.source),bend_count=1,resize=resize_metadata())
 
     def test_complete_bundle_separates_cutting_reference_and_notes(self):
         receipt=self.export();folder=Path(validate_delivery_receipt(receipt,self.part,sha(self.source),bend_count=1))

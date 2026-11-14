@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -12,12 +13,26 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/'src')]
 
 
+def flat_fixture(path,*,factor=1,circle_diameter=4,circles_only=False):
+    import ezdxf
+    doc=ezdxf.new();doc.units=4;s=doc.modelspace()
+    s.add_lwpolyline([(x*factor,y*factor) for x,y in [(0,0),(80,0),(80,50),(0,50)]],close=True)
+    for x,y in [(10,10),(70,10),(10,40),(70,40)]:s.add_circle((x*factor,y*factor),circle_diameter/2)
+    if not circles_only:s.add_lwpolyline([(x*factor,y*factor) for x,y in [(32,22),(48,22),(48,28),(32,28)]],close=True)
+    doc.saveas(path)
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sw-exe',type=Path,required=True);parser.add_argument('--out',type=Path,required=True)
+    parser.add_argument('--scale',type=float)
+    parser.add_argument('--preserve-circle-holes',action='store_true')
+    parser.add_argument('--circles-only',action='store_true',help='omit rectangular slot to exercise supported hole-preservation route')
     args=parser.parse_args(argv)
     if os.name!='nt':raise RuntimeError('Windows desktop and installed SolidWorks required')
     if not args.sw_exe.is_file():raise ValueError('installed SolidWorks executable required')
+    if args.scale is not None and (not math.isfinite(args.scale) or args.scale<=0):parser.error('finite positive scale required')
+    if args.preserve_circle_holes and args.scale is None:parser.error('hole policy requires --scale')
     import ctypes
     ctypes.windll.user32.SetProcessDPIAware()
     import tkinter as tk
@@ -28,10 +43,10 @@ def main(argv=None):
     import project_workbench
     from work.native_factory_bend_trial import cutting_signature
     args.out=args.out.resolve();args.out.mkdir(parents=True,exist_ok=False)
-    source=args.out/'synthetic-flat-holes.dxf';doc=ezdxf.new();doc.units=4;s=doc.modelspace()
-    s.add_lwpolyline([(0,0),(80,0),(80,50),(0,50)],close=True)
-    for point in [(10,10),(70,10),(10,40),(70,40)]:s.add_circle(point,2)
-    s.add_lwpolyline([(32,22),(48,22),(48,28),(32,28)],close=True);doc.saveas(source)
+    source=args.out/'synthetic-flat-holes.dxf';flat_fixture(source,circles_only=args.circles_only)
+    factor=args.scale if args.scale is not None else 1
+    diameter=4 if args.preserve_circle_holes else 4*factor
+    expected=args.out/'expected-cutting.dxf';flat_fixture(expected,factor=factor,circle_diameter=diameter,circles_only=args.circles_only)
     before=hashlib.sha256(source.read_bytes()).hexdigest();(args.out/'生成结果').mkdir()
     root=tk.Tk();view=Workbench(root);root.geometry('1240x840+20+20')
     report={'scope':'synthetic_flat_actual_desktop_queue_native_export','production_approved':False};captured={}
@@ -47,9 +62,11 @@ def main(argv=None):
         with patch('project_workbench.write_report',side_effect=record):
             view.switch_mode('sheet')
             values={'source':str(source),'output':str(args.out/'生成结果/平板样件.SLDPRT'),'profile':'1',
-                'thickness':'1.5','radius':'','angle':'','k_factor':'','sw_exe':str(args.sw_exe)}
+                'thickness':'1.5','radius':'','angle':'','k_factor':'','sw_exe':str(args.sw_exe),
+                'uniform_scale':str(args.scale) if args.scale is not None else ''}
             for key,value in values.items():view.values[key].set(value)
             view.flat_check.invoke()
+            view.preserve_circle_holes.set(args.preserve_circle_holes)
             if not view.flat_only.get():raise RuntimeError('flat control did not activate')
             view.action.set('原生生成');view.sheet_delivery.set(True)
             if view.confirmed.get():raise RuntimeError('delivery option must invalidate task approval')
@@ -67,12 +84,16 @@ def main(argv=None):
             folder=Path(result['output_dir']);manifest=json.loads((folder/'manifest.json').read_text(encoding='utf-8'))
             if (manifest['factory_selection'] is not None or manifest['bend_count']!=0 or
                 set(manifest['artifacts'])!={'下料.DXF','尺寸与工艺说明.txt'} or (folder/'折弯参考.DXF').exists()):raise RuntimeError('flat delivery contains bend data')
-            if cutting_signature(source,source=True)!=cutting_signature(folder/'下料.DXF'):raise RuntimeError('flat holes/slot geometry changed')
+            if cutting_signature(expected)!=cutting_signature(folder/'下料.DXF'):raise RuntimeError('scaled flat holes/slot geometry differs from expected fixture')
             if '未应用折弯扣除' not in (folder/'尺寸与工艺说明.txt').read_text(encoding='utf-8-sig'):raise RuntimeError('missing no-deduction note')
+            from sheet_desktop_delivery import resize_metadata
+            if manifest.get('resize')!=resize_metadata(args.scale,args.preserve_circle_holes):raise RuntimeError('resize intent was not recorded')
+            if hashlib.sha256(source.read_bytes()).hexdigest()!=before:raise RuntimeError('source changed during trial')
             capture('界面-平板导出完成.png')
-            report.update(status='passed',source_unchanged=hashlib.sha256(source.read_bytes()).hexdigest()==before,
+            report.update(status='passed',source_unchanged=True,
                 queue_states=states,reopen=done['reopen'],artifact=result['artifact'],output_dir=result['output_dir'],
-                native_parameters_verified=True,sheet_delivery_verified=True,cad_verified=False,cutting_geometry_matches_source=True)
+                native_parameters_verified=True,sheet_delivery_verified=True,cad_verified=False,cutting_geometry_matches_expected=True,
+                expected_size_mm=[80*factor,50*factor],expected_hole_diameter_mm=diameter,resize=manifest['resize'])
     except Exception as error:report.update(status='failed',error=str(error))
     finally:
         (args.out/'ui-flow-results.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')

@@ -14,6 +14,14 @@ def delivery_directory(part):
     return part.parent/(part.stem+'-下料资料')
 
 
+def resize_metadata(scale=None,preserve_circle_holes=False):
+    if type(preserve_circle_holes) is not bool:raise ValueError('explicit circle-hole policy required')
+    if scale is not None and (type(scale) not in (int,float) or not math.isfinite(scale) or scale<=0):raise ValueError('finite positive scale required')
+    if scale is None and preserve_circle_holes:raise ValueError('保持孔径需要显式缩放倍数')
+    return {'uniform_scale':float(scale) if scale is not None else None,
+        'preserve_circle_holes':preserve_circle_holes,'thickness_scaled':False}
+
+
 def delivery_rule(thickness,radius,angle,*,flat_only=False,k_factor=None,deduction=None,reverse=False):
     if flat_only:return None
     if k_factor is not None:raise ValueError('下料资料入口目前要求本厂固定BD表；K模式请取消同时导出选项。')
@@ -24,11 +32,14 @@ def delivery_rule(thickness,radius,angle,*,flat_only=False,k_factor=None,deducti
     return selection
 
 
-def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness_mm,bend_count,selection,reopen):
+def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness_mm,bend_count,selection,reopen,resize=None):
     from solidworks_generator import export_flat_pattern_dxf
     from sheet_cad_delivery import audit_cutting_dxf
     from shop_notes import write_shop_notes
     if reopen.get('sheet_parameters_verified') is not True:raise ValueError('导出下料资料前必须完成保存重开参数验证')
+    if resize is None:resize=resize_metadata()
+    if not isinstance(resize,dict) or resize!=resize_metadata(resize.get('uniform_scale'),resize.get('preserve_circle_holes',False)):
+        raise ValueError('尺寸处理记录无效，板厚不能随平面缩放')
     part=Path(part).resolve(strict=True);source=Path(source).resolve(strict=True)
     if sha(source)!=source_sha256:raise ValueError('来源已变化，不能导出下料资料')
     before=sha(part);folder=delivery_directory(part);folder.mkdir(exist_ok=False)
@@ -45,10 +56,17 @@ def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness
         notes=folder/'尺寸与工艺说明.txt'
         write_shop_notes(notes,cutting_dxf=cutting,expected_size_mm=expected_size_mm,thickness_mm=thickness_mm,
             bend_count=bend_count,factory_selection=selection);products.append(notes)
+        with notes.open('a',encoding='utf-8') as stream:
+            if resize['uniform_scale'] is None:stream.write('本次尺寸处理：不缩放原图轮廓和孔槽。\n')
+            elif resize['preserve_circle_holes']:
+                stream.write(f"本次平面等比例：{resize['uniform_scale']:g} 倍；圆孔孔径保持不变，已支持长圆孔的槽宽/槽长也保持不变；孔/槽中心随比例变化；其他孔型需复核；板厚保持 {thickness_mm:g} mm。\n")
+            else:
+                stream.write(f"本次平面等比例：{resize['uniform_scale']:g} 倍；圆孔孔径随比例缩放；孔心和非圆孔槽按比例变化；板厚保持 {thickness_mm:g} mm。\n")
         if sha(part)!=before or sha(source)!=source_sha256:raise ValueError('导出期间模型或来源发生变化')
         manifest={'schema_version':1,'status':'exported_pending_engineering_review','production_approved':False,
             'model_path':str(part),'model_sha256':before,'source_sha256':source_sha256,'bend_count':bend_count,
             'thickness_mm':thickness_mm,'factory_selection':selection,
+            'resize':resize,
             'cutting_audit':audit,'verification_scope':'native_flat_extent_units_entity_types_only',
             'artifacts':{p.name:sha(p) for p in products}}
         write('manifest.json',manifest)
@@ -58,7 +76,7 @@ def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness
         raise
 
 
-def validate_delivery_receipt(receipt,part,source_sha256,*,bend_count):
+def validate_delivery_receipt(receipt,part,source_sha256,*,bend_count,resize=None):
     folder=delivery_directory(part)
     if not isinstance(receipt,dict) or receipt.get('directory')!=str(folder):raise ValueError('下料资料目录与模型不匹配')
     manifest=folder/'manifest.json'
@@ -69,6 +87,7 @@ def validate_delivery_receipt(receipt,part,source_sha256,*,bend_count):
         data.get('production_approved') is not False or data.get('model_path')!=str(Path(part).resolve()) or
         data.get('model_sha256')!=sha(part) or data.get('source_sha256')!=source_sha256 or data.get('bend_count')!=bend_count):
         raise ValueError('下料资料与当前模型/来源不一致')
+    if resize is not None and data.get('resize')!=resize:raise ValueError('下料资料的缩放或孔径策略与当前任务不一致')
     expected={'下料.DXF','尺寸与工艺说明.txt'}|({'折弯参考.DXF'} if bend_count else set())
     if set(data.get('artifacts',{}))!=expected:raise ValueError('下料资料文件不完整')
     for name,expected_hash in data['artifacts'].items():

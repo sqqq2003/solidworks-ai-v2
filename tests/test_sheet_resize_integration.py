@@ -7,6 +7,20 @@ from solidworks_generator import GenerationResult
 from cad_analyzer import primitive_bounds
 
 class SheetResizeIntegrationTests(unittest.TestCase):
+    def test_unsupported_hole_preservation_refuses_before_owned_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source=Path(folder)/'rectangular-slot.dxf';doc=ezdxf.new();doc.units=4;m=doc.modelspace()
+            m.add_lwpolyline([(0,0),(80,0),(80,50),(0,50)],close=True)
+            m.add_lwpolyline([(32,22),(48,22),(48,28),(32,28)],close=True);doc.saveas(source)
+            before=source.read_bytes()
+            args=['--mode','sheet','--input',str(source),'--out',str(Path(folder)/'never.SLDPRT'),
+                '--flat-only','--thickness','1.5','--profile','1','--uniform-scale','1.5','--preserve-circle-holes',
+                '--sw-exe',str(Path(folder)/'SLDWORKS.exe')]
+            with patch('sw_session.run_on_task_sta') as sta,patch('sw_tool_cli.emit') as emit:
+                self.assertEqual(sw_tool_cli.main(args),2)
+            sta.assert_not_called();self.assertEqual(source.read_bytes(),before)
+            self.assertTrue(any(call.args[0]=='error' and call.kwargs.get('cad_executed') is False for call in emit.call_args_list))
+
     def test_preserve_circle_diameter_moves_center_and_binds_confirmation(self):
         from cad_analyzer import analyze_cad_file
         from profile_edit import resize_profile_dimensions
