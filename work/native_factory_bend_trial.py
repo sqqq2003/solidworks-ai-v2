@@ -40,7 +40,31 @@ def preview(part,path,binding):
     if file_sha(part)!=before:raise RuntimeError('read-only preview changed saved model')
 
 
-def run_case(root,thickness,binding):
+def validate_fixture_geometry(observed,*,width,thickness,bd,bend_count):
+    """Check this symmetric L/U fixture only, using saved/reopened geometry."""
+    if bend_count not in (1,2):raise ValueError('fixture supports one or two bends')
+    if observed.get('completed_bend_count')!=bend_count:raise RuntimeError('not all fixture bends completed')
+    positions=observed.get('sketched_bend_position_types',[])
+    if not positions or any(p!=4 for p in positions):raise RuntimeError('centerline position not verified')
+    states=observed['geometry_states']
+    def spans(key):
+        b=states[key]
+        if len(b)!=6 or any(type(v) not in (float,int) or not math.isfinite(v) for v in b):raise RuntimeError('invalid measured bounds')
+        sizes=[b[i+3]-b[i] for i in range(3)]
+        if any(v<=0 for v in sizes):raise RuntimeError('invalid measured extent')
+        return sizes
+    flat=spans('flat_bounds');folded=spans('folded_bounds')
+    expected_flat=[width,40,thickness]
+    expected_folded=[40+bd/2,40,40+bd/2] if bend_count==1 else [60+bd,40,30+bd/2]
+    if any(not math.isclose(a,b,rel_tol=0,abs_tol=1e-4) for a,b in zip(flat,expected_flat)):raise RuntimeError('fixture flat size or thickness mismatch')
+    if any(not math.isclose(a,b,rel_tol=0,abs_tol=1e-4) for a,b in zip(folded,expected_folded)):raise RuntimeError('fixture L/U folded size mismatch; incomplete or wrong-direction bend')
+    reconstructed=folded[0]+folded[2]-bd if bend_count==1 else folded[0]+2*folded[2]-2*bd
+    if not math.isclose(reconstructed,width,rel_tol=0,abs_tol=1e-4):raise RuntimeError('cumulative deduction does not reconstruct fixture blank')
+    return {'scope':'symmetric_fixture_model_axes_only','folded_extents_mm':folded,'flat_extents_mm':flat,
+        'bend_count':bend_count,'cumulative_bd_mm':bend_count*bd,'blank_reconstructed_from_folded_mm':reconstructed}
+
+
+def run_case(root,thickness,binding,*,bend_count=1):
     import ezdxf
     from cad_analyzer import analyze_dxf
     from factory_bend_rules import shop_bend_spec
@@ -50,33 +74,37 @@ def run_case(root,thickness,binding):
     from solidworks_generator import export_flat_pattern_dxf
     from shop_notes import write_shop_notes
     folder=root/f'T{thickness:g}';folder.mkdir()
-    source=folder/'synthetic-80x40-center-bend.dxf'
+    if bend_count not in (1,2):raise ValueError('fixture supports one or two bends')
+    width=80 if bend_count==1 else 120
+    source=folder/f'synthetic-{width}x40-{bend_count}-center-bends.dxf'
     doc=ezdxf.new();doc.units=4;doc.layers.new('BEND',dxfattribs={'color':1})
-    space=doc.modelspace();space.add_lwpolyline([(0,0),(80,0),(80,40),(0,40)],close=True)
-    space.add_line((40,0),(40,40),dxfattribs={'layer':'BEND'});doc.saveas(source)
+    space=doc.modelspace();space.add_lwpolyline([(0,0),(width,0),(width,40),(0,40)],close=True)
+    for x in ((40,) if bend_count==1 else (30,90)):
+        space.add_line((x,0),(x,40),dxfattribs={'layer':'BEND'})
+    doc.saveas(source)
     before=file_sha(source);analysis=analyze_dxf(source)
     spec,selection=shop_bend_spec(thickness,1,90)
     plan=build_plan(analysis,profile_index=0,thickness_mm=thickness,radius_mm=1,angle_degrees=90,
         flip_direction=False,bends_confirmed=True,factory_rule=selection)
-    if plan['pending'] or len(plan['bend_indices'])!=1:raise RuntimeError('synthetic fixture did not produce one confirmed bend')
+    if plan['pending'] or len(plan['bend_indices'])!=bend_count:raise RuntimeError('synthetic fixture bend selection mismatch')
     (folder/'plan.json').write_text(json.dumps(plan,ensure_ascii=False,indent=2),encoding='utf-8')
     result=run_plan(analysis,plan,folder,WindowsSheetMetalPort(allow_relief_retries=False))
     (folder/'native-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2,default=str),encoding='utf-8')
     if result['status']!='native_features_verified':raise RuntimeError('native feature acceptance failed')
     observed=result['reopen']
     if not math.isclose(observed['bend_deduction_mm'],spec.bend_deduction_mm,abs_tol=1e-6):raise RuntimeError('BD changed after reopen')
-    if observed['sketched_bend_position_types']!=[4]:raise RuntimeError('centerline position not verified')
+    geometry=validate_fixture_geometry(observed,width=width,thickness=thickness,bd=spec.bend_deduction_mm,bend_count=bend_count)
     output=Path(result['output_dir']);cutting=output/'flat.DXF';part=output/'part.SLDPRT'
-    audit=audit_cutting_dxf(cutting,expected_size_mm=[80,40])
+    audit=audit_cutting_dxf(cutting,expected_size_mm=[width,40])
     if not audit['numeric_scale_verified']:raise RuntimeError('unfolded blank size changed or BD deducted twice')
     reference=folder/'折弯参考.DXF';export_flat_pattern_dxf(part,reference,purpose='bend_reference')
     notes=folder/'尺寸与工艺说明.txt'
-    write_shop_notes(notes,cutting_dxf=cutting,expected_size_mm=[80,40],thickness_mm=thickness,bend_count=1,factory_selection=selection)
+    write_shop_notes(notes,cutting_dxf=cutting,expected_size_mm=[width,40],thickness_mm=thickness,bend_count=bend_count,factory_selection=selection)
     image=folder/'等轴测.bmp';preview(part,image,binding)
     if file_sha(source)!=before:raise RuntimeError('synthetic input changed')
-    return {'status':'passed','scope':'synthetic_single_90_degree_center_bend','thickness_mm':thickness,
+    return {'status':'passed','scope':'synthetic_symmetric_90_degree_center_bends','thickness_mm':thickness,
         'radius_mm':1,'bend_deduction_mm':spec.bend_deduction_mm,'native':result,'cutting_audit':audit,
-        'source_unchanged':True,'artifacts':{str(p):file_sha(p) for p in (source,part,cutting,reference,notes,image)},
+        'geometry_check':geometry,'source_unchanged':True,'artifacts':{str(p):file_sha(p) for p in (source,part,cutting,reference,notes,image)},
         'production_approved':False,'mechanical_acceptance':'unverified'}
 
 
@@ -85,11 +113,12 @@ def main(argv=None):
     parser.add_argument('--sw-exe',type=Path,required=True)
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--thickness',nargs='+',type=int,choices=(2,3,4),default=[3,4])
+    parser.add_argument('--bend-count',type=int,choices=(1,2),default=1)
     args=parser.parse_args(argv)
     if len(set(args.thickness))!=len(args.thickness):parser.error('duplicate thickness case')
     args.out.mkdir(parents=True,exist_ok=False)
     logging.basicConfig(level=logging.INFO,handlers=[logging.FileHandler(args.out/'native.log',encoding='utf-8'),logging.StreamHandler()],force=True)
-    report={'scope':'synthetic_factory_bd_native_matrix','production_approved':False,'cases':{}}
+    report={'scope':'synthetic_factory_bd_native_matrix','bend_count':args.bend_count,'production_approved':False,'cases':{}}
     def save():
         (args.out/'results.json').write_text(json.dumps(report,ensure_ascii=False,indent=2,default=str),encoding='utf-8')
     from sw_session import run_on_task_sta,require_model_write
@@ -98,7 +127,7 @@ def main(argv=None):
         with owned_solidworks(args.sw_exe) as binding:
             try:
                 for thickness in args.thickness:
-                    try:report['cases'][f'T{thickness}']=run_case(args.out,thickness,binding)
+                    try:report['cases'][f'T{thickness}']=run_case(args.out,thickness,binding,bend_count=args.bend_count)
                     except Exception as error:
                         logging.exception('native factory BD case failed')
                         report['cases'][f'T{thickness}']={'status':'failed','error':str(error)}
