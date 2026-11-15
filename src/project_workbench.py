@@ -250,6 +250,12 @@ def build_command(job: dict, *, root=ROOT):
             raise ValueError('batch output directory already exists and is not empty')
         cmd.extend(['--batch','--batch-out-dir',str(out_path),
                     '--sw-exe',str(executable)])
+        if 'selected_labels' in job:
+            labels=job['selected_labels']
+            if not isinstance(labels,(list,tuple)) or not labels or any(not isinstance(v,str) or not v.strip() for v in labels) or len(set(labels))!=len(labels):
+                raise ValueError('batch selection must contain unique nonempty labels')
+            for label in labels:cmd.extend(['--batch-label',label])
+            cmd.extend(['--batch-source-sha256',job['source_sha256']])
         for key in ('thickness','radius','angle'):
             cmd.extend(['--'+key,number(job.get(key),key)])
         if job.get('flip') is True:

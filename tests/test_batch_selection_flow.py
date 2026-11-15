@@ -1,0 +1,109 @@
+import hashlib
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+import ezdxf
+import sw_tool_cli as cli
+from batch_export import discover_sheet_parts,selected_sheet_jobs,SheetPartResult
+from cad_analyzer import analyze_cad_file
+from project_workbench import build_command,confirm_job
+from export_dialog import ExportAllOptions,_parse_positive
+
+
+def fixture(path):
+    d=ezdxf.new();d.units=4;m=d.modelspace()
+    for x in (0,150):m.add_lwpolyline([(x,0),(x+80,0),(x+80,50),(x,50)],close=True)
+    d.saveas(path)
+
+
+class BatchSelectionFlowTests(unittest.TestCase):
+    def test_selection_reaches_cli_export_and_exclusions_are_not_failures(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);source=root/'parts.dxf';fixture(source);exe=root/'SLDWORKS.exe';exe.touch()
+            jobs=discover_sheet_parts(analyze_cad_file(source));label=jobs[1].label
+            job=confirm_job(dict(kind='sheet',action='batch',source=str(source),output_dir=str(root/'out'),
+                                sw_exe=str(exe),thickness=4,radius=1,angle=90,selected_labels=[label]))
+            command=build_command(job);args=cli.build_parser().parse_args(command[command.index('--mode'):])
+            self.assertEqual(args.batch_labels,[label]);self.assertEqual(args.batch_source_sha256,hashlib.sha256(source.read_bytes()).hexdigest())
+            def execute(analysis,numbered,*args,**kwargs):
+                self.assertEqual([(n,j.label) for n,j in numbered],[(2,label)])
+                return [SheetPartResult(j,True) for _,j in numbered]
+            with patch('batch_export._export_jobs',side_effect=execute) as native,patch.object(cli,'emit') as emit:
+                self.assertEqual(cli.run_sheet_batch(args),0)
+            native.assert_called_once();done=next(c.kwargs for c in emit.call_args_list if c.args[0]=='done')
+            self.assertEqual(done['selected_labels'],[label]);self.assertEqual(done['excluded_labels'],[jobs[0].label])
+            self.assertEqual(done['not_run'],[]);self.assertEqual(done['failed'],0)
+            job['selected_labels']=[jobs[0].label]
+            with self.assertRaisesRegex(ValueError,'source or options changed'):build_command(job)
+
+    def test_invalid_selection_rejected_before_owned_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);source=root/'parts.dxf';fixture(source)
+            for extra in (['--batch-label','missing'],['--batch-source-sha256','0'*64]):
+                with self.subTest(extra=extra),patch('sw_session.run_on_task_sta') as sta,patch.object(cli,'emit') as emit:
+                    rc=cli.main(['--mode','sheet','--batch','--input',str(source),'--batch-out-dir',str(root/'never'),
+                                '--thickness','4','--radius','1','--angle','90','--sw-exe',str(root/'SLDWORKS.exe'),*extra])
+                    self.assertEqual(rc,2);sta.assert_not_called()
+                    self.assertTrue(any(c.kwargs.get('cad_executed') is False for c in emit.call_args_list))
+            self.assertFalse((root/'never').exists())
+
+    def test_special_notes_and_nonfinite_parameters_do_not_pass(self):
+        with tempfile.TemporaryDirectory() as folder:
+            p=Path(folder)/'p.dxf';fixture(p);jobs=discover_sheet_parts(analyze_cad_file(p))
+            pending=replace(jobs[0],line_role_pending=('范围未确认',))
+            with self.assertRaisesRegex(ValueError,'线段用途'):selected_sheet_jobs([pending],[pending.label])
+            self.assertEqual(selected_sheet_jobs(jobs,[]),())
+            with self.assertRaises(ValueError):selected_sheet_jobs(jobs,[jobs[0].label]*2)
+        for value in ('nan','inf','-inf'):
+            with self.assertRaises(ValueError):_parse_positive(value,'板厚')
+
+
+@unittest.skipUnless(os.name=='nt' or os.environ.get('DISPLAY'),'desktop unavailable')
+class BatchSelectionUITests(unittest.TestCase):
+    def test_rows_beyond_visible_limit_are_not_implicitly_selected(self):
+        import tkinter as tk
+        from export_dialog import ask_export_all_options,PartRow
+        root=tk.Tk();self.addCleanup(root.destroy)
+        def confirm():
+            def visit(widget):
+                for child in widget.winfo_children():
+                    if 'text' in child.keys() and child.cget('text')=='开始导出':child.invoke();return True
+                    if visit(child):return True
+                return False
+            if not visit(root):root.after(20,confirm)
+        root.after(30,confirm)
+        with tempfile.TemporaryDirectory() as folder,patch('export_dialog.MAX_LISTED_PARTS',1):
+            options=ask_export_all_options(root,part_count=2,bent_count=0,labeled_count=0,
+                initial_dir=folder,thickness='4',radius='1',angle='90',
+                parts=[PartRow('first','80x50','4',0,1),PartRow('hidden','80x50','4',0,1)])
+        self.assertEqual(options.selected_labels,('first',));self.assertFalse(options.select_hidden)
+
+    def test_dialog_selection_is_bound_and_empty_selection_never_queues(self):
+        import tkinter as tk
+        from desktop_ui import Workbench
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'parts.dxf';fixture(path);jobs=discover_sheet_parts(analyze_cad_file(path));exe=Path(folder)/'SLDWORKS.exe';exe.touch()
+            root=tk.Tk();view=Workbench(root);self.addCleanup(view.close);view.values['sw_exe'].set(str(exe))
+            for labels in ((),(jobs[1].label,)):
+                options=ExportAllOptions(Path(folder)/'out',4,1,90,labels)
+                with patch('export_dialog.ask_export_all_options',return_value=options),patch('tkinter.messagebox.showinfo'):
+                    view.start_sheet_batch_export(str(path))
+                if not labels:self.assertFalse(view.state['jobs'])
+            self.assertEqual(view.state['jobs'][0]['selected_labels'],[jobs[1].label])
+            self.assertIn('--batch-label',build_command(view.state['jobs'][0]))
+
+    def test_source_changed_during_dialog_requires_new_preflight(self):
+        import tkinter as tk
+        from desktop_ui import Workbench
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'parts.dxf';fixture(path);jobs=discover_sheet_parts(analyze_cad_file(path));root=tk.Tk();view=Workbench(root);self.addCleanup(view.close)
+            view.values['sw_exe'].set('not launched')
+            def select(*args,**kwargs):
+                path.write_bytes(path.read_bytes()+b'\n')
+                return ExportAllOptions(Path(folder)/'out',4,1,90,(jobs[0].label,))
+            with patch('export_dialog.ask_export_all_options',side_effect=select),patch('tkinter.messagebox.showerror') as error:
+                view.start_sheet_batch_export(str(path))
+            error.assert_called_once();self.assertFalse(view.state['jobs'])

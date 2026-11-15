@@ -1587,12 +1587,14 @@ class Workbench:
         from export_dialog import ask_export_all_options, list_part_rows
         from batch_export import discover_sheet_parts
         from cad_analyzer import analyze_cad_file
+        import hashlib
 
         sw_exe=self.values['sw_exe'].get().strip()
         if not sw_exe:
             messagebox.showwarning('缺少 SolidWorks','请在左侧「SolidWorks 程序」里指定 SLDWORKS.exe，再开始导出。',parent=parent_win or self.root)
             return
         try:
+            source_sha=hashlib.sha256(Path(source).read_bytes()).hexdigest()
             analysis=analyze_cad_file(source)
             jobs=discover_sheet_parts(analysis)
             real=[j for j in jobs if not j.text_frame]
@@ -1608,16 +1610,23 @@ class Workbench:
             parent_win or self.root,
             part_count=len(real),
             bent_count=sum(1 for j in real if j.bend_indices),
-            labeled_count=0,
+            labeled_count=sum(1 for j in real if j.thickness_mm is not None),
             initial_dir=str(Path(source).parent),
-            thickness='4',
-            radius='1.2',
-            angle='90',
+            thickness=self.values['thickness'].get().strip(),
+            radius=self.values['radius'].get().strip(),
+            angle=self.values['angle'].get().strip(),
             parts=rows,
         )
         if options is None:
             return
+        if options.select_hidden:
+            messagebox.showerror('清单待核对','请分批核对未显示的零件，不能自动导出隐藏项。',parent=parent_win or self.root);return
+        if not options.selected_labels:
+            messagebox.showinfo('未选择零件','没有勾选零件，本次不创建导出任务。',parent=parent_win or self.root);return
         try:
+            if hashlib.sha256(Path(source).read_bytes()).hexdigest()!=source_sha:raise ValueError('图纸在选择期间发生变化，请重新预检')
+            from batch_export import selected_sheet_jobs
+            selected_sheet_jobs(jobs,options.selected_labels)
             job=confirm_job({
                 'kind':'sheet','action':'batch','name':Path(source).name,
                 'source':source,'sw_exe':sw_exe,
@@ -1625,6 +1634,7 @@ class Workbench:
                 'thickness':options.thickness_mm,
                 'radius':options.radius_mm,
                 'angle':options.angle_degrees,
+                'selected_labels':list(options.selected_labels),
             })
         except Exception as exc:
             self.journal.exception('sheet_batch_export_confirm_failed',exc)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -20,7 +21,7 @@ class ExportAllOptions:
     angle_degrees: float
     # 勾选要导出的零件编号（SheetPartJob.label）。空元组表示一件都不导。
     selected_labels: tuple[str, ...] = ()
-    # 清单里没显示出来的件（超过 MAX_LISTED_PARTS）默认也要。
+    # 未显示的件不能自动授权导出；保留字段兼容既有调用者。
     select_hidden: bool = False
 
 
@@ -76,7 +77,7 @@ def _parse_positive(value: str, label: str, *, upper: float | None = None) -> fl
         number = float(value.strip())
     except ValueError as error:
         raise ValueError(f"{label}必须填写为数值。") from error
-    if number <= 0:
+    if not math.isfinite(number) or number <= 0:
         raise ValueError(f"{label}必须大于 0。")
     if upper is not None and number >= upper:
         raise ValueError(f"{label}必须小于 {upper:g}。")
@@ -128,13 +129,13 @@ def ask_export_all_options(
         total = part_count
         extra = ""
         if hidden:
-            extra = f"（另有 {len(hidden)} 件超出可显示行数，按全选处理）"
+            extra = f"（另有 {len(hidden)} 件未显示，本次不导出，请分批核对）"
         summary_label.configure(
             text=(
                 f"识别到 {total} 块钣金件，其中 {bent_count} 块带折弯线{extra}。\n"
                 f"厚度按图顶分区大字分列换算（已对上 {labeled_count} 块）；"
                 f"没有大字的件用下面的默认板厚。\n"
-                f"已勾选 {picked if not hidden else picked + len(hidden)} 件，"
+                f"已勾选 {picked} 件，"
                 f"没勾的不会导出。"
             )
         )
@@ -252,7 +253,7 @@ def ask_export_all_options(
 
     hint = ttk.Label(
         body,
-        text="文件名按从上到下、从左到右编号，例如 01×2 2mm.SLDPRT；勾掉的件不占编号。",
+        text="文件名保留原清单顺序，例如 01×2 2mm.SLDPRT；取消勾选不会让其余件重新编号。",
         foreground="#555555",
         wraplength=440,
     )
@@ -281,7 +282,7 @@ def ask_export_all_options(
                 selected_labels=tuple(
                     label for label, variable in checked.items() if variable.get()
                 ),
-                select_hidden=bool(hidden),
+                select_hidden=False,
             )
         except ValueError as error:
             messagebox.showwarning("参数无效", str(error), parent=dialog)

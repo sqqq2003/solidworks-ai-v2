@@ -100,6 +100,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="钣金批量：输出目录（--batch 时必填，新目录）",
     )
+    parser.add_argument('--batch-label',dest='batch_labels',action='append',default=None,help='只导出指定零件编号，可重复；遗漏参数保留旧整图模式')
+    parser.add_argument('--batch-source-sha256',help='批量选择所绑定的来源SHA256')
     parser.add_argument(
         "--verbose",
         action="store_true",
@@ -349,6 +351,14 @@ def run_sheet(args: argparse.Namespace) -> int:
     return 3 if result.auto_bend_abandoned else 0
 
 
+def validate_batch_source(args):
+    expected=getattr(args,'batch_source_sha256',None)
+    if expected is not None:
+        import hashlib
+        if hashlib.sha256(Path(args.input).read_bytes()).hexdigest()!=expected:
+            raise ValueError('图纸与批量选择绑定的来源不一致，请重新预检确认')
+
+
 def run_sheet_batch(args: argparse.Namespace) -> int:
     """一键批量导出整张钣金图的全部外轮廓零件（串行，单件失败继续）。
 
@@ -365,7 +375,9 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     if not validate_sheet_generation_parameters(args):
         return 2
     emit("progress", message="正在识别图纸全部钣金轮廓…")
+    validate_batch_source(args)
     analysis = analyze_cad_file(args.input)
+    validate_batch_source(args)
 
     # 折弯线矛盾拦截：图纸说红线是折弯线但识别不到时，禁止批量生成。
     warning = bend_note_warning(analysis)
@@ -382,9 +394,11 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         return 2
     out_root.mkdir(parents=True, exist_ok=True)
 
-    from batch_export import export_all_sheet_parts, discover_sheet_parts
+    from batch_export import export_all_sheet_parts, discover_sheet_parts,selected_sheet_jobs
 
     jobs = discover_sheet_parts(analysis)
+    labels=getattr(args,'batch_labels',None)
+    selected=selected_sheet_jobs(jobs,labels)
     emit(
         "progress",
         message=f"识别到 {len(jobs)} 块候选轮廓，开始串行导出到 {out_root}…",
@@ -409,12 +423,14 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         auto_bend=args.auto_bend,
         output_dir=out_root,
         progress=lambda text: emit("progress", message=text),
+        selected_labels=labels,
+        jobs=jobs,
     )
 
     ok = sum(1 for item in results if item.ok)
     failed = [item for item in results if not item.ok]
     completed_indices={item.job.profile_index for item in results}
-    not_run=[job.label for job in jobs if not job.text_frame and job.profile_index not in completed_indices]
+    not_run=[job.label for job in selected if job.profile_index not in completed_indices]
     # 单件失败不 emit error（否则 execute_job 会把整批判为 failed）；
     # 通过 done 事件的 failed 计数与 status=degraded 表达局部失败。
     emit(
@@ -425,6 +441,8 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         parameter_source="explicit_operator_inputs",
         parameter_defaults_applied=[],
         total=len(results),
+        selected_labels=[job.label for job in selected],
+        excluded_labels=[job.label for job in jobs if not job.text_frame and job not in selected],
         ok=ok,
         failed=len(failed),
         not_run=not_run,
@@ -629,6 +647,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.flat_only and (args.mode!='sheet' or args.batch):
         emit('error',message='无折弯平板选项仅支持单个钣金轮廓；未执行 CAD。',cad_executed=False)
         return 2
+    if (args.batch_labels is not None or args.batch_source_sha256 is not None) and not args.batch:
+        emit('error',message='零件选择清单仅适用于批量任务',cad_executed=False);return 2
     if args.batch and (args.mode != 'sheet' or args.plan_only or args.analyze_only):
         emit('error', message='--batch 仅用于钣金生成，不能与 --plan-only 或 --analyze-only 同用；未执行 CAD。')
         return 2
@@ -642,6 +662,11 @@ def main(argv: list[str] | None = None) -> int:
         if not validate_sheet_generation_parameters(args):
             return 2
         try:
+            validate_batch_source(args)
+            if args.batch_labels is not None:
+                if Path(args.input).suffix.casefold()!='.dxf':raise ValueError('显式批量选择需要DXF工作副本')
+                from batch_export import discover_sheet_parts,selected_sheet_jobs
+                selected_sheet_jobs(discover_sheet_parts(analyze_cad_file(args.input)),args.batch_labels)
             if (args.uniform_scale is not None or args.preserve_circle_holes) and Path(args.input).suffix.casefold()=='.dxf':
                 scaled_sheet_analysis(analyze_cad_file(args.input),profile=args.profile,scale=args.uniform_scale,preserve_holes=args.preserve_circle_holes)
             _preflight_reviewed_sheet(args)

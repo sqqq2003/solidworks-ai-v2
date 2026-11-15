@@ -314,6 +314,21 @@ def discover_sheet_parts(analysis: DrawingAnalysis, *, line_role_reviews=None) -
     return tuple(jobs)
 
 
+def selected_sheet_jobs(jobs, labels):
+    """Resolve an explicit reviewed selection; None retains legacy all-parts mode."""
+    real=tuple(job for job in jobs if not job.text_frame)
+    if labels is None:return real
+    if not isinstance(labels,(list,tuple)) or any(not isinstance(label,str) or not label.strip() for label in labels):
+        raise ValueError('批量选择清单必须是非空编号组成的列表')
+    if len(set(labels))!=len(labels):raise ValueError('批量选择清单包含重复编号')
+    known={job.label for job in real}
+    if set(labels)-known:raise ValueError('批量选择包含不存在或不可导出的编号，请重新预检')
+    wanted=set(labels)
+    selected=tuple(job for job in real if job.label in wanted)
+    if any(job.line_role_pending for job in selected):raise ValueError('勾选零件存在待核对的特殊线段用途，请先逐件审核')
+    return selected
+
+
 def export_all_sheet_parts(
     analysis: DrawingAnalysis,
     *,
@@ -367,7 +382,7 @@ def export_all_sheet_parts(
     # 否则中途重开一次、勾选变了，已导出的文件就对不上号了。
     numbered = list(enumerate(all_jobs, start=1))
     if selected_labels is not None:
-        wanted = set(selected_labels)
+        wanted = {job.label for job in selected_sheet_jobs(all_jobs,selected_labels)}
         numbered = [entry for entry in numbered if entry[1].label in wanted]
         dropped = len(all_jobs) - len(numbered)
         if dropped:
