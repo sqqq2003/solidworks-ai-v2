@@ -187,6 +187,8 @@ def explain_task_result(row):
     """Summarize failures without turning an incomplete result into a pass."""
     status=row.get('status','review_required')
     title=STATUS_LABELS.get(status,status)+' · '+str(row.get('name',row.get('kind','任务')))
+    if row.get('batch_delivery_verified') is True:
+        return title+'\n逐件下料资料已核对：'+str(row.get('batch_delivery_verified_parts',0))+' 件。\n结果目录：'+str(row.get('output_dir',''))+'\n每件包含下料DXF、适用的折弯参考及尺寸/工艺说明；仍需工程验收。'
     if row.get('kind')=='plate_variant' and status=='reopen_geometry_verified':
         return title+'\n已核对保存重开、原生方程和实际孔位。\n结果目录：'+str(row.get('output_dir',''))+'\n目录含模型、下料DXF及尺寸说明；仍需工程验收。'
     if status=='reopen_sheet_parameters_verified':
@@ -1036,7 +1038,7 @@ class Workbench:
                         next_task=(kind,source)
                         if Path(source).suffix.casefold()=='.dxf':overview_source=source
                 self.running_jobs=[]
-                output_dir=rows[0].get('output_dir') if len(rows)==1 and ((rows[0].get('kind')=='plate_variant' and rows[0].get('cad_verified') is True) or rows[0].get('sheet_delivery_verified') is True) else None
+                output_dir=rows[0].get('output_dir') if len(rows)==1 and ((rows[0].get('kind')=='plate_variant' and rows[0].get('cad_verified') is True) or rows[0].get('sheet_delivery_verified') is True or rows[0].get('batch_delivery_verified') is True) else None
                 model_path=(rows[0].get('artifact') or {}).get('path') if len(rows)==1 else None
                 self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir,model_path=model_path)
                 if path:self.report_text+='报告位置：'+path+'\n'
@@ -1661,6 +1663,7 @@ class Workbench:
                 'angle':options.angle_degrees,
                 'selected_labels':list(options.selected_labels),
                 'factory_bend_table_sha256':next(iter(table_hashes),None),
+                **({'sheet_delivery':True} if options.sheet_delivery else {}),
                 **({'batch_line_reviews':selected_entries} if selected_entries else {}),
             })
             if job['source_sha256']!=source_sha:raise ValueError('图纸在确认期间发生变化，请重新预检')
@@ -1680,7 +1683,7 @@ class Workbench:
         process_text='\n'.join(row['label']+'：t='+f"{row['thickness_mm']:g}"+' mm；'+
             ('每弯BD='+f"{row['factory_selection']['deduction_mm']:g}"+' mm（本厂表）' if row['factory_selection'] else '无折弯，不应用扣除')
             for row in process_plan)
-        self.add_message('批量导出已加入队列','钣金批量导出 · '+Path(source).name+'\n输出目录：'+str(options.output_dir)+'\n'+process_text+'\n请在任务队列中运行。')
+        self.add_message('批量导出已加入队列','钣金批量导出 · '+Path(source).name+'\n输出目录：'+str(options.output_dir)+'\n'+process_text+('\n逐件生成后导出下料DXF、适用的折弯参考和尺寸/工艺说明。' if options.sheet_delivery else '')+'\n请在任务队列中运行。')
         if parent_win is not None:
             try:parent_win.destroy()
             except self.tk.TclError:pass

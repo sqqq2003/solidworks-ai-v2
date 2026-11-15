@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--flat-only",action="store_true",help="已核对所选轮廓无折弯，仅需板厚；发现折弯线则拒绝")
     parser.add_argument('--line-role-review',type=Path,help='所选单件的来源绑定逐线审核 JSON')
     parser.add_argument('--line-role-review-sha256',help='桌面任务绑定的审核文件哈希')
-    parser.add_argument('--sheet-delivery',action='store_true',help='单件生成后另存下料DXF、折弯参考和工艺说明，限本厂BD或平板')
+    parser.add_argument('--sheet-delivery',action='store_true',help='生成后逐件另存下料DXF、折弯参考和工艺说明，限本厂BD或平板')
     parser.add_argument("--flip", action="store_true", help="钣金：反向折弯")
     parser.add_argument(
         "--no-auto-bend",
@@ -432,6 +432,10 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     table_hashes={row['factory_selection']['table_file_sha256'] for row in process_plan if row.get('factory_selection')}
     if len(table_hashes)>1:raise ValueError('本厂扣除表在工艺预检期间变化，请重新确认')
     expected_table=getattr(args,'batch_factory_table_sha256',None) or next(iter(table_hashes),None)
+    if getattr(args,'sheet_delivery',False):
+        from batch_sheet_delivery import delivery_specs
+        args.batch_factory_table_sha256=expected_table
+        delivery_specs(selected,args)
     validate_batch_source(args)
     results = export_all_sheet_parts(
         analysis,
@@ -453,6 +457,11 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     failed = [item for item in results if not item.ok]
     completed_indices={item.job.profile_index for item in results}
     not_run=[job.label for job in selected if job.profile_index not in completed_indices]
+    deliveries=None
+    if getattr(args,'sheet_delivery',False):
+        from batch_sheet_delivery import export_batch_deliveries
+        deliveries=export_batch_deliveries(results,selected,analysis,args,verify_saved_sheet)
+    delivery_incomplete=deliveries is not None and any(row['status']!='exported_pending_engineering_review' for row in deliveries)
     # 单件失败不 emit error（否则 execute_job 会把整批判为 failed）；
     # 通过 done 事件的 failed 计数与 status=degraded 表达局部失败。
     emit(
@@ -465,13 +474,14 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         total=len(results),
         selected_labels=[job.label for job in selected],
         process_plan=process_plan,
+        deliveries=deliveries,
         excluded_labels=[job.label for job in jobs if not job.text_frame and job not in selected],
         ok=ok,
         failed=len(failed),
         not_run=not_run,
         output_dir=str(out_root),
         mechanical_acceptance="unverified",
-        status="degraded" if failed or not_run else "passed",
+        status="degraded" if failed or not_run or delivery_incomplete else "passed",
         parts=[
             {
                 "label": item.job.label,
@@ -491,11 +501,11 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         ],
         message=(
             f"批量导出完成：成功 {ok}/{len(results)}，目录 {out_root}"
-            if not failed
-            else f"批量导出完成：成功 {ok}/{len(results)}（{len(failed)} 件失败），目录 {out_root}"
+            if not failed and not delivery_incomplete
+            else f"批量模型成功 {ok}/{len(results)}；模型失败 {len(failed)} 件；下料资料{'未完整完成，请查看逐件记录' if delivery_incomplete else '未申请'}，目录 {out_root}"
         ),
     )
-    return 3 if failed or not_run else 0
+    return 3 if failed or not_run or delivery_incomplete else 0
 
 
 def run_roller(args: argparse.Namespace) -> int:
@@ -653,12 +663,17 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.sheet_delivery:
         try:
-            if args.mode!='sheet' or args.batch or args.plan_only or args.analyze_only or not args.verify_reopen or (not args.auto_bend and not args.flat_only):
-                raise ValueError('下料资料仅支持保存重开验证的单件完整钣金生成')
+            if args.mode!='sheet' or args.plan_only or args.analyze_only or not args.verify_reopen or (not args.auto_bend and not args.flat_only):
+                raise ValueError('下料资料仅支持保存重开验证的完整钣金生成')
             from sheet_desktop_delivery import delivery_directory,delivery_rule,resize_metadata
-            if not args.out or delivery_directory(args.out).exists():raise ValueError('下料资料目录已存在或模型输出路径未填写')
-            delivery_rule(args.thickness,args.radius,args.angle,flat_only=args.flat_only,
-                k_factor=args.k_factor,deduction=args.bend_deduction,reverse=args.flip)
+            if args.batch:
+                if not args.batch_labels or not args.batch_source_sha256 or not args.batch_out_dir:
+                    raise ValueError('批量下料资料需要明确选择、来源SHA和新输出目录')
+                if args.k_factor is not None:raise ValueError('批量下料资料要求本厂BD表，不支持K模式')
+            else:
+                if not args.out or delivery_directory(args.out).exists():raise ValueError('下料资料目录已存在或模型输出路径未填写')
+                delivery_rule(args.thickness,args.radius,args.angle,flat_only=args.flat_only,
+                    k_factor=args.k_factor,deduction=args.bend_deduction,reverse=args.flip)
             resize_metadata(args.uniform_scale,args.preserve_circle_holes)
         except (OSError,ValueError,TypeError) as error:
             emit('error',message=str(error),cad_executed=False);return 2
@@ -698,6 +713,9 @@ def main(argv: list[str] | None = None) -> int:
                 analysis=analyze_cad_file(args.input)
                 selected=selected_sheet_jobs(discover_sheet_parts(analysis,line_role_reviews=cli_batch_reviews(args,analysis)),args.batch_labels)
                 require_batch_process_ready(batch_process_plan(selected,args.thickness,args.radius,args.angle,args.flip,batch_explicit_allowance(args)))
+                if args.sheet_delivery:
+                    from batch_sheet_delivery import delivery_specs
+                    delivery_specs(selected,args)
             if (args.uniform_scale is not None or args.preserve_circle_holes) and Path(args.input).suffix.casefold()=='.dxf':
                 scaled_sheet_analysis(analyze_cad_file(args.input),profile=args.profile,scale=args.uniform_scale,preserve_holes=args.preserve_circle_holes)
             _preflight_reviewed_sheet(args)

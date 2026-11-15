@@ -273,6 +273,10 @@ def build_command(job: dict, *, root=ROOT):
             cmd.extend(['--'+key,number(job.get(key),key)])
         if job.get('flip') is True:
             cmd.append('--flip')
+        if job.get('sheet_delivery'):
+            if job['sheet_delivery'] is not True or not job.get('selected_labels'):
+                raise ValueError('批量下料资料需要明确选择清单')
+            cmd.extend(['--sheet-delivery','--verify-reopen'])
         return cmd
     if action == 'analyze':
         cmd.append('--analyze-only')
@@ -428,6 +432,12 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
                   'stderr':completed.stderr,'non_json_output':raw,'command':command,
                   'elapsed_seconds':round(time.monotonic()-started,3)}
         if status=='reopen_sheet_parameters_verified':result['native_parameters_verified']=True
+        if job.get('action')=='batch' and job.get('sheet_delivery') and status!='failed':
+            from batch_sheet_delivery import validate_batch_delivery_event
+            verified=validate_batch_delivery_event(done,job)
+            result.update(output_dir=str(Path(job['output_dir']).resolve()),batch_delivery_verified_parts=len(verified),
+                batch_delivery_verified=len(verified)==len(job['selected_labels']))
+            if not result['batch_delivery_verified']:result['status']=status='review_required'
         if job.get('action') == 'generate' and job.get('kind') in MODES and status != 'failed':
             output = Path(job['output']).resolve()
             if not output.is_file() or output.stat().st_size == 0:

@@ -23,6 +23,7 @@ class ExportAllOptions:
     selected_labels: tuple[str, ...] = ()
     # 未显示的件不能自动授权导出；保留字段兼容既有调用者。
     select_hidden: bool = False
+    sheet_delivery: bool = False
 
 
 @dataclass(frozen=True)
@@ -250,6 +251,9 @@ def ask_export_all_options(
     add_number(next_row + 1, "默认板厚", thickness_var, "mm")
     add_number(next_row + 2, "折弯半径", radius_var, "mm")
     add_number(next_row + 3, "折弯角度", angle_var, "°")
+    delivery_var=tk.BooleanVar(value=False)
+    ttk.Checkbutton(body,text='逐件导出展开下料DXF、折弯参考和尺寸/工艺说明',variable=delivery_var).grid(
+        row=next_row+4,column=0,columnspan=3,sticky='w',pady=(8,0))
 
     hint = ttk.Label(
         body,
@@ -257,7 +261,7 @@ def ask_export_all_options(
         foreground="#555555",
         wraplength=440,
     )
-    hint.grid(row=next_row + 4, column=0, columnspan=3, sticky="w", pady=(10, 0))
+    hint.grid(row=next_row + 5, column=0, columnspan=3, sticky="w", pady=(10, 0))
     refresh_summary()
 
     buttons = ttk.Frame(dialog, padding=(18, 8, 18, 16))
@@ -275,6 +279,7 @@ def ask_export_all_options(
             return
         try:
             options = ExportAllOptions(
+                sheet_delivery=delivery_var.get(),
                 output_dir=Path(folder),
                 thickness_mm=_parse_positive(thickness_var.get(), "默认板厚"),
                 radius_mm=_parse_positive(radius_var.get(), "折弯半径"),
