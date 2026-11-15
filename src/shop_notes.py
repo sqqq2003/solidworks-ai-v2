@@ -9,7 +9,7 @@ def write_shop_notes(path,*,cutting_dxf,expected_size_mm,thickness_mm,bend_count
     if type(thickness_mm) not in (int,float) or not math.isfinite(thickness_mm) or thickness_mm<=0:raise ValueError('explicit positive thickness required')
     if type(bend_count) is not int or bend_count<0:raise ValueError('explicit bend count required')
     audit=audit_cutting_dxf(cutting_dxf,expected_size_mm=expected_size_mm)
-    if not audit['numeric_scale_verified']:raise ValueError('DXF numerical scale must match measured/reference flat size')
+    if audit['issues'] or not audit['numeric_scale_verified']:raise ValueError('DXF geometry, closure and numerical scale must pass before shop notes')
     lines=['尺寸与工艺说明参考稿 · 未批准生产',f'下料文件：{Path(cutting_dxf).name}',
         'SHA256：'+hashlib.sha256(Path(cutting_dxf).read_bytes()).hexdigest(),
         f'外形包围尺寸：{audit["size_mm"][0]:g} × {audit["size_mm"][1]:g} mm（不代替完整尺寸链）',

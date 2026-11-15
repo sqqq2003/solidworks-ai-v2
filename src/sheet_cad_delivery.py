@@ -42,6 +42,9 @@ def audit_cutting_dxf(path,*,expected_size_mm=None,tolerance_mm=.05):
     if doc.units==0:issues.append('unit_header_unset')
     elif unit is None:issues.append('unsupported_dxf_units')
     factor=unit[0] if unit else 1
+    from cutting_topology import audit_cutting_topology
+    topology=audit_cutting_topology(entities,factor)
+    issues.extend(topology['issues'])
     size_mm=[v*factor for v in size] if size else None
     scale_verified=False
     if expected_size_mm is not None:
@@ -51,5 +54,5 @@ def audit_cutting_dxf(path,*,expected_size_mm=None,tolerance_mm=.05):
         if not scale_verified:issues.append('flat_numeric_scale_or_extent_mismatch')
     else:issues.append('native_flat_size_not_supplied')
     return {'status':'review_required' if issues else 'pass_pending_engineering_review','units_code':doc.units,
-            'entity_types':dict(counts),'size_mm':size_mm,'numeric_scale_verified':scale_verified,
+            'entity_types':dict(counts),'size_mm':size_mm,'numeric_scale_verified':scale_verified,'topology':topology,
             'issues':issues,'cad_executed':False,'manufacturing_approved':False}

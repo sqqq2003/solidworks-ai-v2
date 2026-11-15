@@ -93,4 +93,7 @@ def validate_delivery_receipt(receipt,part,source_sha256,*,bend_count,resize=Non
     for name,expected_hash in data['artifacts'].items():
         path=folder/name
         if path.is_symlink() or not path.is_file() or sha(path)!=expected_hash:raise ValueError('下料资料文件缺失或已变化：'+name)
+    from sheet_cad_delivery import audit_cutting_dxf
+    audit=audit_cutting_dxf(folder/'下料.DXF',expected_size_mm=(data.get('cutting_audit') or {}).get('size_mm'))
+    if audit['issues']:raise ValueError('下料资料切割路径复核未通过：'+str(audit['issues']))
     return str(folder)
