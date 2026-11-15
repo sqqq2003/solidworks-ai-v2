@@ -114,6 +114,7 @@ class SheetPartResult:
     bend_deduction_readback_mm: float | None = None
     native_hole_patterns: tuple[dict, ...] = ()
     hole_pattern_decisions: tuple[dict, ...] = ()
+    process_parameters: dict | None = None
 
     @property
     def status(self) -> str:
@@ -314,6 +315,39 @@ def discover_sheet_parts(analysis: DrawingAnalysis, *, line_role_reviews=None) -
     return tuple(jobs)
 
 
+def resolve_batch_part_bend(job,thickness_mm,radius_mm,angle_degrees,flip_direction,allowance=None):
+    thickness=resolved_part_thickness(job,thickness_mm)
+    if not math.isfinite(thickness) or thickness<=0:raise ValueError('逐件板厚必须为正的有限数值')
+    spec=allowance if job.bend_indices else None
+    selection=None
+    if job.bend_indices and spec is None:
+        from factory_bend_rules import shop_bend_spec
+        spec,selection=shop_bend_spec(thickness,radius_mm,angle_degrees,reverse=flip_direction)
+    return thickness,spec,selection
+
+
+def batch_process_plan(jobs,thickness_mm,radius_mm,angle_degrees,flip_direction=False,allowance=None):
+    """Read-only per-part process gate; never invent rules or confirm material."""
+    rows=[]
+    for job in jobs:
+        try:
+            if job.line_role_pending:raise ValueError('特殊线段用途尚未确认')
+            thickness,spec,selection=resolve_batch_part_bend(job,thickness_mm,radius_mm,angle_degrees,flip_direction,allowance)
+            row={'label':job.label,'profile':job.profile_index+1,'status':'ready','thickness_mm':thickness,
+                 'thickness_source':job.thickness_source or 'explicit_operator_default',
+                 'bend_count':len(job.bend_indices),'bend_allowance':asdict(spec) if spec else None,
+                 'factory_selection':selection,'production_approved':False}
+        except ValueError as error:
+            row={'label':job.label,'profile':job.profile_index+1,'status':'pending_confirmation','error':str(error),'production_approved':False}
+        rows.append(row)
+    return rows
+
+
+def require_batch_process_ready(rows):
+    pending=[row for row in rows if row['status']!='ready']
+    if pending:raise ValueError('批量工艺待确认：'+'；'.join(row['label']+'：'+row['error'] for row in pending))
+
+
 def selected_sheet_jobs(jobs, labels):
     """Resolve an explicit reviewed selection; None retains legacy all-parts mode."""
     real=tuple(job for job in jobs if not job.text_frame)
@@ -345,6 +379,7 @@ def export_all_sheet_parts(
     selected_labels: Sequence[str] | None = None,
     jobs: Sequence[SheetPartJob] | None = None,
     line_role_reviews=None,
+    expected_factory_table_sha256=None,
 ) -> list[SheetPartResult]:
     """对图上每块外轮廓导出一个 SLDPRT；单件失败跳过并继续。
 
@@ -412,6 +447,7 @@ def export_all_sheet_parts(
             analysis, numbered, out_root, thickness_mm, radius_mm, angle_degrees,
             flip_direction, bend_allowance, auto_bend, progress,
             skip_existing, on_result, line_role_reviews,
+            expected_factory_table_sha256,
         )
     finally:
         _swg.CLOSE_SAVED_DOCS = previous_close
@@ -421,6 +457,7 @@ def _export_jobs(
     analysis, numbered_jobs, out_root, thickness_mm, radius_mm, angle_degrees,
     flip_direction, bend_allowance, auto_bend, progress,
     skip_existing=False, on_result=None, line_role_reviews=None,
+    expected_factory_table_sha256=None,
 ) -> list[SheetPartResult]:
     results: list[SheetPartResult] = []
     for sequence, job in numbered_jobs:
@@ -435,8 +472,9 @@ def _export_jobs(
                 if (decision['pending'] or decision['review_sha256']!=job.line_role_review_sha256
                         or decision['bend_indices']!=job.bend_indices):raise ValueError('逐线审核过期或未随任务提交')
             if job.bend_indices and effective_allowance is None:
-                from factory_bend_rules import shop_bend_spec
-                effective_allowance,factory_selection=shop_bend_spec(part_thickness,radius_mm,angle_degrees,reverse=flip_direction)
+                part_thickness,effective_allowance,factory_selection=resolve_batch_part_bend(job,thickness_mm,radius_mm,angle_degrees,flip_direction)
+            if factory_selection is not None and expected_factory_table_sha256 is not None and factory_selection['table_file_sha256']!=expected_factory_table_sha256:
+                raise ValueError('本厂扣除表在批量执行期间变化，禁止按新表继续生成，请重新确认')
         except ValueError as error:
             item=SheetPartResult(job=job,ok=False,error=str(error));results.append(item)
             if progress:progress(f'{job.label} 未生成：{error}')
@@ -445,6 +483,9 @@ def _export_jobs(
                 except Exception:logger.exception('on_result callback failed for pending line review')
             continue
         filename = format_sheet_part_name(sequence, job.quantity, part_thickness)
+        process_parameters={'thickness_mm':part_thickness,'thickness_source':job.thickness_source or 'explicit_operator_default',
+                            'bend_allowance':asdict(effective_allowance) if effective_allowance else None,
+                            'factory_selection':factory_selection,'production_approved':False}
         canonical = out_root / filename
         resume_key = fingerprint(Path(analysis.path), dict(
             job=asdict(job), thickness_mm=part_thickness, radius_mm=radius_mm,
@@ -458,6 +499,7 @@ def _export_jobs(
         existing = verified_output(canonical, resume_key) if skip_existing else None
         if existing is not None:
             item = SheetPartResult(job=job, ok=True, path=existing, skipped=True,
+                                   process_parameters=process_parameters,
                                    resume_verified=True,
                                    auto_bent=auto_bend and bool(job.bend_indices),
                                    bend_count=len(job.bend_indices) if auto_bend else 0)
@@ -520,6 +562,7 @@ def _export_jobs(
             item = SheetPartResult(
                 job=job,
                 ok=True,
+                process_parameters=process_parameters,
                 k_factor_readback=getattr(result,'k_factor_readback',None) if job.bend_indices else None,
                 bend_allowance_verified=bool(getattr(result,'bend_allowance_verified',False)) if job.bend_indices else False,
                 bend_deduction_readback_mm=getattr(result,'bend_deduction_readback_mm',None) if job.bend_indices else None,
@@ -564,6 +607,7 @@ def _export_jobs(
                 job=job,
                 ok=False,
                 error=str(error),
+                process_parameters=process_parameters,
                 elapsed_sec=time.monotonic() - t0,
             )
             logger.exception("导出失败 %s：%s", job.label, error)

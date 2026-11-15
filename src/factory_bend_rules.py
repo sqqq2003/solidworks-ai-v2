@@ -67,6 +67,10 @@ def verify_factory_selection(selection,*,thickness_mm,radius_mm,angle_degrees,fl
     return row
 
 
+def shop_bend_table_sha256():
+    return load_factory_bend_rules(Path(__file__).resolve().parents[1]/'config'/'factory_bend_rules.json')['file_sha256']
+
+
 def shop_bend_spec(thickness_mm,radius_mm,angle_degrees,*,reverse=False):
     """Application default only; no interpolation or material-grade assignment."""
     path=Path(__file__).resolve().parents[1]/'config'/'factory_bend_rules.json'

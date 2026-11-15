@@ -1626,7 +1626,12 @@ class Workbench:
         try:
             if hashlib.sha256(Path(source).read_bytes()).hexdigest()!=source_sha:raise ValueError('图纸在选择期间发生变化，请重新预检')
             from batch_export import selected_sheet_jobs
-            selected_sheet_jobs(jobs,options.selected_labels)
+            from batch_export import batch_process_plan,require_batch_process_ready
+            selected=selected_sheet_jobs(jobs,options.selected_labels)
+            process_plan=batch_process_plan(selected,options.thickness_mm,options.radius_mm,options.angle_degrees)
+            require_batch_process_ready(process_plan)
+            table_hashes={row['factory_selection']['table_file_sha256'] for row in process_plan if row['factory_selection']}
+            if len(table_hashes)>1:raise ValueError('扣除表在预检期间变化，请重新检查')
             job=confirm_job({
                 'kind':'sheet','action':'batch','name':Path(source).name,
                 'source':source,'sw_exe':sw_exe,
@@ -1635,7 +1640,10 @@ class Workbench:
                 'radius':options.radius_mm,
                 'angle':options.angle_degrees,
                 'selected_labels':list(options.selected_labels),
+                'factory_bend_table_sha256':next(iter(table_hashes),None),
             })
+            if job['source_sha256']!=source_sha:raise ValueError('图纸在确认期间发生变化，请重新预检')
+            self.journal.record('sheet_batch_process_preview',parts=process_plan)
         except Exception as exc:
             self.journal.exception('sheet_batch_export_confirm_failed',exc)
             messagebox.showerror('参数错误',str(exc),parent=parent_win or self.root)
@@ -1648,7 +1656,10 @@ class Workbench:
         self.row_ids.append(item)
         self.queue_count.set(f"{len(self.state['jobs'])} 项待运行");self.status.set('就绪');self._sync_buttons()
         self.journal.record('sheet_batch_export_queued',source=source,output_dir=str(options.output_dir))
-        self.add_message('批量导出已加入队列','钣金批量导出 · '+Path(source).name+'\n输出目录：'+str(options.output_dir)+'\n请在任务队列中运行。')
+        process_text='\n'.join(row['label']+'：t='+f"{row['thickness_mm']:g}"+' mm；'+
+            ('每弯BD='+f"{row['factory_selection']['deduction_mm']:g}"+' mm（本厂表）' if row['factory_selection'] else '无折弯，不应用扣除')
+            for row in process_plan)
+        self.add_message('批量导出已加入队列','钣金批量导出 · '+Path(source).name+'\n输出目录：'+str(options.output_dir)+'\n'+process_text+'\n请在任务队列中运行。')
         if parent_win is not None:
             try:parent_win.destroy()
             except self.tk.TclError:pass

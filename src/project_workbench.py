@@ -256,6 +256,11 @@ def build_command(job: dict, *, root=ROOT):
                 raise ValueError('batch selection must contain unique nonempty labels')
             for label in labels:cmd.extend(['--batch-label',label])
             cmd.extend(['--batch-source-sha256',job['source_sha256']])
+        if job.get('factory_bend_table_sha256') is not None:
+            from factory_bend_rules import shop_bend_table_sha256
+            expected=job['factory_bend_table_sha256']
+            if expected!=shop_bend_table_sha256():raise ValueError('factory bend table changed; confirm batch again')
+            cmd.extend(['--batch-factory-table-sha256',expected])
         for key in ('thickness','radius','angle'):
             cmd.extend(['--'+key,number(job.get(key),key)])
         if job.get('flip') is True:

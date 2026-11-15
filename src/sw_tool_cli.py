@@ -102,6 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument('--batch-label',dest='batch_labels',action='append',default=None,help='只导出指定零件编号，可重复；遗漏参数保留旧整图模式')
     parser.add_argument('--batch-source-sha256',help='批量选择所绑定的来源SHA256')
+    parser.add_argument('--batch-factory-table-sha256',help='批量工艺确认所绑定的本厂扣除表SHA256')
     parser.add_argument(
         "--verbose",
         action="store_true",
@@ -357,6 +358,23 @@ def validate_batch_source(args):
         import hashlib
         if hashlib.sha256(Path(args.input).read_bytes()).hexdigest()!=expected:
             raise ValueError('图纸与批量选择绑定的来源不一致，请重新预检确认')
+    table=getattr(args,'batch_factory_table_sha256',None)
+    if table is not None:
+        from factory_bend_rules import shop_bend_table_sha256
+        if table!=shop_bend_table_sha256():raise ValueError('本厂扣除表已变化，请重新预检确认')
+
+
+def batch_explicit_allowance(args):
+    allowance=None
+    if args.k_factor is not None:
+        allowance,_=resolve_bend_allowance_spec(thickness_mm=args.thickness,radius_mm=args.radius,
+            angle_degrees=args.angle,mode='k_factor',k_factor=args.k_factor)
+    if getattr(args,'bend_deduction',None) is not None:
+        if allowance is not None:raise ValueError('固定扣除与K不可同时指定')
+        from bend_allowance import resolve_fixed_bend_deduction
+        allowance,_=resolve_fixed_bend_deduction(thickness_mm=args.thickness,radius_mm=args.radius,angle_degrees=args.angle,
+            deduction_mm=args.bend_deduction,material_name='explicit_operator_material_unconfirmed')
+    return allowance
 
 
 def run_sheet_batch(args: argparse.Namespace) -> int:
@@ -404,15 +422,14 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         message=f"识别到 {len(jobs)} 块候选轮廓，开始串行导出到 {out_root}…",
     )
 
-    allowance=None
-    if args.k_factor is not None:
-        allowance,_=resolve_bend_allowance_spec(thickness_mm=args.thickness,radius_mm=args.radius,
-            angle_degrees=args.angle,mode='k_factor',k_factor=args.k_factor)
-    if getattr(args,'bend_deduction',None) is not None:
-        if allowance is not None:raise ValueError('固定扣除与K不可同时指定')
-        from bend_allowance import resolve_fixed_bend_deduction
-        allowance,_=resolve_fixed_bend_deduction(thickness_mm=args.thickness,radius_mm=args.radius,angle_degrees=args.angle,
-            deduction_mm=args.bend_deduction,material_name='explicit_operator_material_unconfirmed')
+    allowance=batch_explicit_allowance(args)
+    from batch_export import batch_process_plan,require_batch_process_ready
+    process_plan=batch_process_plan(selected,args.thickness,args.radius,args.angle,args.flip,allowance)
+    if labels is not None:require_batch_process_ready(process_plan)
+    table_hashes={row['factory_selection']['table_file_sha256'] for row in process_plan if row.get('factory_selection')}
+    if len(table_hashes)>1:raise ValueError('本厂扣除表在工艺预检期间变化，请重新确认')
+    expected_table=getattr(args,'batch_factory_table_sha256',None) or next(iter(table_hashes),None)
+    validate_batch_source(args)
     results = export_all_sheet_parts(
         analysis,
         thickness_mm=args.thickness,
@@ -425,6 +442,7 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         progress=lambda text: emit("progress", message=text),
         selected_labels=labels,
         jobs=jobs,
+        expected_factory_table_sha256=expected_table,
     )
 
     ok = sum(1 for item in results if item.ok)
@@ -438,10 +456,11 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         kind="sheet_batch",
         requested_k_factor=args.k_factor,
         requested_bend_deduction_mm=getattr(args,'bend_deduction',None),
-        parameter_source="explicit_operator_inputs",
+        parameter_source="per_part_factory_and_operator_inputs" if table_hashes else "explicit_operator_inputs",
         parameter_defaults_applied=[],
         total=len(results),
         selected_labels=[job.label for job in selected],
+        process_plan=process_plan,
         excluded_labels=[job.label for job in jobs if not job.text_frame and job not in selected],
         ok=ok,
         failed=len(failed),
@@ -458,6 +477,7 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
                 "k_factor_readback":item.k_factor_readback,
                 "bend_allowance_verified":item.bend_allowance_verified,
                 "bend_deduction_readback_mm":item.bend_deduction_readback_mm,
+                "process_parameters":item.process_parameters,
                 "native_hole_patterns":item.native_hole_patterns,
                 "hole_pattern_decisions":item.hole_pattern_decisions,
                 "error": item.error if not item.ok else "",
@@ -647,7 +667,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.flat_only and (args.mode!='sheet' or args.batch):
         emit('error',message='无折弯平板选项仅支持单个钣金轮廓；未执行 CAD。',cad_executed=False)
         return 2
-    if (args.batch_labels is not None or args.batch_source_sha256 is not None) and not args.batch:
+    if (args.batch_labels is not None or args.batch_source_sha256 is not None or args.batch_factory_table_sha256 is not None) and not args.batch:
         emit('error',message='零件选择清单仅适用于批量任务',cad_executed=False);return 2
     if args.batch and (args.mode != 'sheet' or args.plan_only or args.analyze_only):
         emit('error', message='--batch 仅用于钣金生成，不能与 --plan-only 或 --analyze-only 同用；未执行 CAD。')
@@ -666,7 +686,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.batch_labels is not None:
                 if Path(args.input).suffix.casefold()!='.dxf':raise ValueError('显式批量选择需要DXF工作副本')
                 from batch_export import discover_sheet_parts,selected_sheet_jobs
-                selected_sheet_jobs(discover_sheet_parts(analyze_cad_file(args.input)),args.batch_labels)
+                from batch_export import batch_process_plan,require_batch_process_ready
+                selected=selected_sheet_jobs(discover_sheet_parts(analyze_cad_file(args.input)),args.batch_labels)
+                require_batch_process_ready(batch_process_plan(selected,args.thickness,args.radius,args.angle,args.flip,batch_explicit_allowance(args)))
             if (args.uniform_scale is not None or args.preserve_circle_holes) and Path(args.input).suffix.casefold()=='.dxf':
                 scaled_sheet_analysis(analyze_cad_file(args.input),profile=args.profile,scale=args.uniform_scale,preserve_holes=args.preserve_circle_holes)
             _preflight_reviewed_sheet(args)
