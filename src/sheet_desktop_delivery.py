@@ -83,7 +83,7 @@ def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness
         raise
 
 
-def validate_delivery_receipt(receipt,part,source_sha256,*,bend_count,resize=None):
+def validate_delivery_receipt(receipt,part,source_sha256,*,bend_count,resize=None,source_profile=None):
     folder=delivery_directory(part)
     if not isinstance(receipt,dict) or receipt.get('directory')!=str(folder):raise ValueError('下料资料目录与模型不匹配')
     manifest=folder/'manifest.json'
@@ -94,6 +94,8 @@ def validate_delivery_receipt(receipt,part,source_sha256,*,bend_count,resize=Non
         data.get('production_approved') is not False or data.get('model_path')!=str(Path(part).resolve()) or
         data.get('model_sha256')!=sha(part) or data.get('source_sha256')!=source_sha256 or data.get('bend_count')!=bend_count):
         raise ValueError('下料资料与当前模型/来源不一致')
+    if source_profile is not None and data.get('source_profile')!=source_profile:
+        raise ValueError('下料资料的来源轮廓编号与当前任务不一致')
     if resize is not None and data.get('resize')!=resize:raise ValueError('下料资料的缩放或孔径策略与当前任务不一致')
     expected={'下料.DXF','尺寸与工艺说明.txt'}|({'折弯参考.DXF'} if bend_count else set())
     if set(data.get('artifacts',{}))!=expected:raise ValueError('下料资料文件不完整')
@@ -104,10 +106,30 @@ def validate_delivery_receipt(receipt,part,source_sha256,*,bend_count,resize=Non
     audit=audit_cutting_dxf(folder/'下料.DXF',expected_size_mm=(data.get('cutting_audit') or {}).get('size_mm'))
     if audit['issues']:raise ValueError('下料资料切割路径复核未通过：'+str(audit['issues']))
     if data.get('source_profile') is not None:
+        if not isinstance(data.get('hole_check'),dict):raise ValueError('孔槽对照回执缺失')
         from sheet_export_frame import check_export_holes
         source=Path(data['source_path']).resolve(strict=True)
         if sha(source)!=source_sha256:raise ValueError('孔槽来源已变化')
         policy=data.get('resize') or resize_metadata()
         current=check_export_holes(source,folder/'下料.DXF',data['source_profile'],scale=policy['uniform_scale'],preserve_holes=policy['preserve_circle_holes'])
         if json.dumps(current,sort_keys=True,allow_nan=False)!=json.dumps(data.get('hole_check'),sort_keys=True,allow_nan=False) or current['status']=='mismatch':raise ValueError('孔槽对照回执失效')
+        if 'hole_check_status' in receipt and receipt.get('hole_check_status')!=current['status']:
+            raise ValueError('下料资料孔槽状态与清单不一致')
+    else:
+        if data.get('hole_check') is not None:raise ValueError('孔槽对照回执与来源轮廓不一致')
+        if receipt.get('hole_check_status')=='matched':raise ValueError('旧版或无孔槽证据的回执不能标记为孔槽已核对')
     return str(folder)
+
+
+def inspect_delivery_manifest(part):
+    """Read verified manifest hole-check status and scope without trusting event strings."""
+    manifest=delivery_directory(part)/'manifest.json'
+    data=json.loads(manifest.read_text(encoding='utf-8'))
+    if data.get('source_profile') is None or not isinstance(data.get('hole_check'),dict):
+        return {'hole_check_status':'legacy_unverified','hole_check_reason':None,
+            'verification_scope':data.get('verification_scope','native_flat_extent_units_entity_types_only'),
+            'source_profile':data.get('source_profile')}
+    hc=data['hole_check']
+    return {'hole_check_status':hc.get('status','not_recorded'),'hole_check_reason':hc.get('reason'),
+        'verification_scope':data.get('verification_scope','native_flat_extent_units_entity_types_only'),
+        'source_profile':data.get('source_profile')}

@@ -183,16 +183,36 @@ class PillButton(_tk.Button):
 apply_theme(initial_theme())
 
 
+def _describe_hole_check(status,reason=None):
+    if status=='matched':return '\n孔槽已在外轮廓唯一方向下核对。'
+    if status=='legacy_unverified':return '\n旧版或无轮廓孔槽证据，仅核对基本下料尺寸与闭合检查（较低验证范围）。'
+    if status=='frame_review_required':
+        if reason=='outer_frame_ambiguous':return '\n对称外轮廓存在多个方向，孔槽位置与方向仍待人工确认。'
+        if reason=='curved_outer_unsupported':return '\n含曲边或复杂外轮廓，孔槽位置与方向仍待人工确认。'
+        return '\n外轮廓方向或形状仍待人工确认，孔槽未自动通过。'
+    if status in {'unsupported_hole_type','review_required'}:return '\n存在未支持孔型或需复核特征，孔槽仍待人工确认。'
+    return '\n孔槽状态：'+str(status)+'（仍待确认）。'
+
+
 def explain_task_result(row):
     """Summarize failures without turning an incomplete result into a pass."""
     status=row.get('status','review_required')
     title=STATUS_LABELS.get(status,status)+' · '+str(row.get('name',row.get('kind','任务')))
-    if row.get('batch_delivery_verified') is True:
-        return title+'\n逐件下料资料已核对：'+str(row.get('batch_delivery_verified_parts',0))+' 件。\n孔槽方向或形状仍待确认：'+str(row.get('hole_checks_pending',0))+' 件。\n结果目录：'+str(row.get('output_dir',''))+'\n每件包含下料DXF、适用的折弯参考及尺寸/工艺说明；仍需工程验收。'
+    if 'batch_delivery_verified' in row:
+        selected=row.get('batch_selected_parts',row.get('batch_delivery_verified_parts',0))
+        models_ok=row.get('batch_models_completed',row.get('batch_delivery_verified_parts',0))
+        docs_ok=row.get('batch_delivery_verified_parts',0)
+        hole_ok=row.get('hole_checks_matched',0)
+        hole_pending=row.get('hole_checks_pending',0)
+        failed_total=row.get('batch_models_failed',0)+row.get('batch_delivery_incomplete_parts',0)
+        not_run_total=max(row.get('batch_models_not_run',0),row.get('batch_delivery_not_run_parts',0))
+        return (title+'\n模型完成：'+str(models_ok)+'/'+str(selected)+' 件；资料完整：'+str(docs_ok)+' 件。'
+                +'\n孔槽匹配：'+str(hole_ok)+' 件；待确认：'+str(hole_pending)+' 件；失败：'+str(failed_total)+' 件；未运行：'+str(not_run_total)+' 件。'
+                +'\n结果目录：'+str(row.get('output_dir',''))+'\n每件包含下料DXF、适用的折弯参考及尺寸/工艺说明；仍需工程验收。')
     if row.get('kind')=='plate_variant' and status=='reopen_geometry_verified':
         return title+'\n已核对保存重开、原生方程和实际孔位。\n结果目录：'+str(row.get('output_dir',''))+'\n目录含模型、下料DXF及尺寸说明；仍需工程验收。'
     if status=='reopen_sheet_parameters_verified':
-        bundle=('\n下料资料目录：'+str(row.get('output_dir',''))+'\n已导出下料DXF、适用的折弯参考和工艺说明。'+('\n孔槽已在外轮廓唯一方向下核对。' if row.get('hole_check_status')=='matched' else '\n孔槽方向或形状仍待确认。')) if row.get('sheet_delivery_verified') is True else ''
+        bundle=('\n下料资料目录：'+str(row.get('output_dir',''))+'\n已导出下料DXF、适用的折弯参考和工艺说明。'+_describe_hole_check(row.get('hole_check_status','not_recorded'),row.get('hole_check_reason'))) if row.get('sheet_delivery_verified') is True else ''
         return title+'\n已核对保存重开、板厚及适用的折弯半径、角度、位置和扣除参数。\n输出文件：'+str((row.get('artifact') or {}).get('path',''))+bundle+'\n完整尺寸链、孔槽及机械验收仍待核对，未批准生产。'
     if status=='analyzed':
         analysis=next((event for event in row.get('events',[]) if isinstance(event,dict) and event.get('event')=='analysis'),None)

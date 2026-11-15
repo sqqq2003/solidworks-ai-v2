@@ -433,11 +433,9 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
                   'elapsed_seconds':round(time.monotonic()-started,3)}
         if status=='reopen_sheet_parameters_verified':result['native_parameters_verified']=True
         if job.get('action')=='batch' and job.get('sheet_delivery') and status!='failed':
-            from batch_sheet_delivery import validate_batch_delivery_event
-            verified=validate_batch_delivery_event(done,job)
-            result.update(output_dir=str(Path(job['output_dir']).resolve()),batch_delivery_verified_parts=len(verified),
-                batch_delivery_verified=len(verified)==len(job['selected_labels']))
-            result['hole_checks_pending']=sum((r.get('sheet_delivery') or {}).get('hole_check_status')!='matched' for r in done['deliveries'])
+            from batch_sheet_delivery import summarize_batch_delivery,validate_batch_delivery_event
+            validate_batch_delivery_event(done,job)
+            result.update(output_dir=str(Path(job['output_dir']).resolve()),**summarize_batch_delivery(done,job))
             if not result['batch_delivery_verified']:result['status']=status='review_required'
         if job.get('action') == 'generate' and job.get('kind') in MODES and status != 'failed':
             output = Path(job['output']).resolve()
@@ -447,11 +445,14 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
             result['cad_verified'] = status == 'reopen_geometry_verified'
             if job.get('sheet_delivery'):
                 if status!='reopen_sheet_parameters_verified':raise ValueError('下料资料缺少保存重开参数证据')
-                from sheet_desktop_delivery import validate_delivery_receipt,resize_metadata
+                from sheet_desktop_delivery import inspect_delivery_manifest,resize_metadata,validate_delivery_receipt
                 result['output_dir']=validate_delivery_receipt(done.get('sheet_delivery'),output,job['source_sha256'],bend_count=done.get('bend_count'),
-                    resize=resize_metadata(job.get('uniform_scale'),job.get('preserve_circle_holes',False)))
+                    resize=resize_metadata(job.get('uniform_scale'),job.get('preserve_circle_holes',False)),source_profile=job.get('profile'))
+                manifest_info=inspect_delivery_manifest(output)
                 result['sheet_delivery_verified']=True
-                result['hole_check_status']=(done.get('sheet_delivery') or {}).get('hole_check_status','not_recorded')
+                result['hole_check_status']=manifest_info['hole_check_status']
+                if manifest_info.get('hole_check_reason'):result['hole_check_reason']=manifest_info['hole_check_reason']
+                result['verification_scope']=manifest_info['verification_scope']
         if job.get('kind')=='plate_variant' and status!='failed':
             if (done.get('status')!='native_variant_verified' or done.get('production_approved') is not False or
                     done.get('request')!=job['plate_request'] or done.get('equations_persisted') is not True or

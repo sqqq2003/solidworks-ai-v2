@@ -50,7 +50,8 @@ def export_batch_deliveries(results,selected,analysis,args,verify):
             receipt=export_sheet_delivery(item.path,source=analysis.path,source_sha256=source_hash,
                 expected_size_mm=[x1-x0,y1-y0],thickness_mm=thickness,bend_count=item.bend_count,
                 selection=selection,reopen=reopened,source_profile=item.job.profile_index+1)
-            validate_delivery_receipt(receipt,item.path,source_hash,bend_count=item.bend_count)
+            validate_delivery_receipt(receipt,item.path,source_hash,bend_count=item.bend_count,
+                source_profile=item.job.profile_index+1)
             records.append(dict(row,status='exported_pending_engineering_review',reopen=reopened,sheet_delivery=receipt))
         except Exception as error:
             journal.exception('batch_sheet_delivery_failed',error,label=item.job.label,model=str(item.path))
@@ -60,20 +61,63 @@ def export_batch_deliveries(results,selected,analysis,args,verify):
 
 
 def validate_batch_delivery_event(done,job):
-    from sheet_desktop_delivery import validate_delivery_receipt,sha
+    from sheet_desktop_delivery import resize_metadata,validate_delivery_receipt,sha
     if sha(job['source'])!=job['source_sha256']:raise ValueError('批量下料来源已变化')
     rows=done.get('deliveries');labels=job['selected_labels'];folder=Path(job['output_dir']).resolve()
     if (not isinstance(rows,list) or len(rows)!=len(labels) or
             len({r.get('label') for r in rows if isinstance(r,dict)})!=len(labels) or
             {r.get('label') for r in rows if isinstance(r,dict)}!=set(labels)):
         raise ValueError('批量下料资料回执与选择清单不符')
+    policy=resize_metadata(job.get('uniform_scale'),job.get('preserve_circle_holes',False))
     verified=[]
     for row in rows:
-        if row.get('status')!='exported_pending_engineering_review':continue
+        row_status=row.get('status')
+        if row_status not in {'exported_pending_engineering_review','incomplete','not_run'}:
+            raise ValueError('批量下料资料状态无效：'+str(row_status))
+        if row_status!='exported_pending_engineering_review':continue
+        profile=row.get('profile')
+        if type(profile) is not int or profile<1:raise ValueError('批量下料缺少有效来源轮廓编号')
         part=Path(row['path']).resolve(strict=True)
         if part.parent!=folder or part.suffix.casefold()!='.sldprt' or Path(row['path']).is_symlink():
             raise ValueError('批量下料模型不在本次输出目录')
         if (row.get('reopen') or {}).get('sheet_parameters_verified') is not True:raise ValueError('批量下料缺少重开参数核对')
-        validate_delivery_receipt(row.get('sheet_delivery'),part,job['source_sha256'],bend_count=row.get('bend_count'))
+        validate_delivery_receipt(row.get('sheet_delivery'),part,job['source_sha256'],
+            bend_count=row.get('bend_count'),resize=policy,source_profile=profile)
         verified.append(str(part))
     return verified
+
+
+def summarize_batch_delivery(done,job):
+    """Compute verified batch counts from manifest evidence rather than CLI event strings."""
+    from sheet_desktop_delivery import inspect_delivery_manifest
+    rows=done.get('deliveries') or []
+    labels=job.get('selected_labels') or []
+    models_completed=done.get('ok',0) if type(done.get('ok')) is int else 0
+    models_failed=done.get('failed',0) if type(done.get('failed')) is int else 0
+    models_not_run=len(done.get('not_run') or [])
+    delivery_complete=0;delivery_incomplete=0;delivery_not_run=0
+    hole_matched=0;hole_pending=0;hole_details=[]
+    for row in rows:
+        st=row.get('status')
+        if st=='exported_pending_engineering_review':
+            delivery_complete+=1
+            info=inspect_delivery_manifest(Path(row['path']).resolve(strict=True))
+            hc_status=info['hole_check_status']
+            hole_details.append({'label':row.get('label'),'status':hc_status,'reason':info.get('hole_check_reason')})
+            if hc_status=='matched':hole_matched+=1
+            else:hole_pending+=1
+        elif st=='incomplete':delivery_incomplete+=1
+        else:delivery_not_run+=1
+    return {
+        'batch_selected_parts':len(labels),
+        'batch_models_completed':models_completed,
+        'batch_models_failed':models_failed,
+        'batch_models_not_run':models_not_run,
+        'batch_delivery_verified_parts':delivery_complete,
+        'batch_delivery_incomplete_parts':delivery_incomplete,
+        'batch_delivery_not_run_parts':delivery_not_run,
+        'batch_delivery_verified':delivery_complete==len(labels) and models_failed==0 and models_not_run==0,
+        'hole_checks_matched':hole_matched,
+        'hole_checks_pending':hole_pending,
+        'hole_check_details':hole_details,
+    }
