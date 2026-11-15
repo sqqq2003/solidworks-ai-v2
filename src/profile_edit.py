@@ -409,20 +409,49 @@ def _hole_safe_inside(hole: Primitive, outer: Primitive) -> bool:
 
 
 def _holes_overlap(a: Primitive, b: Primitive) -> bool:
-    """两个保持尺寸的孔是否重叠（包围盒 + 中心距粗判）。"""
+    """圆孔/长圆孔用胶囊中心线最短距离；其他孔型保守判定。"""
+    def capsule(hole):
+        if hole.kind.upper() == 'CIRCLE' and hole.circle_center is not None and hole.circle_radius is not None:
+            return hole.circle_center, hole.circle_center, hole.circle_radius
+        if _looks_like_obround(hole):
+            arcs = [s for s in hole.curve_segments if s.center is not None]
+            return arcs[0].center, arcs[1].center, math.dist(arcs[0].start, arcs[0].center)
+        return None
+
+    first, second = capsule(a), capsule(b)
+    if first is not None and second is not None:
+        a0, a1, ar = first
+        b0, b1, br = second
+        # Closed holes touching at a point are not independent cutouts.
+        return _segment_distance(a0, a1, b0, b1) <= ar + br + 1e-6
     a_min_x, a_min_y, a_max_x, a_max_y = primitive_bounds(a)
     b_min_x, b_min_y, b_max_x, b_max_y = primitive_bounds(b)
     if a_max_x < b_min_x or b_max_x < a_min_x or a_max_y < b_min_y or b_max_y < a_min_y:
         return False
-    ac = _hole_reference_point(a)
-    bc = _hole_reference_point(b)
-    if ac is None or bc is None:
-        # 无法精确判定时，包围盒相交即视为可能重叠，保守阻断。
-        return True
-    dist = math.dist(ac, bc)
-    a_radius = max(a_max_x - a_min_x, a_max_y - a_min_y) / 2.0
-    b_radius = max(b_max_x - b_min_x, b_max_y - b_min_y) / 2.0
-    return dist <= a_radius + b_radius
+    return True
+
+
+def _segment_distance(a0, a1, b0, b1) -> float:
+    """二维闭线段距离；圆孔的退化线段也使用同一路径。"""
+    def point_distance(p, start, end):
+        dx, dy = end[0]-start[0], end[1]-start[1]
+        square = dx*dx + dy*dy
+        if square <= 1e-24:
+            return math.dist(p, start)
+        t = max(0.0, min(1.0, ((p[0]-start[0])*dx + (p[1]-start[1])*dy)/square))
+        return math.dist(p, (start[0]+t*dx, start[1]+t*dy))
+    def cross(u, v):
+        return u[0]*v[1] - u[1]*v[0]
+    av = (a1[0]-a0[0], a1[1]-a0[1])
+    bv = (b1[0]-b0[0], b1[1]-b0[1])
+    delta = (b0[0]-a0[0], b0[1]-a0[1])
+    denominator = cross(av, bv)
+    if denominator != 0:
+        t, u = cross(delta, bv)/denominator, cross(delta, av)/denominator
+        if 0 <= t <= 1 and 0 <= u <= 1:
+            return 0.0
+    return min(point_distance(a0,b0,b1), point_distance(a1,b0,b1),
+               point_distance(b0,a0,a1), point_distance(b1,a0,a1))
 
 
 def _primitive_inside_outer(

@@ -13,18 +13,27 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/'src')]
 
 
-def flat_fixture(path,*,factor=1,circle_diameter=4,circles_only=False,obround=False,keep_slot=False):
+def flat_fixture(path,*,factor=1,circle_diameter=4,circles_only=False,obround=False,keep_slot=False,parallel_obrounds=False):
     import ezdxf
     doc=ezdxf.new();doc.units=4;s=doc.modelspace()
     s.add_lwpolyline([(x*factor,y*factor) for x,y in [(0,0),(80,0),(80,50),(0,50)]],close=True)
-    for x,y in [(10,10),(70,10),(10,40),(70,40)]:s.add_circle((x*factor,y*factor),circle_diameter/2)
-    if obround:
+    if parallel_obrounds:
+        size=1 if keep_slot else factor
+        for x,y in [(30,30),(40,20)]:
+            def p(dx,dy):
+                return (x*factor+(dx-dy)*size/math.sqrt(2),y*factor+(dx+dy)*size/math.sqrt(2))
+            left,right=p(-5,0),p(5,0)
+            s.add_line(p(-5,-3),p(5,-3));s.add_line(p(5,3),p(-5,3))
+            s.add_arc(left,3*size,135,315);s.add_arc(right,3*size,315,135)
+    else:
+        for x,y in [(10,10),(70,10),(10,40),(70,40)]:s.add_circle((x*factor,y*factor),circle_diameter/2)
+    if obround and not parallel_obrounds:
         cx,cy=40*factor,25*factor
         size=1 if keep_slot else factor
         left,right=cx-5*size,cx+5*size;r=3*size
         s.add_line((left,cy-r),(right,cy-r));s.add_line((right,cy+r),(left,cy+r))
         s.add_arc((left,cy),r,90,270);s.add_arc((right,cy),r,270,90)
-    elif not circles_only:s.add_lwpolyline([(x*factor,y*factor) for x,y in [(32,22),(48,22),(48,28),(32,28)]],close=True)
+    elif not circles_only and not parallel_obrounds:s.add_lwpolyline([(x*factor,y*factor) for x,y in [(32,22),(48,22),(48,28),(32,28)]],close=True)
     doc.saveas(path)
 
 
@@ -35,6 +44,7 @@ def main(argv=None):
     parser.add_argument('--preserve-circle-holes',action='store_true')
     parser.add_argument('--circles-only',action='store_true',help='omit rectangular slot to exercise supported hole-preservation route')
     parser.add_argument('--obround',action='store_true',help='use a literal 16 by 6 mm obround slot')
+    parser.add_argument('--parallel-obrounds',action='store_true',help='two separated diagonal slots whose bounding boxes overlap after shrinking')
     args=parser.parse_args(argv)
     if os.name!='nt':raise RuntimeError('Windows desktop and installed SolidWorks required')
     if not args.sw_exe.is_file():raise ValueError('installed SolidWorks executable required')
@@ -50,13 +60,13 @@ def main(argv=None):
     import project_workbench
     from work.native_factory_bend_trial import cutting_signature
     args.out=args.out.resolve();args.out.mkdir(parents=True,exist_ok=False)
-    source=args.out/'synthetic-flat-holes.dxf';flat_fixture(source,circles_only=args.circles_only,obround=args.obround)
+    source=args.out/'synthetic-flat-holes.dxf';flat_fixture(source,circles_only=args.circles_only,obround=args.obround,parallel_obrounds=args.parallel_obrounds)
     factor=args.scale if args.scale is not None else 1
     diameter=4 if args.preserve_circle_holes else 4*factor
-    expected=args.out/'expected-cutting.dxf';flat_fixture(expected,factor=factor,circle_diameter=diameter,circles_only=args.circles_only,obround=args.obround,keep_slot=args.preserve_circle_holes)
+    expected=args.out/'expected-cutting.dxf';flat_fixture(expected,factor=factor,circle_diameter=diameter,circles_only=args.circles_only,obround=args.obround,keep_slot=args.preserve_circle_holes,parallel_obrounds=args.parallel_obrounds)
     before=hashlib.sha256(source.read_bytes()).hexdigest();(args.out/'生成结果').mkdir()
     root=tk.Tk();view=Workbench(root);root.geometry('1240x840+20+20')
-    report={'scope':'synthetic_flat_actual_desktop_queue_native_export','production_approved':False};captured={}
+    report={'scope':'synthetic_flat_actual_desktop_queue_native_export','production_approved':False,'screenshot_errors':[]};captured={}
     original_write=project_workbench.write_report
     def record(result,folder):
         path=original_write(result,folder);captured.update(result)
@@ -64,7 +74,10 @@ def main(argv=None):
     def capture(name):
         from PIL import ImageGrab
         root.lift();root.update();time.sleep(.15)
-        ImageGrab.grab(window=ctypes.windll.user32.GetAncestor(root.winfo_id(),2)).save(args.out/name)
+        try:
+            ImageGrab.grab(window=ctypes.windll.user32.GetAncestor(root.winfo_id(),2)).save(args.out/name)
+        except OSError as error:
+            report['screenshot_errors'].append({'file':name,'error':str(error)})
     try:
         with patch('project_workbench.write_report',side_effect=record):
             view.switch_mode('sheet')
@@ -100,7 +113,7 @@ def main(argv=None):
             report.update(status='passed',source_unchanged=True,
                 queue_states=states,reopen=done['reopen'],artifact=result['artifact'],output_dir=result['output_dir'],
                 native_parameters_verified=True,sheet_delivery_verified=True,cad_verified=False,cutting_geometry_matches_expected=True,
-                expected_size_mm=[80*factor,50*factor],expected_hole_diameter_mm=diameter,resize=manifest['resize'])
+                expected_size_mm=[80*factor,50*factor],expected_hole_diameter_mm=None if args.parallel_obrounds else diameter,resize=manifest['resize'])
     except Exception as error:report.update(status='failed',error=str(error))
     finally:
         (args.out/'ui-flow-results.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
