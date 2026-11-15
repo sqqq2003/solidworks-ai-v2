@@ -485,6 +485,7 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         parts=[
             {
                 "label": item.job.label,
+                "profile": item.job.profile_index+1,
                 "path": str(item.path) if item.path else None,
                 "status": item.status,
                 "bend_count": item.bend_count,

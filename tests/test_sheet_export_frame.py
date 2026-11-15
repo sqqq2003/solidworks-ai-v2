@@ -135,27 +135,9 @@ class ReceiptConsistencyTests(unittest.TestCase):
     def test_batch_summary_separates_matched_and_pending_from_manifest(self):
         from batch_sheet_delivery import summarize_batch_delivery,validate_batch_delivery_event
         from ui.desktop import explain_task_result
-        # Part 1: asymmetric (matched)
-        p1=self.root/'p1.SLDPRT';p1.write_bytes(b'p1')
-        with patch('solidworks_generator.export_flat_pattern_dxf',side_effect=lambda p,t,**kw:t.write_bytes(self.cut.read_bytes())):
-            r1=export_sheet_delivery(p1,source=self.source,source_sha256=sha(self.source),expected_size_mm=[80,40],
-                thickness_mm=3,bend_count=0,selection=None,reopen={'sheet_parameters_verified':True},source_profile=self.profile)
-        # Part 2: symmetric rectangle (frame_review_required)
-        src2=self.root/'src2.dxf';cut2=self.root/'cut2.dxf'
-        draw(src2);draw(cut2,mirror=True)
-        p2=self.root/'p2.SLDPRT';p2.write_bytes(b'p2')
-        with patch('solidworks_generator.export_flat_pattern_dxf',side_effect=lambda p,t,**kw:t.write_bytes(cut2.read_bytes())):
-            r2=export_sheet_delivery(p2,source=src2,source_sha256=sha(src2),expected_size_mm=[80,40],
-                thickness_mm=3,bend_count=0,selection=None,reopen={'sheet_parameters_verified':True},source_profile=1)
-        # Even if only checking p1 + p2 under same source hash in job:
-        done={'ok':2,'failed':0,'not_run':[],'deliveries':[
-            {'label':'A','profile':self.profile,'path':str(p1),'bend_count':0,'status':'exported_pending_engineering_review',
-             'reopen':{'sheet_parameters_verified':True},'sheet_delivery':r1},
-            {'label':'B','profile':1,'path':str(p2),'bend_count':0,'status':'exported_pending_engineering_review',
-             'reopen':{'sheet_parameters_verified':True},'sheet_delivery':r2},
-        ]}
-        # Use p1's source for both in validate_batch_delivery_event? p2 was exported from src2, so test summarize_batch_delivery directly:
-        summary=summarize_batch_delivery(done,{'selected_labels':['A','B']})
+        from test_batch_delivery_identity import receipt_fixture
+        job,done=receipt_fixture(self.root)
+        summary=summarize_batch_delivery(done,job)
         self.assertEqual(summary['batch_models_completed'],2)
         self.assertEqual(summary['batch_delivery_verified_parts'],2)
         self.assertEqual(summary['hole_checks_matched'],1)

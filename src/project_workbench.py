@@ -28,6 +28,9 @@ def confirm_job(job):
     """Bind review to input bytes and every generation option; return a copy."""
     job = dict(job)
     job['source_sha256'] = hashlib.sha256(Path(job['source']).read_bytes()).hexdigest()
+    if job.get('kind')=='sheet' and job.get('action')=='batch' and job.get('sheet_delivery'):
+        from batch_sheet_delivery import selected_profile_map
+        job['selected_profiles']=selected_profile_map(job)
     job['confirmed'] = True
     job['confirmation_digest'] = confirmation_digest(job)
     return job
@@ -276,6 +279,8 @@ def build_command(job: dict, *, root=ROOT):
         if job.get('sheet_delivery'):
             if job['sheet_delivery'] is not True or not job.get('selected_labels'):
                 raise ValueError('批量下料资料需要明确选择清单')
+            from batch_sheet_delivery import selected_profile_map
+            selected_profile_map(job,require_binding=True)
             cmd.extend(['--sheet-delivery','--verify-reopen'])
         return cmd
     if action == 'analyze':
@@ -433,8 +438,7 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
                   'elapsed_seconds':round(time.monotonic()-started,3)}
         if status=='reopen_sheet_parameters_verified':result['native_parameters_verified']=True
         if job.get('action')=='batch' and job.get('sheet_delivery') and status!='failed':
-            from batch_sheet_delivery import summarize_batch_delivery,validate_batch_delivery_event
-            validate_batch_delivery_event(done,job)
+            from batch_sheet_delivery import summarize_batch_delivery
             result.update(output_dir=str(Path(job['output_dir']).resolve()),**summarize_batch_delivery(done,job))
             if not result['batch_delivery_verified']:result['status']=status='review_required'
         if job.get('action') == 'generate' and job.get('kind') in MODES and status != 'failed':

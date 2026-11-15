@@ -41,6 +41,10 @@ class BatchDeliveryTests(unittest.TestCase):
             return export_batch_deliveries(self.items,self.jobs,self.analysis,self.args,
                 verify or (lambda *a,**kw:{'sheet_parameters_verified':True}))
 
+    def event(self,rows):
+        return {'deliveries':rows,'ok':len(self.items),'failed':0,'not_run':[],
+            'parts':[{'label':i.job.label,'profile':i.job.profile_index+1,'path':str(i.path),'status':'passed'} for i in self.items]}
+
     def test_each_part_reopens_with_own_thickness_and_receipt(self):
         self.jobs=[replace(j,thickness_mm=t) for j,t in zip(self.jobs,(2,4))]
         for item,job in zip(self.items,self.jobs):item.job=job
@@ -49,14 +53,14 @@ class BatchDeliveryTests(unittest.TestCase):
             verified.append((kw['thickness_mm'],kw['allowance'].bend_deduction_mm));return {'sheet_parameters_verified':True}
         rows=self.run_export(reopen)
         self.assertEqual(verified,[(2,3.3),(4,6.8)])
-        self.assertEqual(len(validate_batch_delivery_event({'deliveries':rows},self.job)),2)
+        self.assertEqual(len(validate_batch_delivery_event(self.event(rows),self.job)),2)
         self.assertEqual(len(self.calls),4)
         for row,bd in zip(rows,(3.3,6.8)):
             folder=Path(row['sheet_delivery']['directory'])
             self.assertIn(f'BD：{bd:g}',(folder/'尺寸与工艺说明.txt').read_text(encoding='utf-8-sig'))
             self.assertEqual(sha(row['path']),sha(self.items[rows.index(row)].path))
         (Path(rows[0]['sheet_delivery']['directory'])/'下料.DXF').write_bytes(b'changed')
-        with self.assertRaises(ValueError):validate_batch_delivery_event({'deliveries':rows},self.job)
+        with self.assertRaises(ValueError):validate_batch_delivery_event(self.event(rows),self.job)
 
     def test_flat_has_no_deduction_or_fake_reference(self):
         self.jobs=[replace(self.jobs[0],bend_indices=(),thickness_mm=5)]
@@ -93,8 +97,8 @@ class BatchDeliveryTests(unittest.TestCase):
         self.assertEqual([r['status'] for r in rows],['incomplete','exported_pending_engineering_review'])
         self.assertTrue((delivery_directory(self.items[0].path)/'failure.json').exists())
         self.assertFalse((delivery_directory(self.items[0].path)/'manifest.json').exists())
-        self.assertEqual(len(validate_batch_delivery_event({'deliveries':rows},self.job)),1)
-        with self.assertRaises(ValueError):validate_batch_delivery_event({'deliveries':rows[:1]},self.job)
+        self.assertEqual(len(validate_batch_delivery_event(self.event(rows),self.job)),1)
+        with self.assertRaises(ValueError):validate_batch_delivery_event(self.event(rows[:1]),self.job)
 
     def test_command_confirmation_and_cli_preflight_require_explicit_selection(self):
         from project_workbench import confirm_job,build_command
