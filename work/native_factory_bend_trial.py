@@ -34,14 +34,23 @@ def cutting_signature(path,*,source=False):
     bounds=bbox.extents(entities)
     corners=[(x,y) for x in (bounds.extmin.x,bounds.extmax.x) for y in (bounds.extmin.y,bounds.extmax.y)]
     def distances(p):return tuple(sorted(round(math.dist((p[0],p[1]),c),5) for c in corners))
-    lines=[];circles=[]
+    lines=[];circles=[];arcs=[]
     for entity in entities:
         if entity.dxftype()=='LINE':
             a,b=entity.dxf.start,entity.dxf.end
             lines.append((round(math.dist(a,b),5),*sorted((distances(a),distances(b)))))
         elif entity.dxftype()=='CIRCLE':circles.append((round(entity.dxf.radius,5),distances(entity.dxf.center)))
+        elif entity.dxftype()=='ARC':
+            sweep=(entity.dxf.end_angle-entity.dxf.start_angle)%360
+            mid=math.radians(entity.dxf.start_angle+sweep/2)
+            center=entity.dxf.center;r=entity.dxf.radius
+            midpoint=(center.x+r*math.cos(mid),center.y+r*math.sin(mid))
+            arcs.append((round(r,5),round(sweep,5),distances(center),
+                         *sorted((distances(entity.start_point),distances(entity.end_point))),distances(midpoint)))
         else:raise RuntimeError('fixture cutting geometry contains unsupported entity')
-    return {'line_edges':sorted(lines),'circles':sorted(circles)}
+    result={'line_edges':sorted(lines),'circles':sorted(circles)}
+    if arcs:result['arcs']=sorted(arcs)
+    return result
 
 
 def preview(part,path,binding,*,expected_bends=None,thickness=None):

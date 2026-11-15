@@ -13,12 +13,18 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT),str(ROOT/'src')]
 
 
-def flat_fixture(path,*,factor=1,circle_diameter=4,circles_only=False):
+def flat_fixture(path,*,factor=1,circle_diameter=4,circles_only=False,obround=False,keep_slot=False):
     import ezdxf
     doc=ezdxf.new();doc.units=4;s=doc.modelspace()
     s.add_lwpolyline([(x*factor,y*factor) for x,y in [(0,0),(80,0),(80,50),(0,50)]],close=True)
     for x,y in [(10,10),(70,10),(10,40),(70,40)]:s.add_circle((x*factor,y*factor),circle_diameter/2)
-    if not circles_only:s.add_lwpolyline([(x*factor,y*factor) for x,y in [(32,22),(48,22),(48,28),(32,28)]],close=True)
+    if obround:
+        cx,cy=40*factor,25*factor
+        size=1 if keep_slot else factor
+        left,right=cx-5*size,cx+5*size;r=3*size
+        s.add_line((left,cy-r),(right,cy-r));s.add_line((right,cy+r),(left,cy+r))
+        s.add_arc((left,cy),r,90,270);s.add_arc((right,cy),r,270,90)
+    elif not circles_only:s.add_lwpolyline([(x*factor,y*factor) for x,y in [(32,22),(48,22),(48,28),(32,28)]],close=True)
     doc.saveas(path)
 
 
@@ -28,6 +34,7 @@ def main(argv=None):
     parser.add_argument('--scale',type=float)
     parser.add_argument('--preserve-circle-holes',action='store_true')
     parser.add_argument('--circles-only',action='store_true',help='omit rectangular slot to exercise supported hole-preservation route')
+    parser.add_argument('--obround',action='store_true',help='use a literal 16 by 6 mm obround slot')
     args=parser.parse_args(argv)
     if os.name!='nt':raise RuntimeError('Windows desktop and installed SolidWorks required')
     if not args.sw_exe.is_file():raise ValueError('installed SolidWorks executable required')
@@ -43,10 +50,10 @@ def main(argv=None):
     import project_workbench
     from work.native_factory_bend_trial import cutting_signature
     args.out=args.out.resolve();args.out.mkdir(parents=True,exist_ok=False)
-    source=args.out/'synthetic-flat-holes.dxf';flat_fixture(source,circles_only=args.circles_only)
+    source=args.out/'synthetic-flat-holes.dxf';flat_fixture(source,circles_only=args.circles_only,obround=args.obround)
     factor=args.scale if args.scale is not None else 1
     diameter=4 if args.preserve_circle_holes else 4*factor
-    expected=args.out/'expected-cutting.dxf';flat_fixture(expected,factor=factor,circle_diameter=diameter,circles_only=args.circles_only)
+    expected=args.out/'expected-cutting.dxf';flat_fixture(expected,factor=factor,circle_diameter=diameter,circles_only=args.circles_only,obround=args.obround,keep_slot=args.preserve_circle_holes)
     before=hashlib.sha256(source.read_bytes()).hexdigest();(args.out/'生成结果').mkdir()
     root=tk.Tk();view=Workbench(root);root.geometry('1240x840+20+20')
     report={'scope':'synthetic_flat_actual_desktop_queue_native_export','production_approved':False};captured={}

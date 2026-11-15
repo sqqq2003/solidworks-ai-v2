@@ -304,21 +304,61 @@ def _hole_reference_point(primitive: Primitive) -> tuple[float, float] | None:
 
 
 def _looks_like_obround(primitive: Primitive) -> bool:
-    """长圆孔（槽）：闭合轮廓，由两条平行直边 + 两端半圆弧组成。
-
-    判定为「近似长圆孔」：闭合 LINE_LOOP，且既有直线段又有圆弧段，
-    且非整圆（整圆是 CIRCLE kind，已单独处理）。
-    """
+    """仅接受两条平行切线和两个等半径半圆组成的闭合长圆孔。"""
     if not primitive.closed or primitive.kind.upper() != "LINE_LOOP":
         return False
     if primitive.circle_center is not None:
         return False
     segments = primitive.curve_segments
-    if len(segments) < 3:
+    if len(segments) != 4:
         return False
-    has_line = any(seg.center is None for seg in segments)
-    has_arc = any(seg.center is not None for seg in segments)
-    return has_line and has_arc
+    lines = [seg for seg in segments if seg.center is None]
+    arcs = [seg for seg in segments if seg.center is not None]
+    if len(lines) != 2 or len(arcs) != 2:
+        return False
+    tol = 1e-5  # millimetres; do not infer manufacturing tolerances here.
+    radii = []
+    for arc in arcs:
+        r = math.dist(arc.start, arc.center)
+        if (not math.isfinite(r) or r <= tol or
+                not math.isclose(abs(arc.sweep_angle), math.pi, abs_tol=1e-7) or
+                abs(math.dist(arc.end, arc.center) - r) > tol or
+                math.dist(((arc.start[0]+arc.end[0])/2,
+                           (arc.start[1]+arc.end[1])/2), arc.center) > tol):
+            return False
+        radii.append(r)
+    if abs(radii[0] - radii[1]) > tol:
+        return False
+    for index, segment in enumerate(segments):
+        if math.dist(segment.end, segments[(index+1) % 4].start) > tol:
+            return False
+    def tangent(segment, point):
+        if segment.center is None:
+            return (segment.end[0]-segment.start[0], segment.end[1]-segment.start[1])
+        sign = 1 if segment.sweep_angle > 0 else -1
+        return (-(point[1]-segment.center[1])*sign,
+                (point[0]-segment.center[0])*sign)
+    for index, segment in enumerate(segments):
+        following = segments[(index+1) % 4]
+        outgoing = tangent(segment, segment.end)
+        incoming = tangent(following, following.start)
+        norm = math.hypot(*outgoing)*math.hypot(*incoming)
+        if norm <= tol*tol or sum(a*b for a,b in zip(outgoing,incoming))/norm < 1-1e-8:
+            return False
+    c1, c2 = arcs[0].center, arcs[1].center
+    axis = (c2[0]-c1[0], c2[1]-c1[1])
+    length = math.hypot(*axis)
+    if length <= tol or arcs[0].sweep_angle * arcs[1].sweep_angle <= 0:
+        return False
+    for line in lines:
+        vector = (line.end[0]-line.start[0], line.end[1]-line.start[1])
+        if (abs(math.hypot(*vector)-length) > tol or
+                abs(vector[0]*axis[1]-vector[1]*axis[0])/length > tol):
+            return False
+    # Arc endpoints must be perpendicular to the slot axis (tangent join).
+    return all(abs((arc.start[0]-arc.center[0])*axis[0] +
+                   (arc.start[1]-arc.center[1])*axis[1])/length <= tol
+               for arc in arcs)
 
 
 def _translate_primitive(
@@ -361,7 +401,8 @@ def _hole_safe_inside(hole: Primitive, outer: Primitive) -> bool:
             )
             for t in range(32)
         )
-    samples = hole.points
+    # Endpoints alone miss the bulging ends of an obround crossing the outline.
+    samples = densify_closed_profile(hole, segments_per_arc=128).points
     if len(samples) >= 2 and samples[0] == samples[-1]:
         samples = samples[:-1]
     return all(_point_in_profile(p, outer) for p in samples)
