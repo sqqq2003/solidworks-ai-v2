@@ -49,7 +49,7 @@ def export_batch_deliveries(results,selected,analysis,args,verify):
             x0,y0,x1,y1=primitive_bounds(analysis.profiles[item.job.profile_index])
             receipt=export_sheet_delivery(item.path,source=analysis.path,source_sha256=source_hash,
                 expected_size_mm=[x1-x0,y1-y0],thickness_mm=thickness,bend_count=item.bend_count,
-                selection=selection,reopen=reopened)
+                selection=selection,reopen=reopened,source_profile=item.job.profile_index+1)
             validate_delivery_receipt(receipt,item.path,source_hash,bend_count=item.bend_count)
             records.append(dict(row,status='exported_pending_engineering_review',reopen=reopened,sheet_delivery=receipt))
         except Exception as error:

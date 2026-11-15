@@ -324,7 +324,7 @@ def run_sheet(args: argparse.Namespace) -> int:
         x0,y0,x1,y1=primitive_bounds(analysis.profiles[profile_index])
         delivery=export_sheet_delivery(result.path,source=args.input,source_sha256=source_sha,
             expected_size_mm=[x1-x0,y1-y0],thickness_mm=args.thickness,bend_count=len(bends),
-            selection=delivery_selection,reopen=verification or {},resize=resize_metadata(scale,preserve_holes))
+            selection=delivery_selection,reopen=verification or {},resize=resize_metadata(scale,preserve_holes),source_profile=profile_index+1)
     emit(
         "done",
         kind="sheet",

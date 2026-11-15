@@ -32,7 +32,7 @@ def delivery_rule(thickness,radius,angle,*,flat_only=False,k_factor=None,deducti
     return selection
 
 
-def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness_mm,bend_count,selection,reopen,resize=None):
+def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness_mm,bend_count,selection,reopen,resize=None,source_profile=None):
     from solidworks_generator import export_flat_pattern_dxf
     from sheet_cad_delivery import audit_cutting_dxf
     from shop_notes import write_shop_notes
@@ -50,6 +50,11 @@ def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness
         cutting=folder/'下料.DXF';export_flat_pattern_dxf(part,cutting,purpose='cutting')
         audit=audit_cutting_dxf(cutting,expected_size_mm=expected_size_mm)
         if audit['issues'] or not audit['numeric_scale_verified']:raise ValueError('下料DXF单位/外形/实体检查未通过：'+str(audit['issues']))
+        hole_check=None
+        if source_profile is not None:
+            from sheet_export_frame import check_export_holes
+            hole_check=check_export_holes(source,cutting,source_profile,scale=resize['uniform_scale'],preserve_holes=resize['preserve_circle_holes'])
+            if hole_check['status']=='mismatch':raise ValueError('下料轮廓或孔槽与来源不一致，不能交付下料资料')
         products=[cutting]
         if bend_count:
             reference=folder/'折弯参考.DXF';export_flat_pattern_dxf(part,reference,purpose='bend_reference');products.append(reference)
@@ -67,10 +72,12 @@ def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness
             'model_path':str(part),'model_sha256':before,'source_sha256':source_sha256,'bend_count':bend_count,
             'thickness_mm':thickness_mm,'factory_selection':selection,
             'resize':resize,
+            'source_path':str(source),'source_profile':source_profile,'hole_check':hole_check,
             'cutting_audit':audit,'verification_scope':'native_flat_extent_units_entity_types_only',
             'artifacts':{p.name:sha(p) for p in products}}
         write('manifest.json',manifest)
-        return {'directory':str(folder),'manifest_sha256':sha(folder/'manifest.json')}
+        return {'directory':str(folder),'manifest_sha256':sha(folder/'manifest.json'),
+            'hole_check_status':(hole_check or {}).get('status','not_requested')}
     except Exception as error:
         write('failure.json',{'status':'incomplete','error':str(error),'model_preserved':True,'production_approved':False})
         raise
@@ -96,4 +103,11 @@ def validate_delivery_receipt(receipt,part,source_sha256,*,bend_count,resize=Non
     from sheet_cad_delivery import audit_cutting_dxf
     audit=audit_cutting_dxf(folder/'下料.DXF',expected_size_mm=(data.get('cutting_audit') or {}).get('size_mm'))
     if audit['issues']:raise ValueError('下料资料切割路径复核未通过：'+str(audit['issues']))
+    if data.get('source_profile') is not None:
+        from sheet_export_frame import check_export_holes
+        source=Path(data['source_path']).resolve(strict=True)
+        if sha(source)!=source_sha256:raise ValueError('孔槽来源已变化')
+        policy=data.get('resize') or resize_metadata()
+        current=check_export_holes(source,folder/'下料.DXF',data['source_profile'],scale=policy['uniform_scale'],preserve_holes=policy['preserve_circle_holes'])
+        if json.dumps(current,sort_keys=True,allow_nan=False)!=json.dumps(data.get('hole_check'),sort_keys=True,allow_nan=False) or current['status']=='mismatch':raise ValueError('孔槽对照回执失效')
     return str(folder)

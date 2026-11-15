@@ -437,6 +437,7 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
             verified=validate_batch_delivery_event(done,job)
             result.update(output_dir=str(Path(job['output_dir']).resolve()),batch_delivery_verified_parts=len(verified),
                 batch_delivery_verified=len(verified)==len(job['selected_labels']))
+            result['hole_checks_pending']=sum((r.get('sheet_delivery') or {}).get('hole_check_status')!='matched' for r in done['deliveries'])
             if not result['batch_delivery_verified']:result['status']=status='review_required'
         if job.get('action') == 'generate' and job.get('kind') in MODES and status != 'failed':
             output = Path(job['output']).resolve()
@@ -450,6 +451,7 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
                 result['output_dir']=validate_delivery_receipt(done.get('sheet_delivery'),output,job['source_sha256'],bend_count=done.get('bend_count'),
                     resize=resize_metadata(job.get('uniform_scale'),job.get('preserve_circle_holes',False)))
                 result['sheet_delivery_verified']=True
+                result['hole_check_status']=(done.get('sheet_delivery') or {}).get('hole_check_status','not_recorded')
         if job.get('kind')=='plate_variant' and status!='failed':
             if (done.get('status')!='native_variant_verified' or done.get('production_approved') is not False or
                     done.get('request')!=job['plate_request'] or done.get('equations_persisted') is not True or

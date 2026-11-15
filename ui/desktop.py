@@ -188,11 +188,11 @@ def explain_task_result(row):
     status=row.get('status','review_required')
     title=STATUS_LABELS.get(status,status)+' · '+str(row.get('name',row.get('kind','任务')))
     if row.get('batch_delivery_verified') is True:
-        return title+'\n逐件下料资料已核对：'+str(row.get('batch_delivery_verified_parts',0))+' 件。\n结果目录：'+str(row.get('output_dir',''))+'\n每件包含下料DXF、适用的折弯参考及尺寸/工艺说明；仍需工程验收。'
+        return title+'\n逐件下料资料已核对：'+str(row.get('batch_delivery_verified_parts',0))+' 件。\n孔槽方向或形状仍待确认：'+str(row.get('hole_checks_pending',0))+' 件。\n结果目录：'+str(row.get('output_dir',''))+'\n每件包含下料DXF、适用的折弯参考及尺寸/工艺说明；仍需工程验收。'
     if row.get('kind')=='plate_variant' and status=='reopen_geometry_verified':
         return title+'\n已核对保存重开、原生方程和实际孔位。\n结果目录：'+str(row.get('output_dir',''))+'\n目录含模型、下料DXF及尺寸说明；仍需工程验收。'
     if status=='reopen_sheet_parameters_verified':
-        bundle=('\n下料资料目录：'+str(row.get('output_dir',''))+'\n已导出下料DXF、适用的折弯参考和工艺说明。') if row.get('sheet_delivery_verified') is True else ''
+        bundle=('\n下料资料目录：'+str(row.get('output_dir',''))+'\n已导出下料DXF、适用的折弯参考和工艺说明。'+('\n孔槽已在外轮廓唯一方向下核对。' if row.get('hole_check_status')=='matched' else '\n孔槽方向或形状仍待确认。')) if row.get('sheet_delivery_verified') is True else ''
         return title+'\n已核对保存重开、板厚及适用的折弯半径、角度、位置和扣除参数。\n输出文件：'+str((row.get('artifact') or {}).get('path',''))+bundle+'\n完整尺寸链、孔槽及机械验收仍待核对，未批准生产。'
     if status=='analyzed':
         analysis=next((event for event in row.get('events',[]) if isinstance(event,dict) and event.get('event')=='analysis'),None)

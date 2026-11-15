@@ -1,0 +1,70 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import ezdxf
+from test_sheet_hole_compare import draw
+from sheet_export_frame import check_export_holes
+from sheet_desktop_delivery import export_sheet_delivery,sha,validate_delivery_receipt
+
+OUTER=[(0,0),(70,0),(80,10),(80,40),(50,40),(50,35),(40,35),(40,40),(0,40)]
+
+
+def asymmetric(path,mirror=False,**kwargs):
+    draw(path,mirror=mirror,**kwargs);d=ezdxf.readfile(path);m=d.modelspace();m.delete_entity(next(iter(m)))
+    m.add_lwpolyline([(80-x if mirror else x,y) for x,y in OUTER],close=True);d.saveas(path)
+
+
+class ExportFrameTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
+        self.source=self.root/'source.dxf';self.cut=self.root/'cut.dxf'
+        asymmetric(self.source);asymmetric(self.cut,mirror=True)
+        from cad_analyzer import analyze_cad_file
+        from profile_selection import outermost_containing_profile_index
+        a=analyze_cad_file(self.source);self.profile=next(i+1 for i in range(len(a.profiles)) if outermost_containing_profile_index(a.profiles,i)==i)
+
+    def check(self):return check_export_holes(self.source,self.cut,self.profile)
+
+    def test_asymmetric_outer_uniquely_binds_without_fitting_holes(self):
+        r=self.check();self.assertEqual(r['status'],'matched');self.assertEqual(r['axis_map'],'-xy')
+        self.assertFalse(r['native_api_transform_verified']);self.assertTrue(r['outer_frame_verified'])
+
+    def test_mirrored_holes_cannot_choose_another_frame(self):
+        # Keep the reflected outer, but put circles on the wrong side.
+        d=ezdxf.readfile(self.cut)
+        for e in d.modelspace().query('CIRCLE'):e.dxf.center=(80-e.dxf.center.x,e.dxf.center.y,0)
+        d.saveas(self.cut);r=self.check();self.assertEqual(r['axis_map'],'-xy');self.assertEqual(r['status'],'mismatch')
+
+    def test_missing_wrong_diameter_and_shifted_holes_fail(self):
+        for kw in ({'missing':True},{'diameter_error':.2},{'position_error':1}):
+            asymmetric(self.cut,mirror=True,**kw);self.assertEqual(self.check()['status'],'mismatch')
+
+    def test_symmetric_rectangle_stays_pending_even_with_asymmetric_holes(self):
+        draw(self.source);draw(self.cut,mirror=True);self.profile=1
+        r=self.check();self.assertEqual(r['status'],'frame_review_required');self.assertGreater(len(r['candidate_axis_maps']),1)
+        self.assertNotIn('hole_comparison',r)
+
+    def test_changed_outer_is_a_mismatch(self):
+        d=ezdxf.readfile(self.cut);m=d.modelspace();p=next(e for e in m.query('LWPOLYLINE') if len(e)>4)
+        coords=list(p.get_points('xy'));coords[4]=(coords[4][0]-1,coords[4][1]);p.set_points(coords,format='xy');d.saveas(self.cut)
+        self.assertEqual(self.check()['status'],'mismatch')
+
+    def test_delivery_publishes_check_and_revalidates_without_touching_files(self):
+        part=self.root/'test.SLDPRT';part.write_bytes(b'synthetic, not CAD evidence')
+        def exporter(part,target,**kw):target.write_bytes(self.cut.read_bytes())
+        with patch('solidworks_generator.export_flat_pattern_dxf',side_effect=exporter):
+            receipt=export_sheet_delivery(part,source=self.source,source_sha256=sha(self.source),expected_size_mm=[80,40],
+                thickness_mm=3,bend_count=0,selection=None,reopen={'sheet_parameters_verified':True},source_profile=self.profile)
+        self.assertEqual(receipt['hole_check_status'],'matched')
+        validate_delivery_receipt(receipt,part,sha(self.source),bend_count=0)
+
+    def test_delivery_preserves_model_and_refuses_manifest_on_hole_error(self):
+        asymmetric(self.cut,mirror=True,missing=True);part=self.root/'test.SLDPRT';part.write_bytes(b'keep model')
+        def exporter(part,target,**kw):target.write_bytes(self.cut.read_bytes())
+        with patch('solidworks_generator.export_flat_pattern_dxf',side_effect=exporter),self.assertRaises(ValueError):
+            export_sheet_delivery(part,source=self.source,source_sha256=sha(self.source),expected_size_mm=[80,40],
+                thickness_mm=3,bend_count=0,selection=None,reopen={'sheet_parameters_verified':True},source_profile=self.profile)
+        self.assertEqual(part.read_bytes(),b'keep model');folder=part.parent/(part.stem+'-下料资料')
+        self.assertTrue((folder/'failure.json').exists());self.assertFalse((folder/'manifest.json').exists())
