@@ -103,6 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--batch-label',dest='batch_labels',action='append',default=None,help='只导出指定零件编号，可重复；遗漏参数保留旧整图模式')
     parser.add_argument('--batch-source-sha256',help='批量选择所绑定的来源SHA256')
     parser.add_argument('--batch-factory-table-sha256',help='批量工艺确认所绑定的本厂扣除表SHA256')
+    parser.add_argument('--batch-line-review',dest='batch_line_reviews',action='append',help='逐件审核引用JSON，可重复；需要显式选择清单')
     parser.add_argument(
         "--verbose",
         action="store_true",
@@ -414,7 +415,9 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
 
     from batch_export import export_all_sheet_parts, discover_sheet_parts,selected_sheet_jobs
 
-    jobs = discover_sheet_parts(analysis)
+    from batch_line_reviews import cli_batch_reviews
+    reviews=cli_batch_reviews(args,analysis)
+    jobs = discover_sheet_parts(analysis,line_role_reviews=reviews)
     labels=getattr(args,'batch_labels',None)
     selected=selected_sheet_jobs(jobs,labels)
     emit(
@@ -443,6 +446,7 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         selected_labels=labels,
         jobs=jobs,
         expected_factory_table_sha256=expected_table,
+        line_role_reviews=reviews,
     )
 
     ok = sum(1 for item in results if item.ok)
@@ -478,6 +482,7 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
                 "bend_allowance_verified":item.bend_allowance_verified,
                 "bend_deduction_readback_mm":item.bend_deduction_readback_mm,
                 "process_parameters":item.process_parameters,
+                "line_role_review_sha256":item.job.line_role_review_sha256,
                 "native_hole_patterns":item.native_hole_patterns,
                 "hole_pattern_decisions":item.hole_pattern_decisions,
                 "error": item.error if not item.ok else "",
@@ -667,11 +672,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.flat_only and (args.mode!='sheet' or args.batch):
         emit('error',message='无折弯平板选项仅支持单个钣金轮廓；未执行 CAD。',cad_executed=False)
         return 2
-    if (args.batch_labels is not None or args.batch_source_sha256 is not None or args.batch_factory_table_sha256 is not None) and not args.batch:
+    if (args.batch_labels is not None or args.batch_source_sha256 is not None or args.batch_factory_table_sha256 is not None or args.batch_line_reviews is not None) and not args.batch:
         emit('error',message='零件选择清单仅适用于批量任务',cad_executed=False);return 2
     if args.batch and (args.mode != 'sheet' or args.plan_only or args.analyze_only):
         emit('error', message='--batch 仅用于钣金生成，不能与 --plan-only 或 --analyze-only 同用；未执行 CAD。')
         return 2
+    if args.batch_line_reviews is not None and not args.batch_labels:
+        emit('error',message='逐件审核需要明确的批量选择清单',cad_executed=False);return 2
     if args.batch and (args.uniform_scale is not None or args.preserve_circle_holes):
         emit('error',message='整图批量入口暂不支持缩放或保持孔径选项；请使用单件任务，未执行 CAD。',cad_executed=False)
         return 2
@@ -687,7 +694,9 @@ def main(argv: list[str] | None = None) -> int:
                 if Path(args.input).suffix.casefold()!='.dxf':raise ValueError('显式批量选择需要DXF工作副本')
                 from batch_export import discover_sheet_parts,selected_sheet_jobs
                 from batch_export import batch_process_plan,require_batch_process_ready
-                selected=selected_sheet_jobs(discover_sheet_parts(analyze_cad_file(args.input)),args.batch_labels)
+                from batch_line_reviews import cli_batch_reviews
+                analysis=analyze_cad_file(args.input)
+                selected=selected_sheet_jobs(discover_sheet_parts(analysis,line_role_reviews=cli_batch_reviews(args,analysis)),args.batch_labels)
                 require_batch_process_ready(batch_process_plan(selected,args.thickness,args.radius,args.angle,args.flip,batch_explicit_allowance(args)))
             if (args.uniform_scale is not None or args.preserve_circle_holes) and Path(args.input).suffix.casefold()=='.dxf':
                 scaled_sheet_analysis(analyze_cad_file(args.input),profile=args.profile,scale=args.uniform_scale,preserve_holes=args.preserve_circle_holes)

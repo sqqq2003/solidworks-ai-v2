@@ -229,10 +229,18 @@ def build_command(job: dict, *, root=ROOT):
         cmd.extend(['--line-role-review',str(review_path),'--line-role-review-sha256',expected])
     if job.get('flat_only') and (kind!='sheet' or action=='batch'):
         raise ValueError('flat-only applies to a single sheet contour')
+    if job.get('batch_line_reviews') is not None and (kind!='sheet' or action!='batch'):
+        raise ValueError('逐件审核清单仅用于钣金批量任务')
     if action == 'batch':
         # 一键批量导出：串行导出整张图的全部钣金外轮廓到新目录。
         if kind != 'sheet':
             raise ValueError('batch action only supports sheet kind')
+        if job.get('batch_line_reviews') is not None:
+            if not job.get('selected_labels'):raise ValueError('逐件审核需要明确的批量选择清单')
+            from batch_line_reviews import read_batch_review_bindings
+            read_batch_review_bindings(source,job['batch_line_reviews'])
+            for entry in job['batch_line_reviews']:
+                cmd.extend(['--batch-line-review',json.dumps(entry,ensure_ascii=False,separators=(',',':'))])
         if job.get('confirmed') is not True:
             raise ValueError('review identified geometry and parameters before native batch export')
         if (not job.get('source_sha256') or

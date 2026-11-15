@@ -242,6 +242,7 @@ class Workbench:
         self.confirmed=tk.BooleanVar();self.flip=tk.BooleanVar();self.inferred=tk.BooleanVar();self.preserve_circle_holes=tk.BooleanVar();self.flat_only=tk.BooleanVar()
         self.sheet_delivery=tk.BooleanVar(value=False)
         self.sheet_preview_events=queue.Queue();self.sheet_preview_token=0;self.sheet_preview_running=False
+        self.batch_line_review_binding=None
         self.native_open=False;self.advanced_open=False;self.detail_open=False
         self.report_text='';self.inputs=[];self.nav_buttons={};self.row_ids=[];self.parameter_entries={}
         self.running_rows=[];self.running_jobs=[];self.queue_running=False;self.last_request=None
@@ -1578,7 +1579,20 @@ class Workbench:
                 bar=self.tk.Frame(win,bg=WHITE);bar.pack(fill='x',padx=16,pady=8)
                 self.label(bar,'预检未放行生产；导出前会再次逐件确认。',color=MUTED).pack(side='left')
                 self.button(bar,'开始导出…',lambda:self.start_sheet_batch_export(source,win)).pack(side='right')
+                self.button(bar,'逐件线用途核对…',lambda:self.open_batch_line_review(source,win)).pack(side='right',padx=8)
         threading.Thread(target=inspect,daemon=True).start();win.after(150,poll_result)
+
+    def open_batch_line_review(self,source,parent=None):
+        from ui.batch_line_roles import BatchLineRoleWindow
+        binding=self.batch_line_review_binding
+        entries=binding['entries'] if binding and binding['source']==str(Path(source).resolve()) else []
+        def apply(data):
+            if self.state['busy']:return False
+            self.batch_line_review_binding=data;self.confirmed.set(False)
+            self.journal.record('batch_line_reviews_bound',**data)
+            self.add_message('批量逐件审核已绑定',Path(source).name+f" · {len(data['entries'])} 件；仍需选择导出件并核对工艺。")
+            return True
+        return BatchLineRoleWindow(parent or self.root,source,apply,entries)
 
     def start_sheet_batch_export(self, source, parent_win=None):
         """弹确认窗 → 构造批量导出任务 → 加入队列串行执行。"""
@@ -1596,7 +1610,11 @@ class Workbench:
         try:
             source_sha=hashlib.sha256(Path(source).read_bytes()).hexdigest()
             analysis=analyze_cad_file(source)
-            jobs=discover_sheet_parts(analysis)
+            binding=self.batch_line_review_binding
+            entries=binding['entries'] if binding and binding['source']==str(Path(source).resolve()) else []
+            from batch_line_reviews import load_batch_line_reviews
+            reviews=load_batch_line_reviews(analysis,entries)
+            jobs=discover_sheet_parts(analysis,line_role_reviews=reviews)
             real=[j for j in jobs if not j.text_frame]
         except Exception as exc:
             self.journal.exception('sheet_batch_export_analyze_failed',exc,source=source)
@@ -1628,6 +1646,8 @@ class Workbench:
             from batch_export import selected_sheet_jobs
             from batch_export import batch_process_plan,require_batch_process_ready
             selected=selected_sheet_jobs(jobs,options.selected_labels)
+            selected_profiles={job.profile_index+1 for job in selected}
+            selected_entries=[entry for entry in entries if entry['profile'] in selected_profiles]
             process_plan=batch_process_plan(selected,options.thickness_mm,options.radius_mm,options.angle_degrees)
             require_batch_process_ready(process_plan)
             table_hashes={row['factory_selection']['table_file_sha256'] for row in process_plan if row['factory_selection']}
@@ -1641,6 +1661,7 @@ class Workbench:
                 'angle':options.angle_degrees,
                 'selected_labels':list(options.selected_labels),
                 'factory_bend_table_sha256':next(iter(table_hashes),None),
+                **({'batch_line_reviews':selected_entries} if selected_entries else {}),
             })
             if job['source_sha256']!=source_sha:raise ValueError('图纸在确认期间发生变化，请重新预检')
             self.journal.record('sheet_batch_process_preview',parts=process_plan)

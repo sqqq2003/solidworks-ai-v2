@@ -336,6 +336,7 @@ def batch_process_plan(jobs,thickness_mm,radius_mm,angle_degrees,flip_direction=
             row={'label':job.label,'profile':job.profile_index+1,'status':'ready','thickness_mm':thickness,
                  'thickness_source':job.thickness_source or 'explicit_operator_default',
                  'bend_count':len(job.bend_indices),'bend_allowance':asdict(spec) if spec else None,
+                 'line_role_review_sha256':job.line_role_review_sha256,
                  'factory_selection':selection,'production_approved':False}
         except ValueError as error:
             row={'label':job.label,'profile':job.profile_index+1,'status':'pending_confirmation','error':str(error),'production_approved':False}
@@ -484,6 +485,7 @@ def _export_jobs(
             continue
         filename = format_sheet_part_name(sequence, job.quantity, part_thickness)
         process_parameters={'thickness_mm':part_thickness,'thickness_source':job.thickness_source or 'explicit_operator_default',
+                            'line_role_review_sha256':job.line_role_review_sha256,
                             'bend_allowance':asdict(effective_allowance) if effective_allowance else None,
                             'factory_selection':factory_selection,'production_approved':False}
         canonical = out_root / filename
