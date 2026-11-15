@@ -65,11 +65,16 @@ class DimensionPreviewUITests(unittest.TestCase):
         self.assertFalse(self.view.sheet_preview_running)
 
     def test_actual_button_displays_dimensions_without_approval_or_job(self):
+        self.view.toggle_settings();self.root.update()
         self.view.preserve_circle_holes.set(True);self.view.confirmed.set(True)
         self.view.sheet_preview_button.invoke();self.wait()
         self.assertIn('60 × 37.5',self.view.sheet_preview_status.get())
         self.assertIn('Φ10',self.view.sheet_preview_status.get())
         self.assertFalse(self.view.confirmed.get());self.assertFalse(self.view.state['jobs'])
+        self.root.update()
+        label_bottom=self.view.sheet_preview_label.winfo_rooty()+self.view.sheet_preview_label.winfo_height()
+        viewport_bottom=self.view.canvas.winfo_rooty()+self.view.canvas.winfo_height()
+        self.assertLessEqual(label_bottom,viewport_bottom)
         self.view.values['uniform_scale'].set('.8')
         self.assertNotIn('60 × 37.5',self.view.sheet_preview_status.get())
 
@@ -92,3 +97,20 @@ class DimensionPreviewUITests(unittest.TestCase):
         self.view.sheet_preview_events.put((token,result,None));self.view._poll_sheet_preview()
         self.assertIn('图纸已变化',self.view.sheet_preview_status.get())
         self.assertFalse(self.view.state['jobs'])
+
+    def test_preview_then_edit_requires_fresh_confirmation_and_source(self):
+        from project_workbench import build_command
+        root=Path(self.temp.name);exe=root/'SLDWORKS.exe';exe.touch()
+        self.view.values['sw_exe'].set(str(exe));self.view.values['output'].set(str(root/'new.SLDPRT'))
+        self.view.flat_only.set(True);self.view.action.set('原生生成')
+        self.view.preview_sheet_dimensions();self.wait()
+        self.view.confirmed.set(True);self.view.values['uniform_scale'].set('.8')
+        self.assertFalse(self.view.confirmed.get())
+        with patch('tkinter.messagebox.showerror') as error:
+            self.assertFalse(self.view.append())
+        error.assert_called_once();self.assertFalse(self.view.state['jobs'])
+        self.view.confirmed.set(True);self.assertTrue(self.view.append())
+        job=self.view.state['jobs'][0];self.assertEqual(job['uniform_scale'],.8)
+        self.assertIn('--uniform-scale',build_command(job))
+        self.source.write_bytes(self.source.read_bytes()+b'\n')
+        with self.assertRaisesRegex(ValueError,'source or options changed'):build_command(job)

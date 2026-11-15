@@ -755,7 +755,8 @@ class Workbench:
         self.sheet_preview_button=self.button(self.sheet_frame,'预览改型尺寸（不启动CAD）',self.preview_sheet_dimensions)
         self.sheet_preview_button.grid(row=6,column=0,columnspan=2,sticky='ew',pady=(10,0))
         self.sheet_preview_status=tk.StringVar(value='填写轮廓编号、板厚和倍数后，可先预览改型尺寸。')
-        self.label(self.sheet_frame,'',size=9,wraplength=265,justify='left',textvariable=self.sheet_preview_status).grid(row=7,column=0,columnspan=2,sticky='w',pady=(6,0))
+        self.sheet_preview_label=self.label(self.sheet_frame,'',size=9,wraplength=265,justify='left',textvariable=self.sheet_preview_status)
+        self.sheet_preview_label.grid(row=7,column=0,columnspan=2,sticky='w',pady=(6,0))
         self.machine_frame=tk.Frame(self.form,bg=WHITE);self.machine_frame.grid(row=6,column=0,sticky='ew',pady=(0,16));self.machine_frame.columnconfigure(0,weight=1)
         model=ttk.Combobox(self.machine_frame,textvariable=self.values['machine'],values=('QL-5050PX','GT-ZX'),state='readonly',width=23)
         model.grid(row=0,column=0,sticky='ew',pady=(0,12));self.inputs.append((model,'readonly'))
@@ -1035,7 +1036,8 @@ class Workbench:
                         if Path(source).suffix.casefold()=='.dxf':overview_source=source
                 self.running_jobs=[]
                 output_dir=rows[0].get('output_dir') if len(rows)==1 and ((rows[0].get('kind')=='plate_variant' and rows[0].get('cad_verified') is True) or rows[0].get('sheet_delivery_verified') is True) else None
-                self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir)
+                model_path=(rows[0].get('artifact') or {}).get('path') if len(rows)==1 else None
+                self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir,model_path=model_path)
                 if path:self.report_text+='报告位置：'+path+'\n'
                 self._update_log();self._sync_buttons()
         except queue.Empty:pass
@@ -1113,7 +1115,7 @@ class Workbench:
         self.quick_task(kind);self.values['source'].set(source);self.action.set('生成计划')
         self.status.set('请填写本次建模参数 · 尚未生成模型')
 
-    def add_message(self,title,body,*,request=None,overview_source=None,next_task=None,output_dir=None):
+    def add_message(self,title,body,*,request=None,overview_source=None,next_task=None,output_dir=None,model_path=None):
         self.welcome.pack_forget()
         mine=title=='你'
         background=ACCENT_SOFT if mine else SURFACE
@@ -1134,6 +1136,9 @@ class Workbench:
             self.button(card,'保存审核请求',lambda:self.save_request(request)).pack(anchor='w',pady=(8,0))
         if overview_source:self.button(card,'查看这张图的概览',lambda:self.open_dxf_overview(overview_source)).pack(anchor='w',pady=(12,0))
         if output_dir:self.button(card,'打开结果文件夹',lambda:self.open_result_folder(output_dir)).pack(anchor='w',pady=(8,0))
+        if model_path:
+            self.button(card,'打开模型所在文件夹',lambda:self.locate_result_model(model_path)).pack(anchor='w',pady=(8,0))
+            self.button(card,'复制模型路径',lambda:self._copy_text(str(model_path))).pack(anchor='w',pady=(8,0))
         if next_task:self.button(card,'填写建模参数',lambda:self.prepare_model_settings(*next_task),primary=True).pack(anchor='w',pady=(8,0))
         self.root.update_idletasks();self.feed_canvas.yview_moveto(1)
         if body=='正在思考，请稍候…':
@@ -1141,6 +1146,14 @@ class Workbench:
         else:
             self.saved_messages.append({'title':title,'body':body});self._save_workspace()
         return card
+
+    def locate_result_model(self,path):
+        from tkinter import messagebox
+        try:
+            model=Path(path).expanduser().resolve(strict=True)
+            if not model.is_file():raise ValueError('模型文件已移动或不存在，请查看运行记录中的原路径。')
+            self.open_result_folder(model.parent)
+        except (OSError,ValueError) as error:messagebox.showerror('无法定位模型',str(error),parent=self.root)
 
     def open_result_folder(self,path):
         from tkinter import messagebox
@@ -1475,6 +1488,14 @@ class Workbench:
                 elif result is not None:
                     self.sheet_preview_status.set(result['description'])
                     self.journal.record('sheet_dimension_preview',**result)
+                # Keep the whole preview visible in the scrollable parameter
+                # form instead of leaving the explanation behind fixed controls.
+                self.root.update_idletasks()
+                bottom=self.sheet_frame.winfo_y()+self.sheet_preview_label.winfo_y()+self.sheet_preview_label.winfo_height()+8
+                if bottom>self.canvas.canvasy(0)+self.canvas.winfo_height():
+                    self.canvas.yview_moveto(max(0,(bottom-self.canvas.winfo_height())/max(1,self.form.winfo_height())))
+                elif self.sheet_frame.winfo_y()+self.sheet_preview_label.winfo_y()<self.canvas.canvasy(0):
+                    self.canvas.yview_moveto((self.sheet_frame.winfo_y()+self.sheet_preview_label.winfo_y())/max(1,self.form.winfo_height()))
         except queue.Empty:pass
 
     def native_review(self):
