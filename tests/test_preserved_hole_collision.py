@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from cad_analyzer import Primitive, SketchSegment, analyze_cad_file
-from profile_edit import _holes_overlap, _segment_distance, resize_profile_dimensions
+from profile_edit import _holes_overlap, _segment_distance, _hole_safe_inside, resize_profile_dimensions
 
 
 def circle(x, y, radius):
@@ -26,6 +26,51 @@ def capsule(cx, cy, angle=0, length=10, radius=3):
 
 
 class PreservedCollisionTests(unittest.TestCase):
+    def test_oblique_edge_cannot_hide_between_circle_samples(self):
+        angle=math.pi/32
+        def rotate(x,y):
+            return (x*math.cos(angle)-y*math.sin(angle),x*math.sin(angle)+y*math.cos(angle))
+        for edge,expected in ((-4.99,False),(-5,False),(-5.01,True)):
+            outer=Primitive(tuple(rotate(x,y) for x,y in [(edge,-20),(20,-20),(20,20),(edge,20)]),True,False,'0','LINE_LOOP')
+            with self.subTest(edge=edge):
+                self.assertEqual(_hole_safe_inside(circle(0,0,5),outer),expected)
+
+    def test_circle_outline_and_slot_tangency_are_rejected(self):
+        outer=circle(0,0,10)
+        self.assertTrue(_hole_safe_inside(circle(4.99,0,5),outer))
+        self.assertFalse(_hole_safe_inside(circle(5,0,5),outer))
+        for radius,expected in ((8.01,True),(8,False),(7.99,False)):
+            self.assertEqual(_hole_safe_inside(capsule(0,0),circle(0,0,radius)),expected)
+
+    def test_concave_notch_cannot_cross_slot_between_endpoints(self):
+        # Both slot caps and sampled endpoints fit, but the narrow notch
+        # cuts through the middle of the slot's upper straight side.
+        points=((-20,-10),(20,-10),(20,10),(.2,10),(.2,2),
+                (-.2,2),(-.2,10),(-20,10))
+        outer=Primitive(points,True,False,'0','LINE_LOOP')
+        self.assertFalse(_hole_safe_inside(capsule(0,0),outer))
+
+    def test_curved_outer_uses_arc_instead_of_its_endpoint_chord(self):
+        outer=capsule(0,0,length=20,radius=10)
+        self.assertTrue(_hole_safe_inside(circle(17,0,2),outer))
+        self.assertFalse(_hole_safe_inside(circle(18,0,2),outer))
+
+    def test_touching_hole_refused_before_cad_session(self):
+        import ezdxf
+        import sw_tool_cli
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);source=root/'touch.dxf';d=ezdxf.new();d.units=4;m=d.modelspace()
+            m.add_lwpolyline([(0,0),(80,0),(80,50),(0,50)],close=True)
+            m.add_circle((10,25),5);d.saveas(source);before=source.read_bytes()
+            args=['--mode','sheet','--input',str(source),'--out',str(root/'never.SLDPRT'),
+                  '--profile','1','--flat-only','--thickness','1.5','--uniform-scale','.5',
+                  '--preserve-circle-holes','--sw-exe',str(root/'SLDWORKS.exe')]
+            with patch('sw_session.run_on_task_sta') as sta,patch('sw_tool_cli.emit') as emit:
+                self.assertEqual(sw_tool_cli.main(args),2)
+            sta.assert_not_called();self.assertEqual(source.read_bytes(),before)
+            self.assertTrue(any(c.args[0]=='error' and c.kwargs.get('cad_executed') is False for c in emit.call_args_list))
+
     def test_segment_distance_crossing_parallel_and_degenerate(self):
         for points,expected in (
             (((0,0),(10,10),(0,10),(10,0)),0),

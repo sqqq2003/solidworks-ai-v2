@@ -389,36 +389,48 @@ def _translate_primitive(
     )
 
 
+def _hole_capsule(hole):
+    if hole.kind.upper() == 'CIRCLE' and hole.circle_center is not None and hole.circle_radius is not None:
+        return hole.circle_center, hole.circle_center, hole.circle_radius
+    if _looks_like_obround(hole):
+        arcs = [s for s in hole.curve_segments if s.center is not None]
+        return arcs[0].center, arcs[1].center, math.dist(arcs[0].start, arcs[0].center)
+    return None
+
+
 def _hole_safe_inside(hole: Primitive, outer: Primitive) -> bool:
-    """保持尺寸平移后的孔，其采样点都必须落在外轮廓内，否则越界。"""
-    if hole.circle_center is not None and hole.circle_radius is not None:
-        x, y = hole.circle_center
-        r = hole.circle_radius
-        return all(
-            _point_in_profile(
-                (x + r * math.cos(t * math.tau / 32), y + r * math.sin(t * math.tau / 32)),
-                outer,
-            )
-            for t in range(32)
-        )
-    # Endpoints alone miss the bulging ends of an obround crossing the outline.
-    samples = densify_closed_profile(hole, segments_per_arc=128).points
-    if len(samples) >= 2 and samples[0] == samples[-1]:
-        samples = samples[:-1]
-    return all(_point_in_profile(p, outer) for p in samples)
+    """完整圆孔/长圆孔与边界保持分离；曲线外轮廓使用弦高保护余量。"""
+    capsule = _hole_capsule(hole)
+    if capsule is None or not outer.closed:
+        return False
+    a, b, radius = capsule
+    if radius <= 0 or not all(math.isfinite(v) for v in (*a,*b,radius)):
+        return False
+    tolerance = 1e-6  # Numeric guard only, not a manufacturing clearance.
+    if outer.kind.upper() == 'CIRCLE' and outer.circle_center is not None and outer.circle_radius is not None:
+        return max(math.dist(a,outer.circle_center),math.dist(b,outer.circle_center)) + radius < outer.circle_radius-tolerance
+    # A linear boundary is exact. For curved boundaries bound the deviation
+    # between the actual arc and the temporary chord polygon by its sagitta.
+    count = 256
+    margin = 0.0
+    for curve in outer.curve_segments:
+        if curve.center is not None and abs(curve.sweep_angle) > 1e-10:
+            sweep = abs(curve.sweep_angle)
+            steps = max(2,int(sweep/math.tau*count + .5))
+            margin = max(margin,math.dist(curve.start,curve.center)*(1-math.cos(sweep/steps/2)))
+    boundary = densify_closed_profile(outer,segments_per_arc=count)
+    points = boundary.points
+    if len(points) >= 2 and points[0] == points[-1]:
+        points = points[:-1]
+    if len(points) < 3 or not _point_in_profile(a,boundary):
+        return False
+    return all(_segment_distance(a,b,start,end) > radius+margin+tolerance
+               for start,end in zip(points,points[1:]+points[:1]))
 
 
 def _holes_overlap(a: Primitive, b: Primitive) -> bool:
     """圆孔/长圆孔用胶囊中心线最短距离；其他孔型保守判定。"""
-    def capsule(hole):
-        if hole.kind.upper() == 'CIRCLE' and hole.circle_center is not None and hole.circle_radius is not None:
-            return hole.circle_center, hole.circle_center, hole.circle_radius
-        if _looks_like_obround(hole):
-            arcs = [s for s in hole.curve_segments if s.center is not None]
-            return arcs[0].center, arcs[1].center, math.dist(arcs[0].start, arcs[0].center)
-        return None
-
-    first, second = capsule(a), capsule(b)
+    first, second = _hole_capsule(a), _hole_capsule(b)
     if first is not None and second is not None:
         a0, a1, ar = first
         b0, b1, br = second
@@ -622,7 +634,7 @@ def resize_profile_dimensions(
         kept_holes = [transformed_profiles[i] for i in hole_indices]
         for hole in kept_holes:
             if not _hole_safe_inside(hole, outer):
-                raise ValueError('保持孔规格后孔超出零件轮廓，禁止生成')
+                raise ValueError('保持孔规格后孔超出或接触零件轮廓，禁止生成')
         for i, a in enumerate(kept_holes):
             for b in kept_holes[i + 1:]:
                 if _holes_overlap(a, b):
