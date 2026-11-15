@@ -96,6 +96,6 @@ class SheetControlLayoutTests(unittest.TestCase):
         view.switch_mode('sheet');view.toggle_settings();root.update()
         children=view.sheet_frame.winfo_children()
         labels={str(w.cget('text')):w for w in children if 'text' in w.keys()}
-        review=labels['逐线用途核对'];scaling=labels['圆孔孔径不变（孔心随外形缩放）']
+        review=labels['逐线用途核对'];scaling=labels['保持孔槽规格（圆孔及长圆槽）']
         self.assertTrue(review.winfo_ismapped());self.assertTrue(scaling.winfo_ismapped())
         self.assertGreaterEqual(review.winfo_y(),scaling.winfo_y()+scaling.winfo_height())

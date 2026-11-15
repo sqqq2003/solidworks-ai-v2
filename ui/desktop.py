@@ -241,6 +241,7 @@ class Workbench:
             'length':'1800','width':'900','height':'1500'}.items()}
         self.confirmed=tk.BooleanVar();self.flip=tk.BooleanVar();self.inferred=tk.BooleanVar();self.preserve_circle_holes=tk.BooleanVar();self.flat_only=tk.BooleanVar()
         self.sheet_delivery=tk.BooleanVar(value=False)
+        self.sheet_preview_events=queue.Queue();self.sheet_preview_token=0;self.sheet_preview_running=False
         self.native_open=False;self.advanced_open=False;self.detail_open=False
         self.report_text='';self.inputs=[];self.nav_buttons={};self.row_ids=[];self.parameter_entries={}
         self.running_rows=[];self.running_jobs=[];self.queue_running=False;self.last_request=None
@@ -747,10 +748,14 @@ class Workbench:
         self.label(self.sheet_frame,'',size=9,wraplength=260,textvariable=self.line_review_status).grid(row=4,column=0,columnspan=2,sticky='w')
         sheet_parameters=tk.Frame(self.sheet_frame,bg=WHITE)
         sheet_parameters.grid(row=1,column=0,columnspan=2,sticky='ew')
-        self.numeric_row(sheet_parameters,[('thickness','板厚 · mm'),('radius','内半径 · mm'),('angle','折弯角度 · °'),('k_factor','K 因子（留空用本厂扣除表）'),('uniform_scale','等比例倍数（留空不变；孔同步缩放）')])
-        ttk.Checkbutton(self.sheet_frame,text='圆孔孔径不变（孔心随外形缩放）',variable=self.preserve_circle_holes).grid(row=2,column=0,columnspan=2,sticky='w',pady=(8,0))
+        self.numeric_row(sheet_parameters,[('thickness','板厚 · mm'),('radius','内半径 · mm'),('angle','折弯角度 · °'),('k_factor','K 因子（留空用本厂扣除表）'),('uniform_scale','外形等比例倍数（留空不变）')])
+        ttk.Checkbutton(self.sheet_frame,text='保持孔槽规格（圆孔及长圆槽）',variable=self.preserve_circle_holes).grid(row=2,column=0,columnspan=2,sticky='w',pady=(8,0))
         delivery_check=ttk.Checkbutton(self.sheet_frame,text='同时导出下料DXF与工艺说明',variable=self.sheet_delivery)
         delivery_check.grid(row=5,column=0,columnspan=2,sticky='w',pady=(8,0));self.inputs.append((delivery_check,'normal'))
+        self.sheet_preview_button=self.button(self.sheet_frame,'预览改型尺寸（不启动CAD）',self.preview_sheet_dimensions)
+        self.sheet_preview_button.grid(row=6,column=0,columnspan=2,sticky='ew',pady=(10,0))
+        self.sheet_preview_status=tk.StringVar(value='填写轮廓编号、板厚和倍数后，可先预览改型尺寸。')
+        self.label(self.sheet_frame,'',size=9,wraplength=265,justify='left',textvariable=self.sheet_preview_status).grid(row=7,column=0,columnspan=2,sticky='w',pady=(6,0))
         self.machine_frame=tk.Frame(self.form,bg=WHITE);self.machine_frame.grid(row=6,column=0,sticky='ew',pady=(0,16));self.machine_frame.columnconfigure(0,weight=1)
         model=ttk.Combobox(self.machine_frame,textvariable=self.values['machine'],values=('QL-5050PX','GT-ZX'),state='readonly',width=23)
         model.grid(row=0,column=0,sticky='ew',pady=(0,12));self.inputs.append((model,'readonly'))
@@ -821,6 +826,8 @@ class Workbench:
         self._invalidate();self._sync_buttons()
 
     def _invalidate(self,*args):
+        self.sheet_preview_token+=1
+        if hasattr(self,'sheet_preview_status'):self.sheet_preview_status.set('参数已变化，请重新预览改型尺寸。')
         if args and args[0] in {str(self.values['source']),str(self.values['profile'])} and self.values['line_role_review'].get():
             self.values['line_role_review'].set('')
         if hasattr(self,'line_review_status'):
@@ -953,6 +960,7 @@ class Workbench:
 
     def _sync_buttons(self):
         busy=self.state['busy'];has_jobs=bool(self.state['jobs'])
+        self.sheet_preview_button.configure(state='disabled' if busy or self.sheet_preview_running else 'normal')
         self.queue_button.configure(text=f'任务队列 · {len(self.state["jobs"])}' if has_jobs else '任务队列')
         self.send_button.configure(state='disabled' if busy else 'normal',text='停止回复  ■' if self.ai_busy else '发送  ↑')
         self.add_button.configure(state='disabled' if busy else 'normal')
@@ -990,6 +998,7 @@ class Workbench:
 
     def poll(self):
         self._poll_ai()
+        self._poll_sheet_preview()
         if getattr(self,'poll_id',None):
             try:self.root.after_cancel(self.poll_id)
             except self.tk.TclError:pass
@@ -1431,6 +1440,42 @@ class Workbench:
         with log.open('x',encoding='utf-8') as stream:
             subprocess.Popen([sys.executable,'-X','utf8',str(ROOT/'work/relocate_model_package.py'),'--package',package,'--sw-exe',executable],cwd=ROOT,stdout=stream,stderr=subprocess.STDOUT)
         self.add_message('正在修复测试包引用','请先关闭已有 SolidWorks。只更新模型测试包，完成结果写入包内 relocation-result.json。\n日志：'+str(log))
+
+    def preview_sheet_dimensions(self):
+        if self.state['busy'] or self.sheet_preview_running:return
+        self.confirmed.set(False)
+        self.sheet_preview_token+=1;token=self.sheet_preview_token
+        snapshot={k:self.values[k].get() for k in ('source','profile','thickness','uniform_scale')}
+        preserve=self.preserve_circle_holes.get()
+        self.sheet_preview_running=True;self._sync_buttons()
+        self.sheet_preview_status.set('正在读取图纸并检查缩放规则…')
+        def worker():
+            try:
+                from sheet_resize_preview import preview_sheet_resize
+                result=preview_sheet_resize(snapshot,preserve);error=None
+            except Exception as exc:result=None;error=str(exc)
+            self.sheet_preview_events.put((token,result,error))
+        threading.Thread(target=worker,daemon=True,name='sheet-dimension-preview').start()
+
+    def _poll_sheet_preview(self):
+        import hashlib
+        try:
+            while True:
+                token,result,error=self.sheet_preview_events.get_nowait()
+                self.sheet_preview_running=False;self._sync_buttons()
+                if token!=self.sheet_preview_token:continue
+                if result is not None:
+                    try:
+                        if hashlib.sha256(Path(result['source']).read_bytes()).hexdigest()!=result['source_sha256']:
+                            error='图纸已变化，请重新预览';result=None
+                    except OSError as exc:error=str(exc);result=None
+                if error:
+                    self.sheet_preview_status.set('无法预览：'+error)
+                    self.journal.record('sheet_dimension_preview_failed',error=error)
+                elif result is not None:
+                    self.sheet_preview_status.set(result['description'])
+                    self.journal.record('sheet_dimension_preview',**result)
+        except queue.Empty:pass
 
     def native_review(self):
         from ql5050px.repair_panel import RepairPanel
