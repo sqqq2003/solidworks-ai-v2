@@ -5806,10 +5806,12 @@ def generate_roller_part(
     typed_solidworks: Any = None
     model = None
     lease = None
+    post_save_note = ""
     try:
         lease = current_lease()
-        pythoncom.CoInitialize()
-        com_initialized = True
+        if not getattr(lease, "com_initialized", False):
+            pythoncom.CoInitialize()
+            com_initialized = True
         solidworks, started_solidworks = _connect_task_solidworks(
             lease, win32com, pythoncom
         )
@@ -5817,6 +5819,7 @@ def generate_roller_part(
         typed_solidworks = _as_interface(type_library, solidworks, "ISldWorks")
         if lease is not None:
             lease.note_bound_application(typed_solidworks)
+        _set_sw_automation_mode(typed_solidworks, True)
         template_path = typed_solidworks.GetUserPreferenceStringValue(
             SW_DEFAULT_TEMPLATE_PART
         )
@@ -6514,7 +6517,86 @@ def generate_roller_part(
                 f"SolidWorks 未能保存有效的 SLDPRT 文件（错误代码：{save_errors}）。"
             )
         saved = True
+        if lease is not None:
+            lease.generation_saved = True
         logger.info("滚筒零件已保存：%s", output)
+        from part_verification import (
+            PostSaveComDisconnect,
+            PostSaveRebindFailed,
+            is_member_not_found,
+            read_active_document,
+            read_com_property,
+            rebind_model_after_save,
+        )
+
+        def _wrap_roller_model(raw):
+            return None if raw is None else _as_interface(type_library, raw, "IModelDoc2")
+
+        def _active_roller_model(app):
+            return _wrap_roller_model(read_active_document(app))
+
+        def _open_saved_roller(app):
+            saved_path = str(output.resolve())
+            found = None
+            by_name = getattr(app, "GetOpenDocumentByName", None)
+            if callable(by_name):
+                try:
+                    found = by_name(saved_path)
+                except Exception as error:
+                    if not is_member_not_found(error):
+                        raise
+                    found = None
+            if found is None:
+                opener = getattr(app, "OpenDoc6", None)
+                if callable(opener):
+                    opened_saved = opener(
+                        saved_path, SW_DOCUMENT_TYPE_PART, SW_OPEN_DOC_SILENT, "", 0, 0
+                    )
+                    found = opened_saved[0] if isinstance(opened_saved, tuple) else opened_saved
+            if found is None:
+                try:
+                    found = read_com_property(app, "ActiveDoc")
+                except Exception as error:
+                    if not is_member_not_found(error):
+                        raise
+                    found = None
+            return _wrap_roller_model(found)
+
+        def _saved_roller_title(rebound):
+            try:
+                return read_com_property(rebound, "GetTitle")
+            except Exception as error:
+                if is_member_not_found(error):
+                    return output.name
+                raise
+
+        try:
+            model, rebound_title = rebind_model_after_save(
+                typed_solidworks,
+                _active_roller_model,
+                _saved_roller_title,
+                lease=lease,
+                open_saved=_open_saved_roller,
+            )
+        except (PostSaveComDisconnect, PostSaveRebindFailed) as error:
+            if not output.is_file() or output.stat().st_size == 0:
+                raise
+            post_save_note = str(error)
+            logger.warning(
+                "roller post-save rebind failed; keeping %s; ExitApp was not called: %s",
+                output,
+                error,
+            )
+        else:
+            if (
+                lease is not None
+                and document_title
+                and rebound_title != document_title
+                and lease.is_owned_title(document_title)
+            ):
+                lease.rename_owned(document_title, rebound_title)
+            document_title = rebound_title
+
         return RollerGenerationResult(
             output,
             spec.roller_type,
@@ -6541,10 +6623,10 @@ def generate_roller_part(
                 close_document=(
                     solidworks is not None
                     and document_title is not None
-                    and (not saved or started_solidworks)
+                    and (not saved or started_solidworks or CLOSE_SAVED_DOCS)
                 ),
                 saved=saved,
-                model=model,
+                model=None if post_save_note else model,
             )
         finally:
             if com_initialized:
