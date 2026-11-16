@@ -365,6 +365,16 @@ def build_command(job: dict, *, root=ROOT):
         if type(variant) is not int or variant < 0:
             raise ValueError('variant is a nonnegative zero-based integer')
         cmd.extend(['--variant',str(variant)])
+        if 'configuration' in job and job['configuration'] is not None:
+            cfg = job['configuration']
+            if not isinstance(cfg, str) or not cfg.strip():
+                raise ValueError('configuration must be a non-empty string')
+            cmd.extend(['--configuration', cfg.strip()])
+        if 'expected_configuration' in job and job['expected_configuration'] is not None:
+            ecfg = job['expected_configuration']
+            if not isinstance(ecfg, str) or not ecfg.strip():
+                raise ValueError('expected_configuration must be a non-empty string')
+            cmd.extend(['--expected-configuration', ecfg.strip()])
     return cmd
 
 
@@ -462,11 +472,38 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
             if job.get('part_delivery'):
                 if status not in {'reopen_dimensions_verified','reopened_rebuilt','reopen_geometry_verified'}:
                     raise ValueError('单件零件资料包缺少保存重开核验证据')
+                reopen_info = done.get('reopen') if isinstance(done, dict) else None
+                if not isinstance(reopen_info, dict):
+                    raise ValueError('单件零件资料包缺少保存重开详情记录')
+                reopen_cfg = reopen_info.get('active_configuration')
+                event_cfg = done.get('configuration') if isinstance(done, dict) else None
+                if not isinstance(reopen_cfg, str) or not reopen_cfg.strip():
+                    raise ValueError('单件零件资料包缺少保存重开读回的真实配置名')
+                if isinstance(event_cfg, str) and event_cfg.strip() and event_cfg.strip() != reopen_cfg.strip():
+                    raise ValueError(f'任务完成事件配置 {event_cfg!r} 与保存重开配置 {reopen_cfg!r} 不一致')
+                wanted_cfg = job.get('expected_configuration') or job.get('configuration')
+                if wanted_cfg is not None and reopen_cfg.strip() != str(wanted_cfg).strip():
+                    raise ValueError(f'保存重开读回配置 {reopen_cfg!r} 与任务要求配置 {wanted_cfg!r} 不一致')
+                reopen_dims = reopen_info.get('dimensions_mm')
+                if not isinstance(reopen_dims, (list, tuple)) or not reopen_dims:
+                    raise ValueError('单件零件资料包缺少保存重开实测尺寸数组')
+                exp_qty = job.get('quantity', 1)
+                if type(exp_qty) is not int or exp_qty <= 0:
+                    raise ValueError('任务交付数量必须是正整数')
                 from square_tube_part import part_delivery_directory, verify_part_delivery_bundle
                 bundle_dir = part_delivery_directory(output)
-                verify_part_delivery_bundle(bundle_dir, expected_source_sha256=job['source_sha256'])
+                verify_part_delivery_bundle(
+                    bundle_dir,
+                    expected_source_sha256=job['source_sha256'],
+                    expected_model_sha256=result['artifact']['sha256'],
+                    expected_part_kind=job['kind'],
+                    expected_configuration=reopen_cfg.strip(),
+                    expected_quantity=exp_qty,
+                    expected_dimensions_mm=reopen_dims,
+                )
                 result['output_dir'] = str(bundle_dir)
                 result['part_delivery_verified'] = True
+                result['verified_configuration'] = reopen_cfg.strip()
             if job.get('sheet_delivery'):
                 if status!='reopen_sheet_parameters_verified':raise ValueError('下料资料缺少保存重开参数证据')
                 from sheet_desktop_delivery import inspect_delivery_manifest,resize_metadata,validate_delivery_receipt

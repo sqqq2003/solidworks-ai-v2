@@ -75,24 +75,19 @@ def call_readonly_tool(name,args,*,selected_drawing=None,workbench_context=None)
                 'proposed_feature_count':len((evidence['proposed_plan'] or {}).get('features',[])),
                 'plan_pending':(evidence['proposed_plan'] or {}).get('pending',evidence['issues'])}
         from cad_analyzer import analyze_dxf
+        from part_detector_status import probe_part_detectors
         analysis=analyze_dxf(path)
         if hashlib.sha256(path.read_bytes()).hexdigest()!=before:raise ValueError('图纸读取期间发生变化，请重新选择')
-        turned_count=0
-        try:
-            from turned_part import discover_turned_parts
-            turned_count=len(discover_turned_parts(analysis))
-        except Exception:
-            turned_count=0
-        tube_count=0
-        try:
-            from square_tube_part import discover_square_tubes
-            tube_count=len(discover_square_tubes(analysis))
-        except Exception:
-            tube_count=0
+        detector_probe=probe_part_detectors(analysis)
+        detectors=detector_probe['detectors']
         return {'status':'review_required','source_name':path.name,'source_sha256':before,
                 'units':analysis.units_name,'profile_count':len(analysis.profiles),
                 'bend_line_count':len(analysis.bend_lines),'roller_variant_count':len(analysis.roller_variants),
-                'turned_candidate_count':turned_count,'square_tube_candidate_count':tube_count,
+                'turned_candidate_count':detectors['turned']['count'],
+                'square_tube_candidate_count':detectors['tube']['count'],
+                'detectors':detectors,
+                'recognition_errors':detector_probe['recognition_errors'],
+                'failure_reported':detector_probe['failure_reported'],
                 'cad_executed':False,'native_write_allowed':False,'manufacturing_approved':False}
     if name == 'preview_parametric_functions' and set(args) == {'spec_json','inputs_json'}:
         for field in ('spec_json','inputs_json'):

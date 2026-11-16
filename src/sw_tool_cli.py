@@ -82,6 +82,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--line-role-review-sha256',help='桌面任务绑定的审核文件哈希')
     parser.add_argument('--sheet-delivery',action='store_true',help='生成后逐件另存下料DXF、折弯参考和工艺说明，限本厂BD或平板')
     parser.add_argument('--part-delivery',action='store_true',help='滚筒/车件/方管：重开验证后输出版本与配置绑定的单件资料包')
+    parser.add_argument('--configuration',help='显式指定生成的零件激活配置名称（留空则沿用本机模板默认配置并真实读回）')
+    parser.add_argument('--expected-configuration',help='显式要求保存重开与资料包核验匹配的配置名称（不符则拒绝）')
     parser.add_argument("--flip", action="store_true", help="钣金：反向折弯")
     parser.add_argument(
         "--no-auto-bend",
@@ -163,13 +165,21 @@ def describe_drawing(analysis) -> dict[str, object]:
         }
         for position, variant in enumerate(analysis.roller_variants)
     ]
+    from part_detector_status import probe_part_detectors
+    detector_probe = probe_part_detectors(analysis)
+    warnings_list = [warning] if (warning := bend_note_warning(analysis)) else []
+    for fam, err_msg in detector_probe["recognition_errors"].items():
+        warnings_list.append(f"{fam} 识别异常：{err_msg}")
     return {
         "path": str(analysis.path),
         "profile_count": len(profiles),
         "bend_line_count": len(analysis.bend_lines),
         "profiles": profiles,
         "roller_variants": variants,
-        "warnings": [warning] if (warning := bend_note_warning(analysis)) else [],
+        "detectors": detector_probe["detectors"],
+        "recognition_errors": detector_probe["recognition_errors"],
+        "failure_reported": detector_probe["failure_reported"],
+        "warnings": warnings_list,
     }
 
 
@@ -510,6 +520,26 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     return 3 if failed or not_run or delivery_incomplete else 0
 
 
+def _resolve_verified_part_config(
+    model_cfg: str | None,
+    verification: dict | None,
+    args: argparse.Namespace,
+) -> tuple[str | None, str | None]:
+    expected_cfg = getattr(args, "expected_configuration", None) or getattr(args, "configuration", None)
+    if verification is None:
+        return (model_cfg or None), None
+    reopen_cfg = verification.get("active_configuration")
+    if not isinstance(reopen_cfg, str) or not reopen_cfg.strip():
+        raise RuntimeError("保存重开未读回到有效的零件激活配置名称，拒绝作为已验证结果")
+    reopen_cfg = reopen_cfg.strip()
+    clean_model_cfg = model_cfg.strip() if isinstance(model_cfg, str) and model_cfg.strip() else reopen_cfg
+    if clean_model_cfg != reopen_cfg:
+        raise ValueError(f"模型生成配置 {clean_model_cfg!r} 与保存重开读回配置 {reopen_cfg!r} 不一致")
+    if expected_cfg is not None and reopen_cfg != expected_cfg.strip():
+        raise ValueError(f"请求的配置 {expected_cfg.strip()!r} 与保存重开读回配置 {reopen_cfg!r} 不一致")
+    return clean_model_cfg, reopen_cfg
+
+
 def run_roller(args: argparse.Namespace) -> int:
     emit("progress", message="正在识别滚筒规格…")
     analysis = analyze_cad_file(args.input)
@@ -557,7 +587,9 @@ def run_roller(args: argparse.Namespace) -> int:
         "progress",
         message=f"{variant.roller_type} 总长 {spec.overall_length_mm:g}，开始生成…",
     )
-    result = generate_roller_part(spec, args.out)
+    req_cfg = getattr(args, "configuration", None)
+    exp_cfg = getattr(args, "expected_configuration", None) or req_cfg
+    result = generate_roller_part(spec, args.out, configuration_name=req_cfg)
     verification = None
     if args.verify_reopen:
         from part_verification import verify_saved_part
@@ -566,21 +598,26 @@ def run_roller(args: argparse.Namespace) -> int:
             result.path,
             expected_dims_mm=roller_expected_dims_mm(spec),
             expected_body_count=1,
+            expected_configuration=exp_cfg,
         )
+    model_cfg, reopen_cfg = _resolve_verified_part_config(getattr(result, "configuration", ""), verification, args)
     part_delivery = None
     if getattr(args, "part_delivery", False):
-        if verification is None:
-            raise ValueError("滚筒资料包要求先完成保存重开尺寸核验（--verify-reopen）")
+        if verification is None or reopen_cfg is None:
+            raise ValueError("滚筒资料包要求先完成保存重开尺寸与配置核验（--verify-reopen）")
+        import hashlib
         from square_tube_part import export_part_delivery_bundle, part_delivery_directory
         part_delivery = export_part_delivery_bundle(
             result.path,
             part_delivery_directory(result.path),
             part_kind="roller",
             source_path=args.input,
-            configuration="默认",
-            verified_configuration="默认",
+            expected_source_sha256=hashlib.sha256(Path(args.input).read_bytes()).hexdigest(),
+            expected_model_sha256=hashlib.sha256(Path(result.path).read_bytes()).hexdigest(),
+            configuration=model_cfg or reopen_cfg,
+            verified_configuration=reopen_cfg,
             quantity=1,
-            dimensions_summary_mm=verification.get("dimensions_mm") or [spec.overall_length_mm, spec.outer_diameter_mm],
+            dimensions_summary_mm=verification.get("dimensions_mm") or list(roller_expected_dims_mm(spec)),
             companion_files={"source_dxf_copy": args.input},
             process_notes=(
                 f"类型={spec.roller_type}",
@@ -590,7 +627,11 @@ def run_roller(args: argparse.Namespace) -> int:
         )
     emit(
         "done",
-        kind="roller", reopen=verification, part_delivery=part_delivery, mechanical_acceptance="unverified",
+        kind="roller",
+        configuration=reopen_cfg or model_cfg,
+        reopen=verification,
+        part_delivery=part_delivery,
+        mechanical_acceptance="unverified",
         status=verification['status'] if verification else "generated_unverified",
         inferred_fields=missing,dimensions_source="explicitly_allowed_generic_defaults" if missing else "drawing",
         path=str(result.path),
@@ -618,7 +659,9 @@ def run_turned(args: argparse.Namespace) -> int:
         return 3 if build.warnings else 0
     if not args.out:
         raise ValueError('车件生成需要 --out 新零件路径')
-    path = generate_turned_part(plan,args.out)
+    req_cfg = getattr(args, "configuration", None)
+    exp_cfg = getattr(args, "expected_configuration", None) or req_cfg
+    path = generate_turned_part(plan, args.out, configuration_name=req_cfg)
     from part_verification import KEPT_AFTER_SAVE_STATUSES, execution_exit_code
     from sw_session import current_lease
     lease = current_lease()
@@ -647,19 +690,28 @@ def run_turned(args: argparse.Namespace) -> int:
     verification = None
     if args.verify_reopen:
         from part_verification import verify_saved_part
-        verification = verify_saved_part(path,expected_dims_mm=build.expected_dims_mm)
+        verification = verify_saved_part(
+            path,
+            expected_dims_mm=build.expected_dims_mm,
+            expected_configuration=exp_cfg,
+        )
+    turned_model_cfg = getattr(lease, "last_generated_configuration", None)
+    model_cfg, reopen_cfg = _resolve_verified_part_config(turned_model_cfg, verification, args)
     part_delivery = None
     if getattr(args, "part_delivery", False):
-        if verification is None:
-            raise ValueError("车件资料包要求先完成保存重开尺寸核验（--verify-reopen）")
+        if verification is None or reopen_cfg is None:
+            raise ValueError("车件资料包要求先完成保存重开尺寸与配置核验（--verify-reopen）")
+        import hashlib
         from square_tube_part import export_part_delivery_bundle, part_delivery_directory
         part_delivery = export_part_delivery_bundle(
             path,
             part_delivery_directory(path),
             part_kind="turned",
             source_path=args.input,
-            configuration="默认",
-            verified_configuration="默认",
+            expected_source_sha256=hashlib.sha256(Path(args.input).read_bytes()).hexdigest(),
+            expected_model_sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+            configuration=model_cfg or reopen_cfg,
+            verified_configuration=reopen_cfg,
             quantity=1,
             dimensions_summary_mm=verification.get("dimensions_mm") or list(build.expected_dims_mm),
             companion_files={"source_dxf_copy": args.input},
@@ -669,7 +721,7 @@ def run_turned(args: argparse.Namespace) -> int:
                 *(f"待确认：{w}" for w in build.warnings),
             ),
         )
-    emit("done",kind="turned",path=path,reopen=verification,part_delivery=part_delivery,mechanical_acceptance="unverified",
+    emit("done",kind="turned",path=path,configuration=reopen_cfg or model_cfg,reopen=verification,part_delivery=part_delivery,mechanical_acceptance="unverified",
          status=verification['status'] if verification else "generated_unverified",
          warnings=list(build.warnings),threads="cosmetic_or_pending_not_certified")
     return 3 if build.warnings or verification is None else 0
@@ -725,23 +777,33 @@ def run_tube(args: argparse.Namespace) -> int:
     if not args.out:
         raise ValueError("方管生成需要 --out 新零件路径")
     emit("progress", message=f"方管 {spec.section_text} L={spec.length_mm:g} mm，开始生成…")
-    result = generate_square_tube_part(spec, args.out)
+    req_cfg = getattr(args, "configuration", None)
+    exp_cfg = getattr(args, "expected_configuration", None) or req_cfg
+    result = generate_square_tube_part(spec, args.out, configuration_name=req_cfg)
     verification = None
     if args.verify_reopen:
         from part_verification import verify_saved_part
 
-        verification = verify_saved_part(result.path, expected_dims_mm=result.bounds_mm)
+        verification = verify_saved_part(
+            result.path,
+            expected_dims_mm=result.bounds_mm,
+            expected_configuration=exp_cfg,
+        )
+    model_cfg, reopen_cfg = _resolve_verified_part_config(result.configuration, verification, args)
     part_delivery = None
     if getattr(args, "part_delivery", False):
-        if verification is None:
-            raise ValueError("方管资料包要求先完成保存重开尺寸核验（--verify-reopen）")
+        if verification is None or reopen_cfg is None:
+            raise ValueError("方管资料包要求先完成保存重开尺寸与配置核验（--verify-reopen）")
+        import hashlib
         part_delivery = export_part_delivery_bundle(
             result.path,
             part_delivery_directory(result.path),
             part_kind="tube",
             source_path=args.input,
-            configuration=result.configuration,
-            verified_configuration=result.configuration,
+            expected_source_sha256=hashlib.sha256(Path(args.input).read_bytes()).hexdigest(),
+            expected_model_sha256=hashlib.sha256(Path(result.path).read_bytes()).hexdigest(),
+            configuration=model_cfg or reopen_cfg,
+            verified_configuration=reopen_cfg,
             quantity=1,
             dimensions_summary_mm=verification.get("dimensions_mm") or list(result.bounds_mm),
             companion_files={"source_dxf_copy": args.input},
@@ -760,7 +822,7 @@ def run_tube(args: argparse.Namespace) -> int:
         section=result.section_text,
         expected_volume_mm3=result.expected_volume_mm3,
         measured_volume_mm3=result.measured_volume_mm3,
-        configuration=result.configuration,
+        configuration=reopen_cfg or model_cfg,
         reopen=verification,
         part_delivery=part_delivery,
         mechanical_acceptance="unverified",

@@ -16,6 +16,11 @@ from pathlib import Path
 
 from cad_analyzer import DrawingAnalysis, DrawingText, Primitive, primitive_bounds
 
+
+class NoTurnedPartCandidateError(ValueError):
+    """图纸不含可用于车削旋转的闭合外形（属于正常 0 候选，而非识别器运行故障）。"""
+
+
 Point = tuple[float, float]
 
 _THREAD = re.compile(
@@ -121,7 +126,7 @@ def _largest_outline(analysis: DrawingAnalysis) -> Primitive:
         if profile.closed and not profile.is_bend and len(profile.points) >= 4
     ]
     if not closed:
-        raise ValueError("图上没有可用于旋转的闭合外形。")
+        raise NoTurnedPartCandidateError("图上没有可用于旋转的闭合外形。")
     bounds = analysis.bounds
     drawing_w = max(bounds[2] - bounds[0], 1e-6)
     drawing_h = max(bounds[3] - bounds[1], 1e-6)
@@ -616,7 +621,7 @@ def discover_turned_parts(analysis: DrawingAnalysis) -> tuple[TurnedPartPlan, ..
     for sequence, (_bounds, plan) in enumerate(found, start=1):
         labeled.append(replace(plan, label=f"件{sequence:02d}"))
     if not labeled:
-        raise ValueError("图上没有可用于旋转的闭合外形。")
+        raise NoTurnedPartCandidateError("图上没有可用于旋转的闭合外形。")
     return tuple(labeled)
 
 
@@ -648,7 +653,12 @@ def finish_turned_generation(output, *, saved, lease, post_save_error, release_e
     return str(output)
 
 
-def generate_turned_part(plan: TurnedPartPlan, output_path: str) -> str:
+def generate_turned_part(
+    plan: TurnedPartPlan,
+    output_path: str,
+    *,
+    configuration_name: str | None = None,
+) -> str:
     """按件类生成零件。轴类绕局部中心线旋转；六角和方钢凸台拉伸。
 
     草图先平移到原点再换成米。旋转轴用选择标记单独选中。
@@ -667,7 +677,11 @@ def generate_turned_part(plan: TurnedPartPlan, output_path: str) -> str:
         raise FileExistsError(f"输出文件已存在：{output}")
     if not session.on_task_sta():
         return session.run_on_task_sta(
-            lambda: generate_turned_part(plan, output_path),
+            lambda: generate_turned_part(
+                plan,
+                output_path,
+                configuration_name=configuration_name,
+            ),
             timeout=session.SW_SESSION_CALL_TIMEOUT_SEC,
             task_name="generate_turned_part",
         )
@@ -944,16 +958,20 @@ def generate_turned_part(plan: TurnedPartPlan, output_path: str) -> str:
 
         if not sw._com_read(model, "EditRebuild3"):
             raise sw.SolidWorksGenerationError("车件最终重建失败，不保存")
+        from part_verification import (
+            PostSaveComDisconnect,
+            apply_part_configuration_name,
+            assert_native_save,
+            rebind_model_after_save,
+        )
+        active_cfg_name = apply_part_configuration_name(model, configuration_name, sw)
+        if lease is not None:
+            lease.last_generated_configuration = active_cfg_name
         output.parent.mkdir(parents=True, exist_ok=True)
         if output.exists():
             raise FileExistsError(f"输出已存在：{output}")
         session.require_model_write(lease)
         errors = model.SaveAs3(str(output), 0, 2)
-        from part_verification import (
-            PostSaveComDisconnect,
-            assert_native_save,
-            rebind_model_after_save,
-        )
         assert_native_save(output, errors)
         saved = True
         if lease is not None:
@@ -2442,7 +2460,7 @@ def _dimension_outline(analysis: DrawingAnalysis) -> Primitive:
         if profile.closed and not profile.is_bend and len(profile.points) >= 4
     ]
     if not closed:
-        raise ValueError("图上没有可用于旋转的闭合外形。")
+        raise NoTurnedPartCandidateError("图上没有可用于旋转的闭合外形。")
     if len(closed) == 1:
         return closed[0]
     return max(closed, key=lambda profile: _profile_area(_ring(profile)))

@@ -7,12 +7,22 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
 from typing import Any
 
 from cad_analyzer import DrawingAnalysis, Primitive, primitive_bounds
+
+
+class NoSquareTubeCandidateError(ValueError):
+    """图纸不含方管/矩管规格标识（属于正常 0 候选，而非识别器运行故障）。"""
+
+
+ALLOWED_PART_KINDS = frozenset({"sheet", "roller", "turned", "tube"})
+ALLOWED_COMPANION_ROLES = frozenset({"cutting_dxf", "bend_reference_dxf", "source_dxf_copy", "slddrw", "pdf"})
 
 
 _TUBE_SECTION_RE = re.compile(
@@ -364,7 +374,14 @@ def discover_square_tubes(analysis: DrawingAnalysis) -> tuple[SquareTubeSpec, ..
                 if pair not in sections:
                     sections.append(pair)
     if not sections:
-        raise ValueError("图纸未标注明确的方管/矩管截面与壁厚（例如：方管 50×50×3），拒绝猜测。")
+        has_tube_keyword = any(tok in joined for tok in ("方管", "矩管", "矩形管", "方通", "□"))
+        if not has_tube_keyword:
+            raise NoSquareTubeCandidateError(
+                "图纸未标注明确的方管/矩管截面与壁厚（例如：方管 50×50×3），拒绝猜测。"
+            )
+        raise ValueError(
+            "图纸包含方管/矩管字样，但未识别到完整的截面×高×壁厚（例如：方管 50×50×3），拒绝猜测。"
+        )
     if len(sections) > 1:
         raise ValueError(f"图纸存在多组冲突的方管截面说明：{sections}，请拆分或指定唯一规格。")
     outer_w, outer_h, wall_t = sections[0]
@@ -635,7 +652,12 @@ def _read_volume_mm3(model) -> float:
     return vol_m3 * 1e9
 
 
-def generate_square_tube_part(spec: SquareTubeSpec, output_path: str | Path) -> SquareTubeResult:
+def generate_square_tube_part(
+    spec: SquareTubeSpec,
+    output_path: str | Path,
+    *,
+    configuration_name: str | None = None,
+) -> SquareTubeResult:
     """在独占 SolidWorks STA 会话中生成带壁厚、斜切及侧孔的方管实体零件。"""
     import solidworks_generator as sw
     import sw_session as session
@@ -647,7 +669,11 @@ def generate_square_tube_part(spec: SquareTubeSpec, output_path: str | Path) -> 
 
     if not session.on_task_sta():
         return session.run_on_task_sta(
-            lambda: generate_square_tube_part(spec, output),
+            lambda: generate_square_tube_part(
+                spec,
+                output,
+                configuration_name=configuration_name,
+            ),
             timeout=session.SW_SESSION_CALL_TIMEOUT_SEC,
             task_name="generate_square_tube_part",
         )
@@ -991,20 +1017,21 @@ def generate_square_tube_part(spec: SquareTubeSpec, output_path: str | Path) -> 
         except Exception:
             pass
 
-        active_cfg = str(model.ConfigurationManager.ActiveConfiguration.Name)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        session.require_model_write(lease)
-        save_errors = model.SaveAs3(str(output), 0, 2)
-
         from part_verification import (
             PostSaveComDisconnect,
             PostSaveRebindFailed,
+            apply_part_configuration_name,
             assert_native_save,
             product_file_ready,
             read_active_document,
             read_com_property,
             rebind_model_after_save,
         )
+
+        active_cfg = apply_part_configuration_name(model, configuration_name, sw)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        session.require_model_write(lease)
+        save_errors = model.SaveAs3(str(output), 0, 2)
 
         assert_native_save(output, save_errors)
         saved = True
@@ -1088,6 +1115,54 @@ def _sha256_file(path: str | Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def _require_regular_input_file(path: str | Path, label: str) -> Path:
+    raw = Path(path).expanduser()
+    if _is_link_or_junction(raw):
+        raise ValueError(f"{label} 不能是符号链接或联接点：{raw}")
+    resolved = raw.resolve(strict=True)
+    st = os.lstat(resolved)
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"{label} 必须是普通文件：{resolved}")
+    if st.st_size <= 0:
+        raise ValueError(f"{label} 为空文件：{resolved}")
+    return resolved
+
+
+def _validate_bundle_member(folder_resolved: Path, raw_name: Any, label: str) -> Path:
+    if not isinstance(raw_name, str) or not raw_name.strip() or raw_name != raw_name.strip():
+        raise ValueError(f"{label} 文件名必须是非空单段字符串")
+    if (
+        "/" in raw_name
+        or "\\" in raw_name
+        or ":" in raw_name
+        or raw_name in {".", ".."}
+        or Path(raw_name).is_absolute()
+        or Path(raw_name).name != raw_name
+    ):
+        raise ValueError(f"{label} 文件名包含越界或绝对路径：{raw_name!r}")
+    candidate = folder_resolved / raw_name
+    if _is_link_or_junction(candidate):
+        raise ValueError(f"{label} 禁止使用符号链接或目录联接：{raw_name!r}")
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError as exc:
+        raise ValueError(f"{label} 缺失：{raw_name}") from exc
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"{label} 不是普通文件：{raw_name}")
+    if getattr(st, "st_nlink", 1) != 1:
+        raise ValueError(f"{label} 存在硬链接别名（nlink={st.st_nlink}），拒绝验收：{raw_name}")
+    if st.st_size <= 0:
+        raise ValueError(f"{label} 为空文件：{raw_name}")
+    resolved = candidate.resolve(strict=True)
+    if resolved.parent != folder_resolved:
+        raise ValueError(f"{label} 解析后越出资料包目录：{raw_name}")
+    return resolved
+
+
 def export_part_delivery_bundle(
     model_path: str | Path,
     bundle_dir: str | Path,
@@ -1106,20 +1181,27 @@ def export_part_delivery_bundle(
     process_notes: list[str] | tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """统一输出零件交付资料包（模型 + DXF/工程图/PDF + 数量 + 材料说明，严格绑定同一版本与配置）。"""
-    if part_kind not in {"sheet", "roller", "turned", "tube"}:
-        raise ValueError(f"不支持的零件资料类别：{part_kind}")
-    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
-        raise ValueError("零件交付数量必须是正整数")
+    if part_kind not in ALLOWED_PART_KINDS:
+        raise ValueError(f"不支持的零件资料类别：{part_kind!r}")
+    if type(quantity) is not int or quantity <= 0:
+        raise ValueError("零件交付数量必须是大于 0 的整数")
     if not isinstance(configuration, str) or not configuration.strip():
         raise ValueError("必须显式声明配置名称")
+    if not isinstance(verified_configuration, str) or not verified_configuration.strip():
+        raise ValueError("必须提供保存重开读回的已验证配置名称")
+    configuration = configuration.strip()
+    verified_configuration = verified_configuration.strip()
     if configuration != verified_configuration:
         raise ValueError(
             f"请求导出的配置 {configuration!r} 与已验证配置 {verified_configuration!r} 不一致，拒绝混出资料"
         )
 
-    model_file = Path(model_path).expanduser().resolve(strict=True)
-    source_file = Path(source_path).expanduser().resolve(strict=True)
-    out_dir = Path(bundle_dir).expanduser().resolve()
+    model_file = _require_regular_input_file(model_path, "三维模型文件")
+    source_file = _require_regular_input_file(source_path, "来源图纸文件")
+    raw_out = Path(bundle_dir).expanduser()
+    if _is_link_or_junction(raw_out):
+        raise ValueError(f"资料包输出路径不能是符号链接：{raw_out}")
+    out_dir = raw_out.resolve()
     if out_dir.exists():
         raise FileExistsError(f"零件资料输出目录已存在，拒绝混入旧件：{out_dir}")
 
@@ -1131,22 +1213,18 @@ def export_part_delivery_bundle(
     if expected_model_sha256 is not None and actual_model_sha != expected_model_sha256:
         raise ValueError("三维模型哈希与已核验版本不一致，拒绝混入旧件")
 
-    dims = [_positive_number(v, "dimensions_summary_mm") for v in dimensions_summary_mm]
-    if not dims:
+    if not isinstance(dimensions_summary_mm, (list, tuple)) or not dimensions_summary_mm:
         raise ValueError("缺少核验后的关键外包尺寸摘要")
+    dims = [_positive_number(v, "dimensions_summary_mm") for v in dimensions_summary_mm]
 
-    companions_in = companion_files or {}
-    if not companions_in:
+    if not isinstance(companion_files, dict) or not companion_files:
         raise ValueError("零件资料输出至少需要绑定一份已核验的二维图纸/下料 DXF 或工程图文件")
 
     resolved_companions: dict[str, Path] = {}
-    for role, c_path in companions_in.items():
-        if role not in {"cutting_dxf", "bend_reference_dxf", "source_dxf_copy", "slddrw", "pdf"}:
-            raise ValueError(f"不支持的配套图纸角色：{role}")
-        resolved = Path(c_path).expanduser().resolve(strict=True)
-        if resolved.stat().st_size == 0:
-            raise ValueError(f"配套文件为空：{resolved}")
-        resolved_companions[role] = resolved
+    for role, c_path in companion_files.items():
+        if not isinstance(role, str) or role not in ALLOWED_COMPANION_ROLES:
+            raise ValueError(f"不支持的配套图纸角色：{role!r}")
+        resolved_companions[role] = _require_regular_input_file(c_path, f"配套文件[{role}]")
 
     mat_clean = (material_value or "").strip()
     if material_confirmed and not mat_clean:
@@ -1230,34 +1308,117 @@ def verify_part_delivery_bundle(
     bundle_dir: str | Path,
     *,
     expected_source_sha256: str | None = None,
+    expected_model_sha256: str | None = None,
+    expected_part_kind: str | None = None,
+    expected_configuration: str | None = None,
+    expected_quantity: int | None = None,
+    expected_dimensions_mm: list[float] | tuple[float, ...] | None = None,
 ) -> dict[str, Any]:
-    """校验零件资料包内模型、DXF/工程图、说明文本及配置的哈希一致性，拦截篡改或旧件混入。"""
-    folder = Path(bundle_dir).expanduser().resolve(strict=True)
-    manifest_path = folder / "manifest.json"
-    if not manifest_path.is_file():
-        raise ValueError("缺少零件资料清单 manifest.json")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("configuration") != manifest.get("verified_configuration"):
+    """校验零件资料包内路径边界、普通非空文件属性、链接别名、元数据及本次产物/配置/尺寸绑定。"""
+    raw_folder = Path(bundle_dir).expanduser()
+    if _is_link_or_junction(raw_folder):
+        raise ValueError("资料包目录不能是符号链接或目录联接点")
+    folder = raw_folder.resolve(strict=True)
+    if not folder.is_dir():
+        raise ValueError(f"零件资料包路径不是目录：{folder}")
+
+    manifest_path = _validate_bundle_member(folder, "manifest.json", "零件资料清单")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("零件资料清单 manifest.json 不是合法的 UTF-8 JSON") from exc
+    if not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int or manifest.get("schema_version") != 1:
+        raise ValueError("零件资料清单 schema_version 非法")
+
+    part_kind = manifest.get("part_kind")
+    if not isinstance(part_kind, str) or part_kind not in ALLOWED_PART_KINDS:
+        raise ValueError(f"清单内零件类别非法：{part_kind!r}")
+    if expected_part_kind is not None and part_kind != expected_part_kind:
+        raise ValueError(f"资料包零件类别 {part_kind!r} 与当前任务类别 {expected_part_kind!r} 不一致")
+
+    quantity = manifest.get("quantity")
+    if type(quantity) is not int or quantity <= 0:
+        raise ValueError(f"资料包交付数量必须是正整数，实际为：{quantity!r}")
+    if expected_quantity is not None:
+        if type(expected_quantity) is not int or expected_quantity <= 0:
+            raise ValueError("expected_quantity 必须是正整数")
+        if quantity != expected_quantity:
+            raise ValueError(f"资料包交付数量 {quantity} 与任务期望数量 {expected_quantity} 不一致")
+
+    cfg = manifest.get("configuration")
+    v_cfg = manifest.get("verified_configuration")
+    if not isinstance(cfg, str) or not cfg.strip() or not isinstance(v_cfg, str) or not v_cfg.strip():
+        raise ValueError("清单内配置名称缺失或非法")
+    if cfg != v_cfg:
         raise ValueError("清单内配置与已核验配置不一致")
+    if expected_configuration is not None:
+        if not isinstance(expected_configuration, str) or not expected_configuration.strip():
+            raise ValueError("expected_configuration 必须是非空字符串")
+        if cfg != expected_configuration.strip():
+            raise ValueError(
+                f"资料包记录的配置 {cfg!r} 与保存重开读回配置 {expected_configuration.strip()!r} 不一致"
+            )
+
     if manifest.get("production_approved") is not False:
         raise ValueError("软件自动生成的零件资料包不得标记 production_approved=true")
-    if expected_source_sha256 is not None:
-        if (manifest.get("source") or {}).get("sha256") != expected_source_sha256:
-            raise ValueError("零件资料包记录的来源图纸哈希与当前任务不一致")
 
-    model_file = folder / manifest["model"]["filename"]
-    if not model_file.is_file() or _sha256_file(model_file) != manifest["model"]["sha256"]:
-        raise ValueError("资料包内三维模型缺失或哈希不匹配（疑似混入旧件）")
+    raw_dims = manifest.get("dimensions_summary_mm")
+    if not isinstance(raw_dims, list) or not raw_dims:
+        raise ValueError("清单缺少有效的外包尺寸数组 dimensions_summary_mm")
+    dims = [_positive_number(v, "manifest.dimensions_summary_mm") for v in raw_dims]
+    if expected_dimensions_mm is not None:
+        exp_dims = [_positive_number(v, "expected_dimensions_mm") for v in expected_dimensions_mm]
+        if len(dims) != len(exp_dims) or any(
+            not math.isclose(a, b, rel_tol=1e-4, abs_tol=0.05)
+            for a, b in zip(sorted(dims), sorted(exp_dims))
+        ):
+            raise ValueError(
+                f"资料包外包尺寸 {dims} 与本次重开实测尺寸 {exp_dims} 不一致"
+            )
 
-    note_file = folder / manifest["note_file"]["filename"]
-    if not note_file.is_file() or _sha256_file(note_file) != manifest["note_file"]["sha256"]:
-        raise ValueError("零件资料说明文件缺失或已被篡改")
+    source_info = manifest.get("source")
+    if not isinstance(source_info, dict) or not isinstance(source_info.get("sha256"), str) or len(source_info["sha256"]) != 64:
+        raise ValueError("清单缺少合法的来源图纸哈希记录")
+    if expected_source_sha256 is not None and source_info["sha256"] != expected_source_sha256:
+        raise ValueError("零件资料包记录的来源图纸哈希与当前任务不一致")
 
-    if not manifest.get("companion_files"):
+    model_info = manifest.get("model")
+    if not isinstance(model_info, dict) or not isinstance(model_info.get("sha256"), str) or len(model_info["sha256"]) != 64:
+        raise ValueError("清单缺少合法的三维模型记录")
+    model_file = _validate_bundle_member(folder, model_info.get("filename"), "资料包三维模型")
+    actual_model_sha = _sha256_file(model_file)
+    if actual_model_sha != model_info["sha256"]:
+        raise ValueError("资料包内三维模型哈希不匹配（与清单记录不一致，疑似混入旧件或被篡改）")
+    if expected_model_sha256 is not None and actual_model_sha != expected_model_sha256:
+        raise ValueError(
+            "资料包内三维模型哈希与本次任务生成的模型产物不一致（拒绝复用同源旧模型）"
+        )
+
+    note_info = manifest.get("note_file")
+    if not isinstance(note_info, dict) or not isinstance(note_info.get("sha256"), str):
+        raise ValueError("清单缺少合法的零件资料说明记录")
+    note_file = _validate_bundle_member(folder, note_info.get("filename"), "零件资料说明文件")
+    if _sha256_file(note_file) != note_info["sha256"]:
+        raise ValueError("零件资料说明文件已被篡改")
+
+    companions = manifest.get("companion_files")
+    if not isinstance(companions, dict) or not companions:
         raise ValueError("资料包缺少配套二维 DXF/工程图记录")
-    for role, info in manifest["companion_files"].items():
-        comp_file = folder / info["filename"]
-        if not comp_file.is_file() or _sha256_file(comp_file) != info["sha256"]:
-            raise ValueError(f"配套文件 [{role}] 缺失或哈希不匹配")
+    for role, info in companions.items():
+        if not isinstance(role, str) or role not in ALLOWED_COMPANION_ROLES:
+            raise ValueError(f"资料包含有非法配套文件角色：{role!r}")
+        if not isinstance(info, dict) or not isinstance(info.get("sha256"), str) or len(info["sha256"]) != 64:
+            raise ValueError(f"配套文件 [{role}] 元数据格式非法")
+        comp_file = _validate_bundle_member(folder, info.get("filename"), f"配套文件[{role}]")
+        if _sha256_file(comp_file) != info["sha256"]:
+            raise ValueError(f"配套文件 [{role}] 哈希不匹配")
 
-    return {"status": "verified", "bundle_dir": str(folder), "part_kind": manifest["part_kind"], "configuration": manifest["configuration"]}
+    return {
+        "status": "verified",
+        "bundle_dir": str(folder),
+        "part_kind": part_kind,
+        "configuration": cfg,
+        "quantity": quantity,
+        "model_sha256": actual_model_sha,
+        "source_sha256": source_info["sha256"],
+    }

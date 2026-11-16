@@ -83,11 +83,23 @@ def inspect_dxf(path: str | Path) -> dict:
         raise ValueError('读取期间文件发生变化，请重新检查。')
     from drawing_understanding import inspect_drawing,summary
     from drawing_regions import region_briefs
+    from cad_analyzer import analyze_dxf
+    from part_detector_status import probe_part_detectors
     evidence=inspect_drawing(source)
     if evidence['source_sha256']!=before:raise ValueError('读取期间文件发生变化，请重新检查。')
+    try:
+        detector_probe=probe_part_detectors(analyze_dxf(source))
+    except Exception as exc:
+        detector_probe={'detectors':{'sheet':{'status':'error','count':None,'reason':str(exc)}},
+                        'recognition_errors':{'dxf_analyze':str(exc)},'failure_reported':True}
+    if _digest(source) != before:
+        raise ValueError('读取期间文件发生变化，请重新检查。')
     return {'schema_version': 1, 'status': 'review_required', 'source': str(source),
         'region_candidates':region_briefs(evidence['region_analysis']),
         'understanding':{**summary(evidence),'open_entity_count':len(evidence['open_entity_ids'])},
+        'detectors':detector_probe['detectors'],
+        'recognition_errors':detector_probe['recognition_errors'],
+        'failure_reported':detector_probe['failure_reported'],
         'sha256': before, 'dxf_units_code': document.units,
         'unit_label': 'mm' if document.units == 4 else 'unconfirmed',
         'scope': 'modelspace_only', 'entity_count': len(model),
@@ -147,6 +159,9 @@ def format_overview(result: dict) -> str:
             a=evidence['annotation_summary'];p=evidence['hole_pattern_summary']
             lines.extend([f"尺寸来源明确的标注图元 {a['dimension_component_count']} 条；数字附近尺寸线候选 {a['numeric_line_candidate_count']} 条（不自动删除）。",
                           f"参数化孔阵列候选 {p['count']} 组：种子孔、数量、间距及位置参数已记录；尚未创建原生阵列特征。"])
+    if result.get('detectors'):
+        from part_detector_status import format_detector_lines
+        lines.extend(['', '各零件类型识别器状态（found / none / error）：', *format_detector_lines(result['detectors'])])
     lines.extend(['', *result['caveats'], '本结果不能作为生产参数或制造放行依据。'])
     return '\n'.join(lines)
 

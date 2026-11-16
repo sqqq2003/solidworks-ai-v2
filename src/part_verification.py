@@ -377,7 +377,86 @@ def solid_inventory(part, sw, module):
     return union,boxes
 
 
-def verify_saved_part(path, *, expected_dims_mm=None, expected_body_count=None):
+def read_active_configuration_name(model, sw_mod=None) -> str | None:
+    """从 SolidWorks IModelDoc2 读取当前激活配置的真实名称；纯最小打桩对象无配置接口时返回 None。"""
+    if model is None:
+        return None
+    reader = getattr(sw_mod, '_com_read', None)
+    def _get(obj, attr):
+        if obj is None:
+            return None
+        if reader is not None:
+            return reader(obj, attr)
+        return read_com_property(obj, attr)
+
+    cfg_mgr = getattr(model, 'ConfigurationManager', None)
+    if callable(cfg_mgr):
+        try:
+            cfg_mgr = cfg_mgr()
+        except Exception:
+            cfg_mgr = None
+    if cfg_mgr is not None:
+        active_cfg = _get(cfg_mgr, 'ActiveConfiguration')
+        if active_cfg is not None:
+            name = _get(active_cfg, 'Name')
+            if name is None and hasattr(active_cfg, 'GetName'):
+                name = _get(active_cfg, 'GetName')
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    if hasattr(model, 'IGetActiveConfiguration'):
+        active_cfg = _get(model, 'IGetActiveConfiguration')
+        if active_cfg is not None:
+            name = _get(active_cfg, 'Name') if hasattr(active_cfg, 'Name') else _get(active_cfg, 'GetName')
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    return None
+
+
+def apply_part_configuration_name(model, requested_name: str | None, sw_mod=None) -> str:
+    """读取或在新建零件上设置激活配置名，并强制读回核对一致。"""
+    if requested_name is not None:
+        if not isinstance(requested_name, str) or not requested_name.strip():
+            raise ValueError('配置名称必须是非空字符串')
+        target = requested_name.strip()
+    else:
+        target = None
+
+    current = read_active_configuration_name(model, sw_mod)
+    if target is not None and current != target:
+        names_raw = ()
+        if hasattr(model, 'GetConfigurationNames'):
+            names_raw = (
+                sw_mod._com_read(model, 'GetConfigurationNames')
+                if sw_mod is not None
+                else read_com_property(model, 'GetConfigurationNames')
+            ) or ()
+        names = [str(n) for n in names_raw]
+        if target in names and hasattr(model, 'ShowConfiguration2'):
+            if not model.ShowConfiguration2(target):
+                raise RuntimeError(f'无法切换到请求的配置：{target}')
+        else:
+            cfg_mgr = getattr(model, 'ConfigurationManager', None)
+            if callable(cfg_mgr):
+                cfg_mgr = cfg_mgr()
+            active_cfg = getattr(cfg_mgr, 'ActiveConfiguration', None) if cfg_mgr is not None else None
+            if callable(active_cfg):
+                active_cfg = active_cfg()
+            if active_cfg is None:
+                raise RuntimeError(f'模型不支持设置配置名称：{target}')
+            try:
+                active_cfg.Name = target
+            except Exception as exc:
+                raise RuntimeError(f'设置零件配置名称 {target!r} 失败：{exc}') from exc
+        current = read_active_configuration_name(model, sw_mod)
+        if current != target:
+            raise RuntimeError(f'配置名称读回不一致：期望 {target!r}，实际 {current!r}')
+
+    if not isinstance(current, str) or not current.strip():
+        raise RuntimeError('未能从 SolidWorks 零件读回有效的激活配置名称')
+    return current
+
+
+def verify_saved_part(path, *, expected_dims_mm=None, expected_body_count=None, expected_configuration=None):
     from sw_session import require_model_write, close_owned_document
     import solidworks_generator as sw
     import pythoncom
@@ -429,8 +508,32 @@ def verify_saved_part(path, *, expected_dims_mm=None, expected_body_count=None):
             raise RuntimeError('reopened document path differs from generated artifact')
         lease.note_owned_document(title, handle_id=id(model))
         require_model_write(lease)
+        cfg_names_raw = ()
+        if hasattr(model, 'GetConfigurationNames'):
+            cfg_names_raw = sw._com_read(model, 'GetConfigurationNames') or ()
+        cfg_names = [str(c) for c in cfg_names_raw]
+        if expected_configuration is not None:
+            if not isinstance(expected_configuration, str) or not expected_configuration.strip():
+                raise ValueError('expected_configuration must be a non-empty string')
+            wanted_cfg = expected_configuration.strip()
+            if cfg_names and wanted_cfg not in cfg_names:
+                raise RuntimeError(
+                    f'reopened part missing requested configuration {wanted_cfg!r}; available={cfg_names}'
+                )
+            cur_before = read_active_configuration_name(model, sw)
+            if cur_before != wanted_cfg and hasattr(model, 'ShowConfiguration2'):
+                if not model.ShowConfiguration2(wanted_cfg):
+                    raise RuntimeError(f'ShowConfiguration2 failed for {wanted_cfg!r}')
         if not sw._com_read(model, 'EditRebuild3'):
             raise RuntimeError('reopened part rebuild failed')
+        active_cfg = read_active_configuration_name(model, sw)
+        is_real_com_doc = hasattr(getattr(model, '_oleobj_', None), 'QueryInterface')
+        if is_real_com_doc and (not isinstance(active_cfg, str) or not active_cfg.strip()):
+            raise RuntimeError('reopened SolidWorks part did not report a valid active configuration name')
+        if expected_configuration is not None and active_cfg != expected_configuration.strip():
+            raise RuntimeError(
+                f'reopened active configuration {active_cfg!r} differs from expected {expected_configuration.strip()!r}'
+            )
         part = sw._as_interface(module, model, 'IPartDoc')
         bounds,body_boxes = solid_inventory(part,sw,module)
         dims = [bounds[i+3]-bounds[i] for i in range(3)]
@@ -447,9 +550,11 @@ def verify_saved_part(path, *, expected_dims_mm=None, expected_body_count=None):
         status = 'reopen_dimensions_verified' if expected_dims_mm is not None else 'reopened_rebuilt'
         from app_logging import get_journal
         get_journal().record('part_reopen_geometry',path=str(path),rebuilt=True,reopened=True,
+            active_configuration=active_cfg,configuration_names=cfg_names,
             body_count=len(body_boxes),bounds_mm=bounds,dimensions_mm=dims,volume_mm3=None,
             bounds_precision='approximate',geometry_verified=False,production_approved=False)
         return {'status':status,'rebuilt':True,'reopened':True,
+                'active_configuration':active_cfg,'configuration_names':cfg_names,
                 'verification_scope':'solid_inventory_and_optional_envelope_only',
                 'body_count':len(body_boxes),'body_bounds_mm':body_boxes,
                 'expected_body_count':expected_body_count,'geometry_verified':False,

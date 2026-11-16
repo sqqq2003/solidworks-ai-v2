@@ -781,6 +781,7 @@ class RollerGenerationResult:
     bounds: tuple[float, float, float, float, float, float]
     tube_length_mm: float = 0.0
     sprocket_outer_diameter_mm: float | None = None
+    configuration: str = ""
 
 
 @dataclass(frozen=True)
@@ -5845,10 +5846,16 @@ def export_flat_pattern_dxf(
 def generate_roller_part(
     spec: RollerSpec,
     output_path: str | Path,
+    *,
+    configuration_name: str | None = None,
 ) -> RollerGenerationResult:
     if not on_task_sta():
         return run_on_task_sta(
-            lambda: generate_roller_part(spec, output_path),
+            lambda: generate_roller_part(
+                spec,
+                output_path,
+                configuration_name=configuration_name,
+            ),
             timeout=SW_SESSION_CALL_TIMEOUT_SEC,
             task_name="generate_roller_part",
         )
@@ -6569,6 +6576,21 @@ def generate_roller_part(
                     f"无法写入滚筒参数自定义属性：{name}。"
                 )
 
+        from part_verification import (
+            PostSaveComDisconnect,
+            PostSaveRebindFailed,
+            apply_part_configuration_name,
+            is_member_not_found,
+            read_active_document,
+            read_com_property,
+            rebind_model_after_save,
+        )
+
+        active_cfg_name = apply_part_configuration_name(
+            model,
+            configuration_name,
+            sys.modules[__name__],
+        )
         output.parent.mkdir(parents=True, exist_ok=True)
         if output.exists():
             raise FileExistsError(f"输出文件已存在：{output}")
@@ -6582,14 +6604,6 @@ def generate_roller_part(
         if lease is not None:
             lease.generation_saved = True
         logger.info("滚筒零件已保存：%s", output)
-        from part_verification import (
-            PostSaveComDisconnect,
-            PostSaveRebindFailed,
-            is_member_not_found,
-            read_active_document,
-            read_com_property,
-            rebind_model_after_save,
-        )
 
         def _wrap_roller_model(raw):
             return None if raw is None else _as_interface(type_library, raw, "IModelDoc2")
@@ -6667,6 +6681,7 @@ def generate_roller_part(
             bounds,
             layout.tube_length_mm,
             layout.sprocket_outer_diameter_mm,
+            active_cfg_name,
         )
     except (SolidWorksGenerationError, ValueError, FileExistsError, SessionOwnershipError):
         raise

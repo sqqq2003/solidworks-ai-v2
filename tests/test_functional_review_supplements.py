@@ -283,6 +283,7 @@ class DesktopAndWorkbenchIntegrationTests(unittest.TestCase):
                 "part_delivery": bundle,
                 "reopen": {
                     "status": "reopen_dimensions_verified",
+                    "active_configuration": "默认",
                     "dimensions_mm": [50.0, 50.0, 600.0],
                     "geometry_verified": False,
                 },

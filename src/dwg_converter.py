@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import math
 import os
 import shutil
 import subprocess
@@ -15,6 +17,114 @@ class DwgConversionError(RuntimeError):
 
 class DwgSessionOwnershipError(DwgConversionError, SessionOwnershipError):
     """An unavailable owned converter, while preserving the ownership contract."""
+
+
+LAST_DWG_CONVERSION_RECEIPT: dict[str, Any] | None = None
+
+
+def last_dwg_conversion_receipt() -> dict[str, Any] | None:
+    return dict(LAST_DWG_CONVERSION_RECEIPT) if LAST_DWG_CONVERSION_RECEIPT is not None else None
+
+
+def _is_real_com_dispatch(obj: Any) -> bool:
+    return hasattr(getattr(obj, "_oleobj_", None), "QueryInterface")
+
+
+def _com_bool_failed(result: Any) -> bool:
+    if result is False:
+        return True
+    if type(result) is int and result == 0:
+        return True
+    return False
+
+
+def _inspect_sheet_entity_counts(d_doc: Any, sheets: list[str], tlb: Any = None) -> dict[str, int] | None:
+    """只读统计各图纸页中的用户草图/注解/子视图图元数；不具备查询接口的简单桩返回 None。"""
+    if hasattr(d_doc, "sheet_entity_counts") and isinstance(d_doc.sheet_entity_counts, dict):
+        return {str(k): int(v) for k, v in d_doc.sheet_entity_counts.items()}
+    if not hasattr(d_doc, "GetViews"):
+        return None
+    from solidworks_generator import _as_interface, _com_read
+
+    raw_views = _com_read(d_doc, "GetViews")
+    if not isinstance(raw_views, (list, tuple)) or len(raw_views) != len(sheets):
+        return None
+    counts: dict[str, int] = {}
+    for s_name, sheet_views in zip(sheets, raw_views):
+        views_tuple = tuple(sheet_views or ())
+        total = max(0, len(views_tuple) - 1)
+        for v_raw in views_tuple:
+            view = _as_interface(tlb, v_raw, "IView") if (tlb is not None and _is_real_com_dispatch(v_raw)) else v_raw
+            if hasattr(view, "GetSketch"):
+                sk_raw = _com_read(view, "GetSketch")
+                if sk_raw is not None:
+                    sk = _as_interface(tlb, sk_raw, "ISketch") if (tlb is not None and _is_real_com_dispatch(sk_raw)) else sk_raw
+                    if hasattr(sk, "GetSketchSegments"):
+                        total += len(_com_read(sk, "GetSketchSegments") or ())
+                    if hasattr(sk, "GetSketchPoints2"):
+                        total += len(_com_read(sk, "GetSketchPoints2") or ())
+                    if hasattr(sk, "GetSketchBlockInstances"):
+                        total += len(_com_read(sk, "GetSketchBlockInstances") or ())
+            if hasattr(view, "GetNoteCount"):
+                total += int(_com_read(view, "GetNoteCount") or 0)
+            elif hasattr(view, "GetNotes"):
+                total += len(_com_read(view, "GetNotes") or ())
+            if hasattr(view, "GetDimensionCount4"):
+                total += int(_com_read(view, "GetDimensionCount4") or 0)
+        counts[s_name] = total
+    return counts
+
+
+def _select_dwg_export_sheet(
+    sheets: list[str],
+    entity_counts: dict[str, int] | None,
+    explicit_sheet: str | None = None,
+) -> tuple[str, str, list[str]]:
+    """选择要导出的唯一图纸页；绝不根据 Sheet1/图纸1 名称删除或盲目丢弃含真实内容的页面。"""
+    if not sheets:
+        raise DwgConversionError("DWG 导入后没有任何可用图纸页。")
+    content_sheets = (
+        [s for s in sheets if entity_counts.get(s, 0) > 0]
+        if entity_counts is not None
+        else []
+    )
+    if explicit_sheet is not None:
+        wanted = explicit_sheet.strip()
+        if wanted not in sheets:
+            raise DwgConversionError(f"请求的图纸页 {wanted!r} 不在导入页列表 {sheets} 中。")
+        return wanted, "explicit_sheet_requested", content_sheets
+
+    model_candidates = [s for s in sheets if s.casefold() in {"model", "模型"}]
+    if model_candidates:
+        m_sheet = model_candidates[0]
+        if entity_counts is None or entity_counts.get(m_sheet, 0) > 0:
+            return m_sheet, "model_space_sheet", content_sheets
+        # Model 页确认为空（0 图元），检查布局页是否有唯一真实内容页
+        if len(content_sheets) == 1:
+            return content_sheets[0], "unique_non_empty_layout_sheet", content_sheets
+        if len(content_sheets) > 1:
+            raise DwgConversionError(
+                f"DWG 模型空间为空且多个布局页均含内容 {content_sheets}（含 Sheet1/图纸1 等原始内容），拒绝盲目择一或删除；请显式指定导出页。"
+            )
+        return m_sheet, "empty_model_space_sheet", content_sheets
+
+    # 无 Model 页：优先按实测图元数识别真实内容页（即使名为 Sheet1 / 图纸1 也必须保留并可选中）
+    if entity_counts is not None:
+        if len(content_sheets) == 1:
+            return content_sheets[0], "unique_non_empty_sheet", content_sheets
+        if len(content_sheets) > 1:
+            raise DwgConversionError(
+                f"DWG 不含 Model 页且存在多个非空图纸页 {content_sheets}，拒绝按名称猜测或删除任何页面；请显式指定导出页。"
+            )
+        if len(sheets) == 1:
+            return sheets[0], "single_imported_sheet", content_sheets
+        raise DwgConversionError(f"DWG 各图纸页 {sheets} 均未检出有效图元且无 Model 页，拒绝盲目转换。")
+
+    if len(sheets) == 1:
+        return sheets[0], "single_imported_sheet", content_sheets
+    raise DwgConversionError(
+        f"DWG 含多个布局页 {sheets} 且缺少 Model 页与图元统计接口，拒绝按名称猜测导出页。"
+    )
 
 
 def _open_document_titles(solidworks: Any) -> set[str]:
@@ -89,15 +199,22 @@ def convert_dwg_with_libredwg(source: str | Path, target: str | Path) -> None:
     raise DwgConversionError(f"LibreDWG 转换 DWG 失败：{last_error}")
 
 
-def convert_dwg_with_solidworks(source: str | Path, target: str | Path) -> None:
+def convert_dwg_with_solidworks(
+    source: str | Path,
+    target: str | Path,
+    *,
+    sheet_name: str | None = None,
+) -> dict[str, Any]:
     """Convert only inside an already proved task-owned SW session.
 
     The CLI owns launch/STA/lifetime. Never Dispatch a second application or
     downgrade the proved lease to a shared connection during DWG conversion.
     """
+    global LAST_DWG_CONVERSION_RECEIPT
     import sw_session
     from solidworks_generator import _com_read
 
+    LAST_DWG_CONVERSION_RECEIPT = None
     source_path = Path(source).resolve()
     target_path = Path(target).resolve()
     if not source_path.is_file():
@@ -105,92 +222,199 @@ def convert_dwg_with_solidworks(source: str | Path, target: str | Path) -> None:
     if source_path == target_path or target_path.exists():
         raise DwgConversionError("DWG 转换输出必须是新文件，不能覆盖源文件或已有文件。")
     if not sw_session.on_task_sta():
-        sw_session.run_on_task_sta(
-            lambda: convert_dwg_with_solidworks(source, target),
+        return sw_session.run_on_task_sta(
+            lambda: convert_dwg_with_solidworks(source, target, sheet_name=sheet_name),
             timeout=sw_session.SW_SESSION_CALL_TIMEOUT_SEC,
             task_name="convert_dwg_with_solidworks",
         )
-        return
     lease = sw_session.current_lease()
     if lease is None or lease.native_launch is None:
         raise DwgSessionOwnershipError(
             "DWG 转换尚未建立任务独占 SolidWorks 会话。请在任务设置中指定 "
             "SLDWORKS.exe（命令行 --sw-exe），或安装 LibreDWG，或先另存为 DXF。"
         )
+    source_sha_before = hashlib.sha256(source_path.read_bytes()).hexdigest()
     sw_session.require_model_write(lease)
     solidworks, _ = lease.native_launch.reconnect(lease)
     imported_document: Any = None
     imported_title: str | None = None
     prev_multisheet: tuple[Any, int] | None = None
     stage = "枚举已有文档"
+    receipt: dict[str, Any] = {
+        "source_path": str(source_path),
+        "target_path": str(target_path),
+        "source_sha256": source_sha_before,
+        "deleted_sheets": [],
+    }
     try:
         existing_titles = _open_document_titles(solidworks)
+        existing_active = _com_read(solidworks, "ActiveDoc")
         stage = "创建 DWG 导入设置"
         import_data = solidworks.GetImportFileData(str(source_path))
         if import_data is None:
             raise DwgConversionError("SolidWorks 未能为此 DWG 创建导入设置。")
-        is_real_com_import = hasattr(import_data, "_oleobj_")
-        if is_real_com_import:
-            try:
-                from solidworks_generator import _as_interface, ensure_solidworks_typelib
 
-                tlb = ensure_solidworks_typelib()
-                typed_import = _as_interface(tlb, import_data, "IImportDxfDwgData")
-                typed_import.SetSheetScale("", 1.0, 1.0)
-            except Exception:
-                pass
+        tlb: Any = None
+        if _is_real_com_dispatch(import_data):
+            stage = "设置 DWG 导入 1:1 比例 (SetSheetScale)"
+            from solidworks_generator import _as_interface, ensure_solidworks_typelib
+
+            tlb = ensure_solidworks_typelib()
+            typed_import = _as_interface(tlb, import_data, "IImportDxfDwgData")
+            scale_ok = typed_import.SetSheetScale("", 1.0, 1.0)
+            if _com_bool_failed(scale_ok):
+                raise DwgConversionError(
+                    f"SolidWorks 处理 DWG 在“{stage}”阶段失败：SetSheetScale 返回失败。"
+                )
+        elif hasattr(import_data, "SetSheetScale"):
+            stage = "设置 DWG 导入 1:1 比例 (SetSheetScale)"
+            scale_ok = import_data.SetSheetScale("", 1.0, 1.0)
+            if _com_bool_failed(scale_ok):
+                raise DwgConversionError(
+                    f"SolidWorks 处理 DWG 在“{stage}”阶段失败：SetSheetScale 返回失败。"
+                )
+
         sw_session.require_model_write(lease)
-        stage = "导入 DWG"
+        stage = "导入 DWG (LoadFile3)"
         loaded = solidworks.LoadFile3(str(source_path), "", import_data)
         stage = "读取导入的活动文档"
         document = _com_read(solidworks, "ActiveDoc")
         if document is not None:
             title = str(_com_read(document, "GetTitle"))
-            if title and title not in existing_titles:
+            is_distinct_doc = (
+                bool(title)
+                and title not in existing_titles
+                and (existing_active is None or document is not existing_active)
+            )
+            if is_distinct_doc:
                 imported_document = document
                 imported_title = title
                 # Register immediately, before the next inventory/write guard,
                 # including failed imports and failed saves that need cleanup.
                 lease.note_owned_document(title, handle_id=id(document))
         if not loaded:
-            raise DwgConversionError("SolidWorks 未能导入此 DWG 文件。")
+            raise DwgConversionError(f"SolidWorks 处理 DWG 在“{stage}”阶段失败：未能导入此 DWG 文件。")
         if document is None:
             raise DwgConversionError("DWG 已导入，但 SolidWorks 没有返回活动文档。")
         if imported_document is None:
-            raise DwgConversionError("DWG 没有返回本任务新建的文档；拒绝修改已有文档。")
+            raise DwgConversionError("DWG 没有返回本任务新建的文档；拒绝把旧活动图纸当作有效转换。")
         stage = "核对导入文档类型"
         if _com_read(document, "GetType") != 3:
             raise DwgConversionError("SolidWorks 没有将此 DWG 作为工程图导入。")
-        if is_real_com_import and hasattr(document, "_oleobj_"):
-            try:
+
+        has_sheet_controls = _is_real_com_dispatch(document) or any(
+            hasattr(document, attr)
+            for attr in ("GetSheetNames", "ActivateSheet", "SetupSheet5", "GetCurrentSheet")
+        )
+        if has_sheet_controls:
+            if _is_real_com_dispatch(document):
                 from solidworks_generator import _as_interface, ensure_solidworks_typelib
 
-                tlb = ensure_solidworks_typelib()
+                if tlb is None:
+                    tlb = ensure_solidworks_typelib()
                 typed_app = _as_interface(tlb, solidworks, "ISldWorks")
-                m_doc = _as_interface(tlb, document, "IModelDoc2")
                 d_doc = _as_interface(tlb, document, "IDrawingDoc")
-                sheets = [str(s) for s in (d_doc.GetSheetNames() or ())]
-                if sheets:
-                    non_blank = [s for s in sheets if s not in {"图纸1", "Sheet1"}]
-                    target_sheet = "Model" if "Model" in sheets else (non_blank[0] if non_blank else sheets[-1])
-                    d_doc.ActivateSheet(target_sheet)
-                    for s_name in sheets:
-                        if s_name != target_sheet and s_name in {"图纸1", "Sheet1"}:
-                            if m_doc.Extension.SelectByID2(s_name, "SHEET", 0.0, 0.0, 0.0, False, 0, None, 0):
-                                m_doc.Extension.DeleteSelection2(0)
-                    cur_sheet = _as_interface(tlb, d_doc.GetCurrentSheet(), "ISheet")
-                    cur_name = str(cur_sheet.GetName())
-                    props = list(cur_sheet.GetProperties2())
-                    # 13 = swDwgTemplateNone: 剥离 SolidWorks 默认 GB 模板图框网格，保留 DWG 原始 1:1 几何
-                    d_doc.SetupSheet5(cur_name, 12, 13, 1.0, 1.0, True, "", float(props[5]), float(props[6]), "", True)
+            else:
+                typed_app = solidworks
+                d_doc = document
+
+            stage = "枚举与识别 DWG 图纸页"
+            sheets = [str(s) for s in (_com_read(d_doc, "GetSheetNames") or ())]
+            entity_counts = _inspect_sheet_entity_counts(d_doc, sheets, tlb)
+            target_sheet, selection_reason, content_sheets = _select_dwg_export_sheet(
+                sheets,
+                entity_counts,
+                explicit_sheet=sheet_name,
+            )
+
+            stage = "激活目标图纸页 (ActivateSheet)"
+            act_ok = d_doc.ActivateSheet(target_sheet)
+            if _com_bool_failed(act_ok):
+                raise DwgConversionError(
+                    f"SolidWorks 处理 DWG 在“{stage}”阶段失败：无法激活图纸页 {target_sheet!r}。"
+                )
+
+            stage = "读取当前激活页属性"
+            raw_cur = _com_read(d_doc, "GetCurrentSheet")
+            if raw_cur is None:
+                raise DwgConversionError(f"SolidWorks 处理 DWG 在“{stage}”阶段失败：GetCurrentSheet 为空。")
+            cur_sheet = _as_interface(tlb, raw_cur, "ISheet") if (tlb is not None and _is_real_com_dispatch(raw_cur)) else raw_cur
+            cur_name = str(_com_read(cur_sheet, "GetName"))
+            if cur_name != target_sheet:
+                raise DwgConversionError(
+                    f"SolidWorks 处理 DWG 在“{stage}”阶段失败：激活页读回 {cur_name!r} 与目标页 {target_sheet!r} 不一致。"
+                )
+            props = list(_com_read(cur_sheet, "GetProperties2") or ())
+            if len(props) < 7:
+                raise DwgConversionError(
+                    f"SolidWorks 处理 DWG 在“{stage}”阶段失败：图纸页属性数组长度不足（{len(props)}）。"
+                )
+
+            stage = "设置无模板图框与 1:1 图纸比例 (SetupSheet5)"
+            # 13 = swDwgTemplateNone: 剥离 SolidWorks 默认 GB 模板图框网格，保留原始 1:1 几何且不删除任何已有页面
+            setup_ok = d_doc.SetupSheet5(
+                target_sheet,
+                12,
+                13,
+                1.0,
+                1.0,
+                True,
+                "",
+                float(props[5]),
+                float(props[6]),
+                "",
+                True,
+            )
+            if _com_bool_failed(setup_ok):
+                raise DwgConversionError(
+                    f"SolidWorks 处理 DWG 在“{stage}”阶段失败：SetupSheet5 返回失败。"
+                )
+
+            stage = "读回核验激活页名、图框与 1:1 比例"
+            raw_after = _com_read(d_doc, "GetCurrentSheet")
+            cur_after = _as_interface(tlb, raw_after, "ISheet") if (tlb is not None and _is_real_com_dispatch(raw_after)) else raw_after
+            readback_name = str(_com_read(cur_after, "GetName"))
+            props_after = list(_com_read(cur_after, "GetProperties2") or ())
+            if readback_name != target_sheet:
+                raise DwgConversionError(
+                    f"SolidWorks 处理 DWG 在“{stage}”阶段失败：设置后活动页变为 {readback_name!r}（期望 {target_sheet!r}）。"
+                )
+            if len(props_after) < 4 or not (
+                math.isclose(float(props_after[2]), 1.0, abs_tol=1e-6)
+                and math.isclose(float(props_after[3]), 1.0, abs_tol=1e-6)
+            ):
+                raise DwgConversionError(
+                    f"SolidWorks 处理 DWG 在“{stage}”阶段失败：读回比例 {props_after[2:4]} 非 1:1。"
+                )
+            if len(props_after) > 1 and int(round(float(props_after[1]))) != 13:
+                raise DwgConversionError(
+                    f"SolidWorks 处理 DWG 在“{stage}”阶段失败：读回模板标志 {props_after[1]} 非 swDwgTemplateNone(13)。"
+                )
+
+            if hasattr(typed_app, "GetUserPreferenceIntegerValue") and hasattr(typed_app, "SetUserPreferenceIntegerValue"):
+                stage = "设置单页 DXF 导出选项 (swDxfActiveSheetOnly)"
                 old_opt = int(typed_app.GetUserPreferenceIntegerValue(253))
-                typed_app.SetUserPreferenceIntegerValue(253, 0)  # swDxfMultiSheetOption = swDxfActiveSheetOnly
+                set_opt_ok = typed_app.SetUserPreferenceIntegerValue(253, 0)
+                if _com_bool_failed(set_opt_ok):
+                    raise DwgConversionError(
+                        f"SolidWorks 处理 DWG 在“{stage}”阶段失败：无法设置单页导出选项。"
+                    )
                 prev_multisheet = (typed_app, old_opt)
-            except Exception:
-                pass
+
+            receipt.update(
+                all_sheets=sheets,
+                sheet_entity_counts=entity_counts,
+                content_sheets=content_sheets,
+                selected_sheet=target_sheet,
+                selection_reason=selection_reason,
+                readback_sheet=readback_name,
+                readback_scale=[float(props_after[2]), float(props_after[3])],
+                readback_template_in=int(round(float(props_after[1]))),
+            )
+
         target_path.parent.mkdir(parents=True, exist_ok=True)
         sw_session.require_model_write(lease)
-        stage = "保存 DXF"
+        stage = "保存 DXF (SaveAs3)"
         save_errors = document.SaveAs3(str(target_path), 0, 1)
         # SaveAs may rename the same document even if it reports an error.
         stage = "读取保存后的文档标题"
@@ -199,12 +423,21 @@ def convert_dwg_with_solidworks(source: str | Path, target: str | Path) -> None:
             lease.rename_owned(imported_title, saved_title)
             imported_title = saved_title
         if save_errors != 0:
-            raise DwgConversionError(f"SolidWorks 导出 DXF 失败，错误代码：{save_errors}。")
+            target_path.unlink(missing_ok=True)
+            raise DwgConversionError(f"SolidWorks 在“保存 DXF (SaveAs3)”阶段失败，错误代码：{save_errors}。")
         if not target_path.is_file() or target_path.stat().st_size == 0:
             raise DwgConversionError("SolidWorks 未生成有效的 DXF 导出文件。")
+        source_sha_after = hashlib.sha256(source_path.read_bytes()).hexdigest()
+        if source_sha_after != source_sha_before:
+            raise DwgConversionError("DWG 转换期间源文件的哈希发生变化，违反只读红线。")
+        receipt["source_sha256_unchanged"] = True
+        LAST_DWG_CONVERSION_RECEIPT = dict(receipt)
+        return receipt
     except (DwgConversionError, sw_session.SessionOwnershipError):
+        target_path.unlink(missing_ok=True)
         raise
     except Exception as error:
+        target_path.unlink(missing_ok=True)
         raise DwgConversionError(f"SolidWorks 处理 DWG 在“{stage}”阶段出错：{error}") from error
     finally:
         if prev_multisheet is not None:

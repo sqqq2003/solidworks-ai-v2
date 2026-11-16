@@ -245,8 +245,13 @@ def explain_task_result(row):
             roller_extra=''
             if isinstance(analysis.get('roller_variants'),list) and analysis['roller_variants']:
                 roller_extra=f"；候选滚筒规格：{len(analysis['roller_variants'])}"
+            detector_block=''
+            if isinstance(analysis.get('detectors'),dict):
+                from part_detector_status import format_detector_lines
+                detector_block='\n识别器分项状态：\n'+'\n'.join(format_detector_lines(analysis['detectors']))
             return (title+'\n候选轮廓：'+str(analysis.get('profile_count','未知'))+
                     '；候选折弯线：'+str(analysis.get('bend_line_count','未知'))+roller_extra+
+                    detector_block+
                     ('\n提醒：'+'；'.join(map(str,warnings)) if warnings else '')+
                     '\n候选线条需逐项核对，尚未生成或验收 SolidWorks 模型。')
     if status=='planned':
