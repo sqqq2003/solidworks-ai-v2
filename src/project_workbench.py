@@ -15,7 +15,7 @@ import uuid
 import threading
 
 ROOT = Path(__file__).resolve().parents[1]
-MODES = {'sheet','roller','turned'}
+MODES = {'sheet','roller','turned','tube'}
 
 
 def uses_native_session(job):
@@ -350,7 +350,7 @@ def build_command(job: dict, *, root=ROOT):
             cmd.append('--flip')
     if kind == 'roller' and job.get('allow_inferred') is True:
         cmd.append('--allow-inferred')
-    if kind in {'roller','turned'}:
+    if kind in {'roller','turned','tube'}:
         variant = job.get('variant',0)
         if type(variant) is not int or variant < 0:
             raise ValueError('variant is a nonnegative zero-based integer')

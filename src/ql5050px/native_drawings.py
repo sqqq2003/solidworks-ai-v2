@@ -236,7 +236,13 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
                               'configuration':configuration}
                 if bom_evidence['rows']<=1:
                     raise RuntimeError('native BOM has no component data rows')
+                try:
+                    bom_evidence['cells']=[[str(native_table.Text(r,c)).strip() for c in range(bom_evidence['columns'])]
+                                           for r in range(bom_evidence['rows'])]
+                except Exception:
+                    pass
                 if task.get('bom_position_mm'):
+                    from .drawing_verification import default_title_block_mm
                     position=read_annotation_position(native_table)
                     bx,by=[float(v)*1000 for v in position[:2]]
                     tw=sum(float(native_table.GetColumnWidth(c))*1000 for c in range(bom_evidence['columns']))
@@ -245,7 +251,13 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
                     frame=layout_evidence['frame_bounds_mm']
                     if not all(math.isfinite(v) for v in bounds) or tw<=0 or th<=0 or bounds[0]<frame[0] or bounds[1]<frame[1] or bounds[2]>frame[2] or bounds[3]>frame[3]:
                         raise RuntimeError('BOM exceeds drawing frame')
-                    verify_view_layout(drawing,{**task,'reserved_rectangles_mm':task.get('reserved_rectangles_mm',[])+[bounds]},views)
+                    base_reserved=list(task.get('reserved_rectangles_mm',[default_title_block_mm(task['width_mm'])]))
+                    reserved_with_bom=base_reserved+[bounds]
+                    if task.get('auto_layout'):
+                        task['reserved_rectangles_mm']=reserved_with_bom
+                        layout_evidence=lock_view_layout(drawing,task,views)
+                    else:
+                        verify_view_layout(drawing,{**task,'reserved_rectangles_mm':reserved_with_bom},views)
                     bom_evidence['bounds_mm']=bounds
                 _evidence.data['annotations'].append(annotation_evidence(native_table,'bom',{'linked':True}))
             for balloon in task['balloons']:

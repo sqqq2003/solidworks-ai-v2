@@ -264,7 +264,8 @@ def _settle_auto_layout(drawing, task, views):
             measured=confirmed
         try:
             centers=first_angle_layout(task['width_mm'], task['height_mm'], {name:item['size'] for name,item in measured.items()},
-                                       gap=float(task.get('view_gap_mm',10)),centered=bool(task.get('center_views')))
+                                       gap=float(task.get('view_gap_mm',10)),centered=bool(task.get('center_views')),
+                                       extra_reserved=reserved)
         except ValueError as error:
             _refuse_measured(measured, error, task)
         previous=measured

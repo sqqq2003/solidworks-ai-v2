@@ -56,10 +56,10 @@ def emit(event: str, **payload: object) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="钣金 / 滚筒零件一键生成（SolidWorks 插件后端）")
+    parser = argparse.ArgumentParser(description="钣金 / 滚筒 / 车件 / 方管零件一键生成（SolidWorks 插件后端）")
     from app_logging import project_version
     parser.add_argument("--version", action="version", version=project_version(Path(__file__).resolve().parents[1]))
-    parser.add_argument("--mode", choices=("sheet", "roller", "turned"), required=True)
+    parser.add_argument("--mode", choices=("sheet", "roller", "turned", "tube"), required=True)
     parser.add_argument("--input", required=True, help="DWG / DXF 图纸路径")
     parser.add_argument("--out", help="输出 .SLDPRT 路径；--analyze-only 时可省略")
     parser.add_argument("--plan-only", action="store_true", help="只输出特征计划；DWG 在显式指定 --sw-exe 时允许转换，不生成零件")
@@ -629,6 +629,76 @@ def run_turned(args: argparse.Namespace) -> int:
     return 3 if build.warnings or verification is None else 0
 
 
+def run_tube(args: argparse.Namespace) -> int:
+    from square_tube_part import (
+        discover_square_tubes,
+        expected_tube_volume_mm3,
+        generate_square_tube_part,
+    )
+
+    emit("progress", message="正在识别方管/矩管规格…")
+    analysis = analyze_cad_file(args.input)
+    specs = discover_square_tubes(analysis)
+    if args.analyze_only:
+        emit(
+            "analysis",
+            kind="tube",
+            parts=[
+                {
+                    "index": idx,
+                    "label": item.label,
+                    "section": item.section_text,
+                    "outer_width_mm": item.outer_width_mm,
+                    "outer_height_mm": item.outer_height_mm,
+                    "wall_thickness_mm": item.wall_thickness_mm,
+                    "length_mm": item.length_mm,
+                    "miter_start_deg": item.miter_start_deg,
+                    "miter_end_deg": item.miter_end_deg,
+                    "hole_count": len(item.holes),
+                }
+                for idx, item in enumerate(specs)
+            ],
+        )
+        return 0
+    if not 0 <= args.variant < len(specs):
+        raise ValueError("方管 --variant 超出范围（从 0 开始）")
+    spec = specs[args.variant]
+    pending = ["material_confirmation"] if not spec.material_note else ["material_engineering_signoff"]
+    if args.plan_only:
+        emit(
+            "plan",
+            kind="tube",
+            plan=asdict(spec),
+            expected_volume_mm3=round(expected_tube_volume_mm3(spec), 2),
+            pending=pending,
+            cad_executed=False,
+        )
+        return 0
+    if not args.out:
+        raise ValueError("方管生成需要 --out 新零件路径")
+    emit("progress", message=f"方管 {spec.section_text} L={spec.length_mm:g} mm，开始生成…")
+    result = generate_square_tube_part(spec, args.out)
+    verification = None
+    if args.verify_reopen:
+        from part_verification import verify_saved_part
+
+        verification = verify_saved_part(result.path, expected_dims_mm=result.bounds_mm)
+    emit(
+        "done",
+        kind="tube",
+        path=str(result.path),
+        section=result.section_text,
+        expected_volume_mm3=result.expected_volume_mm3,
+        measured_volume_mm3=result.measured_volume_mm3,
+        configuration=result.configuration,
+        reopen=verification,
+        mechanical_acceptance="unverified",
+        status=verification["status"] if verification else "generated_unverified",
+        message=f"方管零件已生成：{Path(result.path).name}",
+    )
+    return 0 if verification is not None else 3
+
+
 def _preflight_reviewed_sheet(args):
     """Reject invalid reviewed geometry before allocating an owned CAD session.
 
@@ -734,7 +804,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.mode == "sheet" and args.batch:
             runner = run_sheet_batch
         else:
-            runner = {"sheet": run_sheet, "roller": run_roller, "turned": run_turned}[args.mode]
+            runner = {"sheet": run_sheet, "roller": run_roller, "turned": run_turned, "tube": run_tube}[args.mode]
         needs_conversion = Path(args.input).suffix.casefold() == '.dwg'
         if args.sw_exe is not None and (needs_conversion or (not args.analyze_only and not args.plan_only)):
             from sw_owned_launch import owned_solidworks

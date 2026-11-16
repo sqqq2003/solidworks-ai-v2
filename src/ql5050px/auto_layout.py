@@ -71,15 +71,15 @@ def _outside_frame(box, width, height):
     return box[0]<frame[0]-.1 or box[1]<frame[1]-.1 or box[2]>frame[2]+.1 or box[3]>frame[3]+.1
 
 
-def _clean(boxes, width, height):
-    title=[width-180, 0, width, 60]
+def _clean(boxes, width, height, extra_reserved=()):
+    reserved=[[width-180, 0, width, 60], *[list(r) for r in extra_reserved]]
     names=list(boxes)
-    if any(_outside_frame(box, width, height) or rectangles_overlap(box, title) for box in boxes.values()):
+    if any(_outside_frame(box, width, height) or any(rectangles_overlap(box, area) for area in reserved) for box in boxes.values()):
         return False
     return not any(rectangles_overlap(boxes[a], boxes[b]) for i,a in enumerate(names) for b in names[i+1:])
 
 
-def first_angle_layout(width, height, sizes, gap=10, *, centered=False):
+def first_angle_layout(width, height, sizes, gap=10, *, centered=False, extra_reserved=()):
     if set(sizes)!={'front','top','right'}:raise ValueError('three standard views required')
     if any(len(v)!=2 or any(not math.isfinite(n) or n<=0 for n in v) for v in sizes.values()):
         raise ValueError('positive finite view sizes required')
@@ -106,5 +106,5 @@ def first_angle_layout(width, height, sizes, gap=10, *, centered=False):
         if left<25-.1 or bottom<10-.1:continue
         if left+group_w>width-10+.1 or bottom+group_h>height-10+.1:continue
         centers,_,_=_arranged(sizes, gap, left, bottom)
-        if _clean(_boxes(centers, sizes), width, height):return centers
+        if _clean(_boxes(centers, sizes), width, height, extra_reserved=extra_reserved):return centers
     _refuse(sizes)

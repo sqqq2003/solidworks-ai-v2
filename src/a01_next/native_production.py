@@ -229,9 +229,15 @@ class A01ProductionDriver(ManufacturingDriver):
                 if str(read_member(feature,'GetTypeName2'))=='MateGroup':walk(read_member(feature,'GetFirstSubFeature'))
                 feature=read_member(feature,'GetNextFeature')
             if errors:raise RuntimeError('native mate feature errors: '+str(errors))
-            manager=read_member(model,'InterferenceDetectionManager')
+            from solidworks_generator import _as_interface,ensure_solidworks_typelib
+            asm_target=_as_interface(ensure_solidworks_typelib(),model,'IAssemblyDoc') if hasattr(model,'_oleobj_') else model
+            manager=read_member(asm_target,'InterferenceDetectionManager')
             manager.TreatCoincidenceAsInterference=False
-            hits=manager.GetInterferences() or []
+            try:
+                hits=manager.GetInterferences() or []
+            finally:
+                done=getattr(manager,'Done',None)
+                if callable(done):done()
             return dict(reopened=True,rebuilt=True,mate_feature_errors=errors,
                 interference_count=len(hits),motion='unverified',engineering_acceptance='unverified')
         finally:self.close_document(model)
