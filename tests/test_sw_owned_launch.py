@@ -36,6 +36,21 @@ class OwnedLaunchTests(unittest.TestCase):
             client.Dispatch.return_value=SimpleNamespace(GetProcessID=123)
             self.assertIsNone(_native_candidate(43210))
 
+    def test_read_pid_falls_back_to_typelib_when_dynamic_dispatch_raises_unknown_attr(self):
+        from sw_owned_launch import _read_pid
+        from sw_session import ComSessionDisconnected
+        class DeadDynamic:
+            _oleobj_ = object()
+            def __getattr__(self, name):
+                raise AttributeError(f'<unknown>.{name}')
+        with patch('solidworks_generator.ensure_solidworks_typelib', return_value=object()), \
+             patch('solidworks_generator._as_interface', return_value=SimpleNamespace(GetProcessID=lambda: 27292)):
+            self.assertEqual(_read_pid(DeadDynamic()), 27292)
+        with patch('solidworks_generator.ensure_solidworks_typelib', return_value=object()), \
+             patch('solidworks_generator._as_interface', side_effect=RuntimeError('dead proxy')):
+            with self.assertRaises(ComSessionDisconnected):
+                _read_pid(DeadDynamic())
+
     def setUp(self):
         sw_session.reset_for_tests()
         self.addCleanup(sw_session.reset_for_tests)

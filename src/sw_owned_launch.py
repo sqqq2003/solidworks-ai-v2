@@ -72,10 +72,29 @@ def _native_candidate(pid):
 
 def _read_pid(app):
     """Read the owned PID. A dead IDispatch becomes ComSessionDisconnected."""
-    from sw_session import normalize_com_disconnect
+    from sw_session import ComSessionDisconnected, normalize_com_disconnect
     try:
         value = getattr(app, 'GetProcessID')
         return int(value() if callable(value) else value)
+    except AttributeError as exc:
+        if hasattr(app, '_oleobj_'):
+            try:
+                from solidworks_generator import _as_interface, ensure_solidworks_typelib
+                typed = _as_interface(ensure_solidworks_typelib(), app, 'ISldWorks')
+                value = typed.GetProcessID
+                return int(value() if callable(value) else value)
+            except Exception as inner:
+                normalized = normalize_com_disconnect(inner)
+                if normalized is not None:
+                    raise normalized from inner
+                if '<unknown>.' in str(exc):
+                    disconnected = ComSessionDisconnected(
+                        'owned COM server disconnected; writes refused; ExitApp was not called'
+                    )
+                    disconnected.hresult = -2147220995
+                    raise disconnected from inner
+                raise
+        raise
     except Exception as exc:
         normalized = normalize_com_disconnect(exc)
         if normalized is not None:
