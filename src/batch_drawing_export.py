@@ -203,7 +203,7 @@ def export_batch_drawings(
     render_png: bool = True,
 ) -> dict[str, Any]:
     """T-DRW-07 / T-DRW-04 / T-DRW-06：在隔离会话串行执行批量出图，逐件记录成功与失败，绝不混用旧配置。"""
-    from src.ql5050px.drawing_trial import TrialDriver, require_no_running_solidworks, trial_task
+    from src.ql5050px.drawing_trial import TrialDriver, trial_task
     from src.ql5050px.native_machine import read_member
     from sw_owned_launch import owned_solidworks
     from sw_session import current_lease, run_on_task_sta
@@ -226,7 +226,8 @@ def export_batch_drawings(
     preflight_proc = audit_sldworks_processes()
 
     def _job() -> dict[str, Any]:
-        require_no_running_solidworks()
+        # owned_solidworks 采用 new_process_alongside_existing + spawned_pid_rot_only 隔离绑定，
+        # 不触碰本机可能已打开或刚由前序任务留存的空载 SolidWorks 会话。
         out_root.mkdir(parents=True, exist_ok=False)
         driver_report: dict[str, Any] = {}
         item_results: list[dict[str, Any]] = []
