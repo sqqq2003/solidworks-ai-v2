@@ -216,14 +216,52 @@ def explain_task_result(row):
     if status=='reopen_sheet_parameters_verified':
         bundle=('\n下料资料目录：'+str(row.get('output_dir',''))+'\n已导出下料DXF、适用的折弯参考和工艺说明。'+_describe_hole_check(row.get('hole_check_status','not_recorded'),row.get('hole_check_reason'))) if row.get('sheet_delivery_verified') is True else ''
         return title+'\n已核对保存重开、板厚及适用的折弯半径、角度、位置和扣除参数。\n输出文件：'+str((row.get('artifact') or {}).get('path',''))+bundle+'\n完整尺寸链、孔槽及机械验收仍待核对，未批准生产。'
+    if status in {'reopen_dimensions_verified','reopened_rebuilt'}:
+        done=next((event for event in row.get('events',[]) if isinstance(event,dict) and event.get('event')=='done'),{})
+        reopen=done.get('reopen') or {}
+        dims=reopen.get('dimensions_mm') or []
+        dims_line=('\n重开实测包络：'+' × '.join(f'{float(v):.2f}' for v in dims)+' mm') if dims else ''
+        tube_line=''
+        if row.get('kind')=='tube' and done.get('section'):
+            vol=done.get('measured_volume_mm3')
+            tube_line='\n方管截面：'+str(done.get('section'))+(f'；实测体积：{float(vol):.1f} mm³' if isinstance(vol,(int,float)) else '')
+        bundle=('\n零件资料包目录：'+str(row.get('output_dir',''))+'\n已输出版本与配置绑定的模型副本、来源图纸副本及工艺说明。') if row.get('part_delivery_verified') is True else ''
+        return (title+'\n输出文件：'+str((row.get('artifact') or {}).get('path',done.get('path','')))
+                +dims_line+tube_line+bundle
+                +'\n已核对保存重开与实体包络；包络核对不代表完整几何或生产验收，未批准生产。')
     if status=='analyzed':
         analysis=next((event for event in row.get('events',[]) if isinstance(event,dict) and event.get('event')=='analysis'),None)
         if analysis:
             warnings=analysis.get('warnings') or []
+            if analysis.get('kind') in {'turned','tube'} and isinstance(analysis.get('parts'),list):
+                parts=analysis['parts']
+                brief='；'.join(
+                    f"#{p.get('index',0)} {p.get('label','')}({p.get('section') or ('L='+str(p.get('length_mm','?'))+'mm')})"
+                    for p in parts[:5]
+                )
+                return (title+f'\n识别候选规格：{len(parts)} 项'+(f'（{brief}）' if brief else '')
+                        +('\n提醒：'+'；'.join(map(str,warnings)) if warnings else '')
+                        +'\n请核对规格索引与关键尺寸，尚未生成或验收 SolidWorks 模型。')
+            roller_extra=''
+            if isinstance(analysis.get('roller_variants'),list) and analysis['roller_variants']:
+                roller_extra=f"；候选滚筒规格：{len(analysis['roller_variants'])}"
             return (title+'\n候选轮廓：'+str(analysis.get('profile_count','未知'))+
-                    '；候选折弯线：'+str(analysis.get('bend_line_count','未知'))+
+                    '；候选折弯线：'+str(analysis.get('bend_line_count','未知'))+roller_extra+
                     ('\n提醒：'+'；'.join(map(str,warnings)) if warnings else '')+
                     '\n候选线条需逐项核对，尚未生成或验收 SolidWorks 模型。')
+    if status=='planned':
+        plan_ev=next((event for event in row.get('events',[]) if isinstance(event,dict) and event.get('event')=='plan'),None)
+        if plan_ev:
+            pending=plan_ev.get('pending') or []
+            plan_obj=plan_ev.get('plan') if isinstance(plan_ev.get('plan'),dict) else {}
+            extra=''
+            if plan_ev.get('kind')=='tube' and plan_obj.get('length_mm'):
+                extra=f"\n截面：{plan_obj.get('outer_width_mm')}×{plan_obj.get('outer_height_mm')}×{plan_obj.get('wall_thickness_mm')} mm；总长：{plan_obj.get('length_mm'):g} mm"
+            elif plan_ev.get('kind')=='roller' and plan_obj.get('overall_length_mm'):
+                extra=f"\n滚筒类型：{plan_obj.get('roller_type','')}；总长：{plan_obj.get('overall_length_mm'):g} mm；筒径：{plan_obj.get('outer_diameter_mm'):g} mm"
+            return (title+extra
+                    +('\n待确认项：'+'、'.join(map(str,pending)) if pending else '\n关键计划参数已齐备，请人工复核确认后再执行原生生成。')
+                    +'\n当前仅生成特征计划，尚未执行 SolidWorks 建模。')
     if status in {'review_required','generated_unverified','degraded'}:
         artifact=row.get('artifact') or {}
         done=next((event for event in row.get('events',[]) if isinstance(event,dict) and event.get('event')=='done'),{})
@@ -265,6 +303,7 @@ class Workbench:
             'length':'1800','width':'900','height':'1500'}.items()}
         self.confirmed=tk.BooleanVar();self.flip=tk.BooleanVar();self.inferred=tk.BooleanVar();self.preserve_circle_holes=tk.BooleanVar();self.flat_only=tk.BooleanVar()
         self.sheet_delivery=tk.BooleanVar(value=False)
+        self.part_delivery=tk.BooleanVar(value=False)
         self.sheet_preview_events=queue.Queue();self.sheet_preview_token=0;self.sheet_preview_running=False
         self.batch_line_review_binding=None
         self.native_open=False;self.advanced_open=False;self.detail_open=False
@@ -311,6 +350,7 @@ class Workbench:
         self.flip.trace_add('write',self._invalidate);self.inferred.trace_add('write',self._invalidate)
         self.preserve_circle_holes.trace_add('write',self._invalidate)
         self.sheet_delivery.trace_add('write',self._invalidate)
+        self.part_delivery.trace_add('write',self._invalidate)
         self.flat_only.trace_add('write',self._flat_mode_changed)
         self.action.trace_add('write',self._action_changed)
         self.status.trace_add('write',self._status_tone);self._status_tone()
@@ -588,7 +628,7 @@ class Workbench:
         self.new_task_button.pack(fill='x',padx=16,pady=(0,12))
         self.label(nav,'设计空间',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(0,7))
         for key,(title,_) in MODES.items():
-            if key in {'roller','turned'}:continue
+            if key in {'roller','turned','tube'}:continue
             title={'sheet':'图纸转模型','ql5050px':'整机改型','parametric':'参数化建模'}.get(key,title)
             command=self.open_parametric_modeling if key=='parametric' else lambda k=key:self.switch_mode(k)
             button=self.button(nav,title,command,dark=True);button.configure(anchor='w',pady=7,padx=15)
@@ -751,9 +791,9 @@ class Workbench:
         self.canvas.bind('<Configure>',lambda e:self.canvas.itemconfigure(window,width=e.width))
         self.form.bind('<Configure>',lambda e:self.canvas.configure(scrollregion=self.canvas.bbox('all')))
         self.form_title=self.label(self.form,'项目交付',size=11,bold=True);self.form_title.grid(row=0,column=0,sticky='w',pady=(0,14))
-        self.part_selector=ttk.Combobox(self.form,values=('钣金零件','滚筒零件','车削零件','目标包络'),state='readonly')
+        self.part_selector=ttk.Combobox(self.form,values=('钣金零件','滚筒零件','车削零件','方管零件','目标包络'),state='readonly')
         self.part_selector.grid(row=1,column=0,sticky='ew',pady=(0,12))
-        self.part_selector.bind('<<ComboboxSelected>>',lambda e:self.switch_mode({'钣金零件':'sheet','滚筒零件':'roller','车削零件':'turned','目标包络':'parametric'}[self.part_selector.get()]))
+        self.part_selector.bind('<<ComboboxSelected>>',lambda e:self.switch_mode({'钣金零件':'sheet','滚筒零件':'roller','车削零件':'turned','方管零件':'tube','目标包络':'parametric'}[self.part_selector.get()]))
         self.files=tk.Frame(self.form,bg=WHITE);self.files.grid(row=2,column=0,sticky='ew');self.files.columnconfigure(0,weight=1)
         self.source_label=self.path_row(self.files,0,'source','项目配置 · JSON')
         self.output_label=self.path_row(self.files,1,'output','新输出目录')
@@ -798,6 +838,8 @@ class Workbench:
         self.native=tk.Frame(self.form,bg=WHITE);self.native.grid(row=9,column=0,sticky='ew',pady=(12,0));self.native.columnconfigure(0,weight=1)
         self.path_row(self.native,0,'sw_exe','SolidWorks 程序')
         self.flip_check=ttk.Checkbutton(self.native,text='反向折弯',variable=self.flip);self.flip_check.grid(row=1,column=0,sticky='w',pady=6)
+        self.part_delivery_check=ttk.Checkbutton(self.native,text='同时导出单件工艺说明与校验清单',variable=self.part_delivery)
+        self.part_delivery_check.grid(row=1,column=0,sticky='w',pady=6);self.inputs.append((self.part_delivery_check,'normal'))
         ttk.Checkbutton(self.native,text='已核对图纸、索引、尺寸和方向',variable=self.confirmed).grid(row=2,column=0,sticky='w')
         self.label(self.native,'修改输入会取消确认。',size=9,color=MUTED).grid(row=3,column=0,sticky='w',pady=5)
         controls=tk.Frame(parent,bg=SURFACE,padx=18,pady=14)
@@ -870,8 +912,8 @@ class Workbench:
         if hasattr(self,'breadcrumb'):self.breadcrumb.configure(text=f'设计空间  /  {MODES[kind][0]}')
         if hasattr(self,'composer_mode_chip'):self.composer_mode_chip.configure(text=f'● {MODES[kind][0]}')
         self.part_selector.grid_remove() if kind=='ql5050px' else self.part_selector.grid()
-        if kind!='ql5050px':self.part_selector.set({'sheet':'钣金零件','roller':'滚筒零件','turned':'车削零件','parametric':'目标包络'}[kind])
-        active='sheet' if kind in {'roller','turned'} else kind
+        if kind!='ql5050px':self.part_selector.set({'sheet':'钣金零件','roller':'滚筒零件','turned':'车削零件','tube':'方管零件','parametric':'目标包络'}[kind])
+        active='sheet' if kind in {'roller','turned','tube'} else kind
         for key,button in self.nav_buttons.items():
             on=key==active;button._sw_marker=on
             self._button_palette(button,ACCENT_SOFT if on else NAV,
@@ -880,7 +922,7 @@ class Workbench:
                                  ACCENT_SOFT if on else SURFACE3,
                                  ACCENT_SOFT if on else NAV)
             button.configure(font=(self.family,10,'bold' if key==active else 'normal'))
-        geometry=kind in {'sheet','roller','turned'}
+        geometry=kind in {'sheet','roller','turned','tube'}
         self.source_label.configure(text='图纸工作副本' if geometry else '项目配置 · JSON')
         self.output_label.configure(text='新零件 · SLDPRT' if geometry else '新输出目录')
         self.files.grid_remove() if kind=='parametric' else self.files.grid()
@@ -893,9 +935,10 @@ class Workbench:
         self.extra_line.grid() if geometry else self.extra_line.grid_remove()
         self.profile_fields.pack_forget();self.variant_fields.pack_forget();self.inferred_check.pack_forget()
         if kind=='sheet':self.profile_fields.pack(fill='x')
-        if kind in {'roller','turned'}:self.variant_fields.pack(fill='x')
+        if kind in {'roller','turned','tube'}:self.variant_fields.pack(fill='x')
         if kind=='roller':self.inferred_check.pack(anchor='w',pady=(10,0))
         self.flip_check.grid() if kind=='sheet' else self.flip_check.grid_remove()
+        self.part_delivery_check.grid() if kind in {'roller','turned','tube'} else self.part_delivery_check.grid_remove()
         self._refresh_options();self.canvas.yview_moveto(0)
 
     def _action_changed(self,*_):
@@ -906,7 +949,7 @@ class Workbench:
         self._refresh_options()
 
     def _refresh_options(self):
-        kind=self.values['kind'].get();geometry=kind in {'sheet','roller','turned'}
+        kind=self.values['kind'].get();geometry=kind in {'sheet','roller','turned','tube'}
         self.sheet_frame.grid() if kind=='sheet' and self.action.get()!='识别图纸' else self.sheet_frame.grid_remove()
         self.native.grid() if geometry and self.native_open else self.native.grid_remove()
         self.advanced.grid() if geometry and self.advanced_open else self.advanced.grid_remove()
@@ -953,7 +996,7 @@ class Workbench:
         from tkinter import messagebox
         try:
             job=build_desktop_job({k:v.get() for k,v in self.values.items()},ACTIONS.get(self.action.get(),'plan'),
-                 confirmed=self.confirmed.get(),flip=self.flip.get(),allow_inferred=self.inferred.get(),preserve_circle_holes=self.preserve_circle_holes.get(),flat_only=self.flat_only.get() and self.values['kind'].get()=='sheet',sheet_delivery=self.sheet_delivery.get())
+                 confirmed=self.confirmed.get(),flip=self.flip.get(),allow_inferred=self.inferred.get(),preserve_circle_holes=self.preserve_circle_holes.get(),flat_only=self.flat_only.get() and self.values['kind'].get()=='sheet',sheet_delivery=self.sheet_delivery.get(),part_delivery=self.part_delivery.get())
             if not self.state['jobs']:
                 for item in self.table.get_children():self.table.delete(item)
                 self.row_ids=[]
@@ -1056,11 +1099,11 @@ class Workbench:
                 next_task=None
                 if analysis_only and len(rows)==1 and self.running_jobs:
                     job=self.running_jobs[0];source=job.get('source','');kind=job.get('kind')
-                    if source and kind in {'sheet','roller','turned'}:
+                    if source and kind in {'sheet','roller','turned','tube'}:
                         next_task=(kind,source)
                         if Path(source).suffix.casefold()=='.dxf':overview_source=source
                 self.running_jobs=[]
-                output_dir=rows[0].get('output_dir') if len(rows)==1 and ((rows[0].get('kind')=='plate_variant' and rows[0].get('cad_verified') is True) or rows[0].get('sheet_delivery_verified') is True or rows[0].get('batch_delivery_verified') is True) else None
+                output_dir=rows[0].get('output_dir') if len(rows)==1 and ((rows[0].get('kind')=='plate_variant' and rows[0].get('cad_verified') is True) or rows[0].get('sheet_delivery_verified') is True or rows[0].get('part_delivery_verified') is True or rows[0].get('batch_delivery_verified') is True) else None
                 model_path=(rows[0].get('artifact') or {}).get('path') if len(rows)==1 else None
                 self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir,model_path=model_path)
                 if path:self.report_text+='报告位置：'+path+'\n'
@@ -1100,6 +1143,7 @@ class Workbench:
         self.flat_only.set(False)
         self.ai_cancel.set();self.ai_generation+=1;self.ai_busy=False
         self.sheet_delivery.set(False)
+        self.part_delivery.set(False)
         self._stop_thinking_animation()
         if self.ai_session is not None:
             from ai_assistant import AssistantSession
@@ -1833,6 +1877,7 @@ class Workbench:
 
     def restore_workspace(self,store,session_id=None):
         self.sheet_delivery.set(False)
+        self.part_delivery.set(False)
         self.workspace_store=None
         self.flat_only.set(False)
         try:

@@ -269,8 +269,79 @@ def _extract_rect_hole(profile: Primitive) -> tuple[float, float, float, float] 
     return ((min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0, w, h)
 
 
+def _extract_trapezoid_miters(
+    profile: Primitive,
+    *,
+    horizontal: bool,
+    height_mm: float,
+) -> tuple[float, float] | None:
+    """从四顶点侧视梯形/矩形轮廓提取始端与末端斜切角 ``(miter_start_deg, miter_end_deg)``。
+
+    符号与 ``generate_square_tube_part`` 保持一致：
+    ``deg > 0`` 表示保留 ``+Y``（或竖直摆放时的 ``+X``）长边、切除负侧底角；
+    ``deg < 0`` 表示保留 ``-Y``（或 ``-X``）长边、切除正侧顶角。
+    """
+    pts = list(profile.points)
+    if len(pts) > 1 and math.dist(pts[0], pts[-1]) <= 1e-4:
+        pts = pts[:-1]
+    if len(pts) != 4 or height_mm <= 0.1:
+        return None
+    # 将点统一投到 (axial, trans) 局部坐标
+    local = [(p[0], p[1]) if horizontal else (p[1], p[0]) for p in pts]
+    trans_vals = [p[1] for p in local]
+    t_min, t_max = min(trans_vals), max(trans_vals)
+    if not math.isclose(t_max - t_min, height_mm, abs_tol=0.5):
+        return None
+    low = sorted([p for p in local if abs(p[1] - t_min) <= 0.5], key=lambda p: p[0])
+    high = sorted([p for p in local if abs(p[1] - t_max) <= 0.5], key=lambda p: p[0])
+    if len(low) != 2 or len(high) != 2:
+        return None
+    # 验证面积等于梯形面积 0.5 * ((b1 - b0) + (t1 - t0)) * H，排除自交蝴蝶形
+    b0, b1 = low[0][0], low[1][0]
+    u0, u1 = high[0][0], high[1][0]
+    if b1 <= b0 + 0.1 or u1 <= u0 + 0.1:
+        return None
+    trap_area = 0.5 * ((b1 - b0) + (u1 - u0)) * (t_max - t_min)
+    if abs(_polygon_area(pts) - trap_area) > max(1.0, 0.02 * trap_area):
+        return None
+    span_h = t_max - t_min
+    deg_start = round(math.degrees(math.atan2(b0 - u0, span_h)), 4)
+    deg_end = round(math.degrees(math.atan2(u1 - b1, span_h)), 4)
+    return (
+        0.0 if abs(deg_start) < 0.25 else deg_start,
+        0.0 if abs(deg_end) < 0.25 else deg_end,
+    )
+
+
+def _reconcile_miter_angle(
+    label: str,
+    text_token: str | None,
+    geom_deg: float | None,
+) -> float:
+    if text_token is None:
+        return float(geom_deg or 0.0)
+    raw = text_token.strip()
+    text_val = float(raw)
+    explicit_sign = raw.startswith(("+", "-"))
+    if geom_deg is None or abs(geom_deg) < 0.5:
+        # 矩形示意侧视图配合文字“斜切45°”属于常见工程简画法，直接采用文字值
+        return text_val
+    if explicit_sign:
+        if not math.isclose(text_val, geom_deg, abs_tol=0.5):
+            raise ValueError(
+                f"{label}文字角度 {text_val:g}° 与侧视梯形实测斜角 {geom_deg:g}° 不一致，拒绝生成。"
+            )
+        return geom_deg
+    if not math.isclose(abs(text_val), abs(geom_deg), abs_tol=0.5):
+        raise ValueError(
+            f"{label}文字角度 {text_val:g}° 与侧视梯形实测斜角 {abs(geom_deg):g}° 不一致，拒绝生成。"
+        )
+    # 无正负号文字与梯形角度数值一致时，保留几何梯形的真实朝向符号
+    return geom_deg
+
+
 def discover_square_tubes(analysis: DrawingAnalysis) -> tuple[SquareTubeSpec, ...]:
-    """从 DXF 文字注释与侧视外轮廓/孔位识别方管规格；信息缺失或矛盾时拒绝猜测。"""
+    """从 DXF 文字注释、线性标注与侧视外轮廓/梯形斜切/孔位识别方管规格；缺失或矛盾时拒绝猜测。"""
     texts = [
         (t if isinstance(t, str) else getattr(t, "text", "")).strip()
         for t in getattr(analysis, "texts", ())
@@ -311,6 +382,7 @@ def discover_square_tubes(analysis: DrawingAnalysis) -> tuple[SquareTubeSpec, ..
     geom_length: float | None = None
     outer_box: tuple[float, float, float, float] | None = None
     horizontal_tube = True
+    geom_miters: tuple[float, float] | None = None
     if outer_profile is not None:
         x0, y0, x1, y1 = primitive_bounds(outer_profile)
         span_x = x1 - x0
@@ -324,36 +396,93 @@ def discover_square_tubes(analysis: DrawingAnalysis) -> tuple[SquareTubeSpec, ..
             # 若视图高度对应 outer_w 而非 outer_h，则保持外宽/外高语义与侧视图一致
             if not math.isclose(short_span, outer_h, abs_tol=0.5) and math.isclose(short_span, outer_w, abs_tol=0.5):
                 outer_w, outer_h = outer_h, outer_w
-
-    if explicit_length is not None and geom_length is not None:
-        if not math.isclose(explicit_length, geom_length, abs_tol=0.5):
-            raise ValueError(
-                f"文字总长 {explicit_length:g} mm 与轮廓实测长度 {geom_length:.2f} mm 不一致，拒绝生成。"
+            geom_miters = _extract_trapezoid_miters(
+                outer_profile,
+                horizontal=horizontal_tube,
+                height_mm=outer_h,
             )
-    length_mm = explicit_length if explicit_length is not None else geom_length
-    if length_mm is None:
-        raise ValueError("缺少方管总长（未找到 L=... 文字且无匹配的侧视外轮廓）。")
 
-    miter_start = 0.0
-    miter_end = 0.0
+    # 若无 L=... 文字，支持从无前缀线性尺寸标注提取唯一总长（同时与外轮廓长度交叉校验）
+    dim_length: float | None = None
+    if explicit_length is None:
+        min_candidate = max(outer_w, outer_h) + 5.0
+        raw_dim_vals: set[float] = set()
+        for d in getattr(analysis, "dimensions", ()):
+            val = getattr(d, "value", None)
+            kind = str(getattr(d, "kind", "linear") or "linear").lower()
+            if kind not in {"linear", "aligned", ""}:
+                continue
+            if isinstance(val, (int, float)) and math.isfinite(val) and float(val) >= min_candidate:
+                raw_dim_vals.add(round(float(val), 4))
+        if geom_length is None:
+            if len(raw_dim_vals) > 1:
+                raise ValueError(f"缺少 L=... 标注且存在多个候选线性尺寸 {sorted(raw_dim_vals)}，拒绝猜测总长。")
+            if len(raw_dim_vals) == 1:
+                dim_length = next(iter(raw_dim_vals))
+        elif raw_dim_vals:
+            # 当图上仅有 1 条大于截面尺寸的线性标注且无孔位时，若与外轮廓全长不符（且也不等于斜切短边）则报警
+            short_base = None
+            if geom_miters is not None and (abs(geom_miters[0]) > 0.5 or abs(geom_miters[1]) > 0.5):
+                dz0 = outer_h * math.tan(math.radians(abs(geom_miters[0])))
+                dz1 = outer_h * math.tan(math.radians(abs(geom_miters[1])))
+                short_base = geom_length - dz0 - dz1
+            has_internal = len(closed) > 1
+            if len(raw_dim_vals) == 1 and not has_internal:
+                only_dim = next(iter(raw_dim_vals))
+                if not math.isclose(only_dim, geom_length, abs_tol=0.5) and (
+                    short_base is None or not math.isclose(only_dim, short_base, abs_tol=0.5)
+                ):
+                    raise ValueError(
+                        f"线性标注长度 {only_dim:g} mm 与轮廓实测长度 {geom_length:.2f} mm 不一致，拒绝生成。"
+                    )
+
+    chosen_text_len = explicit_length if explicit_length is not None else dim_length
+    if chosen_text_len is not None and geom_length is not None:
+        if not math.isclose(chosen_text_len, geom_length, abs_tol=0.5):
+            raise ValueError(
+                f"文字总长 {chosen_text_len:g} mm 与轮廓实测长度 {geom_length:.2f} mm 不一致，拒绝生成。"
+            )
+    length_mm = chosen_text_len if chosen_text_len is not None else geom_length
+    if length_mm is None:
+        raise ValueError("缺少方管总长（未找到 L=... 文字、唯一线性标注或匹配的侧视外轮廓）。")
+
+    text_start_token: str | None = None
+    text_end_token: str | None = None
     both_match = _BOTH_MITER_RE.search(joined)
     if both_match:
-        miter_start = float(both_match.group(1))
-        miter_end = float(both_match.group(1))
+        text_start_token = both_match.group(1)
+        text_end_token = both_match.group(1)
     else:
         s_match = _START_MITER_RE.search(joined)
         e_match = _END_MITER_RE.search(joined)
         if s_match or e_match:
             if s_match:
-                miter_start = float(s_match.group(1))
+                text_start_token = s_match.group(1)
             if e_match:
-                miter_end = float(e_match.group(1))
+                text_end_token = e_match.group(1)
         else:
             single = _SINGLE_MITER_RE.search(joined)
             if single:
-                miter_start = float(single.group(1))
+                text_start_token = single.group(1)
+
+    miter_start = _reconcile_miter_angle(
+        "始端斜切",
+        text_start_token,
+        geom_miters[0] if geom_miters is not None else None,
+    )
+    miter_end = _reconcile_miter_angle(
+        "末端斜切",
+        text_end_token,
+        geom_miters[1] if geom_miters is not None else None,
+    )
 
     single_wall_only = any(key in joined for key in ("单壁孔", "单面穿孔", "单侧孔"))
+    has_side_note = any(key in joined for key in ("侧面穿孔", "侧面孔", "侧壁穿孔"))
+    has_top_note = any(key in joined for key in ("顶面穿孔", "顶面孔", "上表面孔"))
+    if has_side_note and has_top_note:
+        raise ValueError("单视图同时出现顶面孔与侧面孔说明，孔位所属面不唯一，请使用结构化规格或拆分视图。")
+    hole_face = "side" if has_side_note else "top"
+
     holes: list[SquareTubeHole] = []
     if outer_profile is not None and outer_box is not None:
         x0, y0, x1, y1 = outer_box
@@ -378,7 +507,7 @@ def discover_square_tubes(analysis: DrawingAnalysis) -> tuple[SquareTubeSpec, ..
                         x_mm=round(axial, 4),
                         offset_mm=round(trans_offset, 4),
                         diameter_mm=round(dia, 4),
-                        face="top",
+                        face=hole_face,
                         through_both_walls=not single_wall_only,
                     )
                 )
@@ -395,7 +524,7 @@ def discover_square_tubes(analysis: DrawingAnalysis) -> tuple[SquareTubeSpec, ..
                         offset_mm=round(trans_offset, 4),
                         width_mm=round(axial_w, 4),
                         height_mm=round(trans_h, 4),
-                        face="top",
+                        face=hole_face,
                         through_both_walls=not single_wall_only,
                     )
                 )
@@ -1091,7 +1220,17 @@ def export_part_delivery_bundle(
     return manifest
 
 
-def verify_part_delivery_bundle(bundle_dir: str | Path) -> dict[str, Any]:
+def part_delivery_directory(model_path: str | Path) -> Path:
+    """单件非钣金（滚筒/车件/方管）标准交付资料目录路径，紧邻新生成的模型文件。"""
+    model = Path(model_path).expanduser().resolve()
+    return model.with_name(model.stem + "_part_delivery")
+
+
+def verify_part_delivery_bundle(
+    bundle_dir: str | Path,
+    *,
+    expected_source_sha256: str | None = None,
+) -> dict[str, Any]:
     """校验零件资料包内模型、DXF/工程图、说明文本及配置的哈希一致性，拦截篡改或旧件混入。"""
     folder = Path(bundle_dir).expanduser().resolve(strict=True)
     manifest_path = folder / "manifest.json"
@@ -1102,6 +1241,9 @@ def verify_part_delivery_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         raise ValueError("清单内配置与已核验配置不一致")
     if manifest.get("production_approved") is not False:
         raise ValueError("软件自动生成的零件资料包不得标记 production_approved=true")
+    if expected_source_sha256 is not None:
+        if (manifest.get("source") or {}).get("sha256") != expected_source_sha256:
+            raise ValueError("零件资料包记录的来源图纸哈希与当前任务不一致")
 
     model_file = folder / manifest["model"]["filename"]
     if not model_file.is_file() or _sha256_file(model_file) != manifest["model"]["sha256"]:

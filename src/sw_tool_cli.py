@@ -81,6 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--line-role-review',type=Path,help='所选单件的来源绑定逐线审核 JSON')
     parser.add_argument('--line-role-review-sha256',help='桌面任务绑定的审核文件哈希')
     parser.add_argument('--sheet-delivery',action='store_true',help='生成后逐件另存下料DXF、折弯参考和工艺说明，限本厂BD或平板')
+    parser.add_argument('--part-delivery',action='store_true',help='滚筒/车件/方管：重开验证后输出版本与配置绑定的单件资料包')
     parser.add_argument("--flip", action="store_true", help="钣金：反向折弯")
     parser.add_argument(
         "--no-auto-bend",
@@ -560,12 +561,36 @@ def run_roller(args: argparse.Namespace) -> int:
     verification = None
     if args.verify_reopen:
         from part_verification import verify_saved_part
-        # result.bounds historically measures the first body only; it is not
-        # an independent full-part target. Do not use it as an oracle.
-        verification = verify_saved_part(result.path)
+        from solidworks_generator import roller_expected_dims_mm
+        verification = verify_saved_part(
+            result.path,
+            expected_dims_mm=roller_expected_dims_mm(spec),
+            expected_body_count=1,
+        )
+    part_delivery = None
+    if getattr(args, "part_delivery", False):
+        if verification is None:
+            raise ValueError("滚筒资料包要求先完成保存重开尺寸核验（--verify-reopen）")
+        from square_tube_part import export_part_delivery_bundle, part_delivery_directory
+        part_delivery = export_part_delivery_bundle(
+            result.path,
+            part_delivery_directory(result.path),
+            part_kind="roller",
+            source_path=args.input,
+            configuration="默认",
+            verified_configuration="默认",
+            quantity=1,
+            dimensions_summary_mm=verification.get("dimensions_mm") or [spec.overall_length_mm, spec.outer_diameter_mm],
+            companion_files={"source_dxf_copy": args.input},
+            process_notes=(
+                f"类型={spec.roller_type}",
+                f"总长={spec.overall_length_mm:g} mm，筒径={spec.outer_diameter_mm:g} mm，轴径={spec.shaft_diameter_mm:g} mm",
+                f"尺寸来源={'通用默认补充' if missing else '图纸明确标注'}",
+            ),
+        )
     emit(
         "done",
-        kind="roller", reopen=verification, mechanical_acceptance="unverified",
+        kind="roller", reopen=verification, part_delivery=part_delivery, mechanical_acceptance="unverified",
         status=verification['status'] if verification else "generated_unverified",
         inferred_fields=missing,dimensions_source="explicitly_allowed_generic_defaults" if missing else "drawing",
         path=str(result.path),
@@ -623,7 +648,28 @@ def run_turned(args: argparse.Namespace) -> int:
     if args.verify_reopen:
         from part_verification import verify_saved_part
         verification = verify_saved_part(path,expected_dims_mm=build.expected_dims_mm)
-    emit("done",kind="turned",path=path,reopen=verification,mechanical_acceptance="unverified",
+    part_delivery = None
+    if getattr(args, "part_delivery", False):
+        if verification is None:
+            raise ValueError("车件资料包要求先完成保存重开尺寸核验（--verify-reopen）")
+        from square_tube_part import export_part_delivery_bundle, part_delivery_directory
+        part_delivery = export_part_delivery_bundle(
+            path,
+            part_delivery_directory(path),
+            part_kind="turned",
+            source_path=args.input,
+            configuration="默认",
+            verified_configuration="默认",
+            quantity=1,
+            dimensions_summary_mm=verification.get("dimensions_mm") or list(build.expected_dims_mm),
+            companion_files={"source_dxf_copy": args.input},
+            process_notes=(
+                f"车件标签={plan.label}",
+                f"毛坯={plan.stock}",
+                *(f"待确认：{w}" for w in build.warnings),
+            ),
+        )
+    emit("done",kind="turned",path=path,reopen=verification,part_delivery=part_delivery,mechanical_acceptance="unverified",
          status=verification['status'] if verification else "generated_unverified",
          warnings=list(build.warnings),threads="cosmetic_or_pending_not_certified")
     return 3 if build.warnings or verification is None else 0
@@ -633,7 +679,9 @@ def run_tube(args: argparse.Namespace) -> int:
     from square_tube_part import (
         discover_square_tubes,
         expected_tube_volume_mm3,
+        export_part_delivery_bundle,
         generate_square_tube_part,
+        part_delivery_directory,
     )
 
     emit("progress", message="正在识别方管/矩管规格…")
@@ -683,6 +731,28 @@ def run_tube(args: argparse.Namespace) -> int:
         from part_verification import verify_saved_part
 
         verification = verify_saved_part(result.path, expected_dims_mm=result.bounds_mm)
+    part_delivery = None
+    if getattr(args, "part_delivery", False):
+        if verification is None:
+            raise ValueError("方管资料包要求先完成保存重开尺寸核验（--verify-reopen）")
+        part_delivery = export_part_delivery_bundle(
+            result.path,
+            part_delivery_directory(result.path),
+            part_kind="tube",
+            source_path=args.input,
+            configuration=result.configuration,
+            verified_configuration=result.configuration,
+            quantity=1,
+            dimensions_summary_mm=verification.get("dimensions_mm") or list(result.bounds_mm),
+            companion_files={"source_dxf_copy": args.input},
+            material_value=spec.material_note,
+            material_confirmed=False,
+            process_notes=(
+                f"截面={result.section_text}，总长={result.length_mm:g} mm",
+                f"斜切=({result.miter_start_deg:g}°, {result.miter_end_deg:g}°)，孔数={result.hole_count}",
+                f"理论体积={result.expected_volume_mm3:.2f} mm³，实测体积={result.measured_volume_mm3:.2f} mm³",
+            ),
+        )
     emit(
         "done",
         kind="tube",
@@ -692,6 +762,7 @@ def run_tube(args: argparse.Namespace) -> int:
         measured_volume_mm3=result.measured_volume_mm3,
         configuration=result.configuration,
         reopen=verification,
+        part_delivery=part_delivery,
         mechanical_acceptance="unverified",
         status=verification["status"] if verification else "generated_unverified",
         message=f"方管零件已生成：{Path(result.path).name}",
@@ -732,6 +803,16 @@ def _preflight_reviewed_sheet(args):
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, 'part_delivery', False):
+        try:
+            if args.mode not in {'roller', 'turned', 'tube'} or args.batch or args.plan_only or args.analyze_only or not args.verify_reopen:
+                raise ValueError('单件零件资料包仅支持滚筒/车件/方管的保存重开验证生成；钣金请使用 --sheet-delivery')
+            from square_tube_part import part_delivery_directory
+            if not args.out or part_delivery_directory(args.out).exists():
+                raise ValueError('单件资料包目录已存在或模型输出路径未填写')
+        except (OSError, ValueError, TypeError) as error:
+            emit('error', message=str(error), cad_executed=False)
+            return 2
     if args.sheet_delivery:
         try:
             if args.mode!='sheet' or args.plan_only or args.analyze_only or not args.verify_reopen or (not args.auto_bend and not args.flat_only):

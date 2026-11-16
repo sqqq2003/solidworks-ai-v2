@@ -128,4 +128,28 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
             on_message('出图准备完成','请在出图窗口核对总装、比例和测试确认，然后执行。')
             win.destroy()
         except (OSError,ValueError) as error:messagebox.showerror('请检查出图设置',str(error),parent=win)
-    ttk.Button(body,text='进入出图核对',command=start).pack(anchor='e')
+    def start_batch():
+        try:
+            values={k:v.get().strip() for k,v in fields.items()}
+            if any(not values[k] for k in ('assembly','models','output','sw_exe')):raise ValueError('请先选择模型、输出目录和 SolidWorks。')
+            models=Path(values['models']).resolve();assembly=Path(values['assembly']).resolve();output=Path(values['output']).resolve()
+            if not assembly.is_file() or not assembly.is_relative_to(models):raise ValueError('目标模型必须位于所选工作副本目录内。')
+            if output.exists():raise ValueError('输出目录已存在，请选择一个新目录。')
+            detect_drawing_resources(values['sw_exe'],sheets=(paper.get(),))
+            if values['details_file']:load_drawing_details(values['details_file'],assembly)
+            folder=root/'runtime/drawing-launches';folder.mkdir(parents=True,exist_ok=True);token=uuid.uuid4().hex
+            log_path=folder/(token+'.batch.log')
+            cmd=[sys.executable,'-X','utf8',str(root/'work/project.py'),'batch-drawings',
+                 '--models-root',str(models),'--model',str(assembly),'--out',str(output),
+                 '--sw-exe',values['sw_exe'],'--sheet',paper.get(),'--scale',ratio.get()]
+            if values['details_file']:cmd.extend(['--details-file',str(Path(values['details_file']).resolve())])
+            with log_path.open('x',encoding='utf-8') as stream:
+                subprocess.Popen(cmd,cwd=root,stdout=stream,stderr=subprocess.STDOUT)
+            settings=load_settings();settings['drawing']={**values,'output_parent':str(output.parent),'sheet':paper.get(),'scale':ratio.get()}
+            save_settings(settings)
+            on_message('批量出图已启动',f'已在独立受控会话启动一键出图（含 PDF 重开核验与 BOM CSV）。\n输出目录：{output}\n运行日志：{log_path}\n生成后仍需工程复核，不代表生产放行。')
+            win.destroy()
+        except (OSError,ValueError) as error:messagebox.showerror('请检查出图设置',str(error),parent=win)
+    actions=ttk.Frame(body);actions.pack(fill='x')
+    ttk.Button(actions,text='进入出图核对',command=start).pack(side='right')
+    ttk.Button(actions,text='一键批量出图（PDF+BOM）',command=start_batch).pack(side='right',padx=8)

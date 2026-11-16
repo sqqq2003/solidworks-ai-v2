@@ -83,6 +83,23 @@ def main():
     review.add_argument('--template',type=Path,required=True)
     review.add_argument('--sketch-plane',required=True)
     review.add_argument('--out',type=Path,required=True)
+    batch_drw=commands.add_parser('batch-drawings',help='隔离 SolidWorks 会话批量一键出工程图（SLDDRW+PDF+BOM CSV+PDF核验）')
+    batch_drw.add_argument('--manifest',type=Path,help='批量出图 JSON 清单（含 items 数组）；与 --model 二选一')
+    batch_drw.add_argument('--model',dest='models',action='append',type=Path,help='单个或多个零件/总装模型路径（可重复）')
+    batch_drw.add_argument('--models-root',type=Path,required=True,help='只读模型工作副本根目录（执行前后校验原件未修改）')
+    batch_drw.add_argument('--out',type=Path,required=True,help='新建输出目录（已存在则拒绝）')
+    batch_drw.add_argument('--sw-exe',type=Path,required=True,help='本机 SLDWORKS.exe 路径')
+    batch_drw.add_argument('--sheet',choices=('A2','A3'),default='A2',help='未用清单时的默认图幅')
+    batch_drw.add_argument('--scale',default='1:5',help='未用清单时的默认比例，如 1:5')
+    batch_drw.add_argument('--config-name',action='append',dest='config_names',help='可选的多配置名称（可重复，为同一模型按配置分别出图）')
+    batch_drw.add_argument('--details-file',type=Path,help='单件模型可选的尺寸/标题栏 JSON 方案')
+    batch_drw.add_argument('--no-png',action='store_true',help='跳过 PDF 首页 PNG 渲染')
+    asm_audit=commands.add_parser('assembly-audit',help='只读审计 SolidWorks 装配体引用完整性、焊件分组与可选配合/干涉检查')
+    asm_audit.add_argument('assembly',type=Path,help='装配体 .SLDASM 工作副本路径')
+    asm_audit.add_argument('--sw-exe',type=Path,required=True,help='本机 SLDWORKS.exe 路径')
+    asm_audit.add_argument('--expected-root',type=Path,help='期望所有引用子件所在的根目录（越界引用判为 external）')
+    asm_audit.add_argument('--check-mates',action='store_true',help='同时打开装配体只读检查配合错误与体积干涉')
+    asm_audit.add_argument('--out',type=Path,help='可选的新 JSON 报告保存路径')
     args = p.parse_args()
     try:
         if args.command == 'release':
@@ -144,6 +161,132 @@ def main():
             from ql5050px.modeling_supervisor import supervise
             data=json.loads(args.manifest.read_text(encoding='utf-8-sig'))
             report=supervise(data['jobs'],args.output,resume=args.resume)
+        elif args.command == 'batch-drawings':
+            if sys.platform!='win32':raise ValueError('batch-drawings requires Windows SolidWorks')
+            from batch_drawing_export import export_batch_drawings
+            from drawing_setup import detect_drawing_resources, load_drawing_details
+            if bool(args.manifest) == bool(args.models):
+                raise ValueError('batch-drawings 请指定 --manifest 或至少一个 --model（二选一）')
+            if args.manifest:
+                payload = json.loads(args.manifest.read_text(encoding='utf-8-sig'))
+                items = payload['items'] if isinstance(payload, dict) and 'items' in payload else payload
+                if not isinstance(items, list) or not items:
+                    raise ValueError('batch-drawings 清单必须包含非空 items 数组')
+            else:
+                if ':' not in args.scale:
+                    raise ValueError('比例格式应为 1:N，例如 1:5')
+                denom = int(args.scale.split(':', 1)[1])
+                details = None
+                if args.details_file:
+                    if len(args.models) != 1:
+                        raise ValueError('--details-file 仅支持单个零件模型')
+                    details = load_drawing_details(args.details_file, args.models[0])
+                configs = args.config_names or [None]
+                items = []
+                for m_idx, m_path in enumerate(args.models, start=1):
+                    resolved_m = m_path.expanduser().resolve(strict=True)
+                    safe_stem = ''.join(ch if (ch.isalnum() or ch in '_-') else '_' for ch in resolved_m.stem).strip('_') or f'item{m_idx}'
+                    for c_idx, cfg_name in enumerate(configs, start=1):
+                        suffix = f'_cfg{c_idx}' if cfg_name else ''
+                        entry = {
+                            'id': f'{m_idx:02d}_{safe_stem}{suffix}',
+                            'model_path': str(resolved_m),
+                            'sheet': args.sheet,
+                            'denominator': denom,
+                        }
+                        if cfg_name:
+                            entry['configuration'] = cfg_name
+                        if details is not None:
+                            entry['drawing_details'] = details
+                            entry['correlate_model_dimensions_pdf'] = True
+                        items.append(entry)
+            needed_sheets = tuple(sorted({str(it.get('sheet', args.sheet)) for it in items}))
+            templates, bom_tpl = detect_drawing_resources(args.sw_exe, sheets=needed_sheets)
+            raw_report = export_batch_drawings(
+                items,
+                args.out,
+                models_root=args.models_root,
+                sw_exe=args.sw_exe,
+                templates=templates,
+                bom_template=bom_tpl,
+                render_png=not args.no_png,
+            )
+            report = {
+                **raw_report,
+                'status': 'failed' if raw_report.get('status') != 'passed' else 'review_required',
+                'native_batch_status': raw_report.get('status'),
+                'production_approved': False,
+            }
+        elif args.command == 'assembly-audit':
+            if sys.platform!='win32':raise ValueError('assembly-audit requires Windows SolidWorks')
+            import hashlib
+            from native_assembly_acceptance import (
+                audit_assembly_references_native,
+                classify_weldment_groups,
+                inspect_assembly_mates_and_interferences,
+            )
+            from sw_owned_launch import owned_solidworks
+            from sw_session import close_owned_document, require_model_write, run_on_task_sta
+            import solidworks_generator as sw
+            asm_path = args.assembly.expanduser().resolve(strict=True)
+            if asm_path.suffix.casefold() != '.sldasm':
+                raise ValueError('assembly-audit 需要 .SLDASM 装配体文件')
+            if args.out is not None and args.out.expanduser().resolve().exists():
+                raise ValueError('输出报告路径已存在，请指定新文件')
+            before_sha = hashlib.sha256(asm_path.read_bytes()).hexdigest()
+            def _audit_job():
+                with owned_solidworks(args.sw_exe.expanduser().resolve(strict=True)) as binding:
+                    lease = require_model_write()
+                    module = sw.ensure_solidworks_typelib()
+                    app = sw._as_interface(module, binding.app, 'ISldWorks')
+                    lease.note_bound_application(binding.app)
+                    lease.note_bound_application(app)
+                    ref_audit = audit_assembly_references_native(
+                        app,
+                        module,
+                        asm_path,
+                        expected_root=args.expected_root,
+                    )
+                    weldment = classify_weldment_groups(
+                        [{'name': r['name'], 'path': r['path']} for r in ref_audit['present_references']]
+                    )
+                    mate_audit = None
+                    if args.check_mates and ref_audit['missing_count'] == 0:
+                        opened = app.OpenDoc6(str(asm_path), 2, 1, '', 0, 0)
+                        raw_doc = opened[0] if isinstance(opened, tuple) else opened
+                        if raw_doc is None:
+                            raise RuntimeError(f'无法打开装配体：{asm_path}')
+                        model = sw._as_interface(module, raw_doc, 'IModelDoc2')
+                        title = str(sw._com_read(model, 'GetTitle'))
+                        lease.note_owned_document(title, handle_id=id(raw_doc))
+                        try:
+                            mate_audit = inspect_assembly_mates_and_interferences(model, module)
+                        finally:
+                            close_owned_document(lease, app, title)
+                            for child_t in list(lease.owned_docs):
+                                close_owned_document(lease, app, child_t)
+                    return ref_audit, weldment, mate_audit
+            ref_audit, weldment, mate_audit = run_on_task_sta(_audit_job, timeout=300, task_name='assembly-audit-cli')
+            after_sha = hashlib.sha256(asm_path.read_bytes()).hexdigest()
+            has_issue = (
+                ref_audit['status'] != 'all_references_present'
+                or after_sha != before_sha
+                or (mate_audit is not None and (not mate_audit['mates_solved'] or mate_audit['interference_count'] > 0))
+            )
+            report = {
+                'status': 'failed' if has_issue else 'review_required',
+                'assembly_path': str(asm_path),
+                'source_unchanged': after_sha == before_sha,
+                'reference_audit': ref_audit,
+                'weldment_groups': weldment,
+                'mate_and_interference_audit': mate_audit,
+                'production_approved': False,
+            }
+            if args.out is not None:
+                out_file = args.out.expanduser().resolve()
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                with out_file.open('x', encoding='utf-8') as stream:
+                    json.dump(report, stream, ensure_ascii=False, indent=2)
         elif args.command == 'ql':
             from ql5050px.workflow import run_workflow
             config = json.loads(args.config.read_text(encoding='utf-8-sig'))

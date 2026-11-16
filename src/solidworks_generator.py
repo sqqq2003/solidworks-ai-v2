@@ -1005,6 +1005,94 @@ def sprocket_pocket_area(pocket: tuple[dict[str, object], ...]) -> float:
     return area
 
 
+def sprocket_envelope_spans_mm(
+    spec: RollerSpec,
+    layout: RollerLayout | None = None,
+) -> tuple[float, float]:
+    """返回滚筒横截面在草图正交轴上的精确解析外包跨度 ``(min_span_mm, max_span_mm)``。
+
+    奇数齿（如 13T/15T）与 4 的倍数齿（如 12T/16T）在正交轴方向落入齿槽或斜侧齿顶，
+    轴对齐包络跨度严格小于齿顶圆直径 ``2 * tip_radius``，不能用 ``maximum_diameter`` 硬判。
+    """
+
+    if layout is None:
+        layout = compute_roller_layout(spec)
+    if (
+        layout.sprocket_outer_diameter_mm is None
+        or layout.sprocket_pitch_radius_mm is None
+        or layout.sprocket_seat_radius_mm is None
+        or spec.sprocket_teeth is None
+    ):
+        return (float(spec.outer_diameter_mm), float(spec.outer_diameter_mm))
+
+    tip_r = float(layout.sprocket_outer_diameter_mm) / 2.0
+    pockets = sprocket_tooth_pockets(
+        int(spec.sprocket_teeth),
+        float(layout.sprocket_pitch_radius_mm),
+        float(layout.sprocket_seat_radius_mm),
+        tip_r,
+    )
+    two_pi = 2.0 * math.pi
+    removed: list[tuple[float, float, int]] = []
+    pts: list[tuple[float, float]] = []
+    for pocket in pockets:
+        seat_arc = pocket[0]
+        tip_arc = pocket[2]
+        s_tip = tip_arc["start"]
+        e_tip = tip_arc["end"]
+        pts.extend((seat_arc["start"], seat_arc["end"], s_tip, e_tip))  # type: ignore[arg-type]
+        a0 = math.atan2(float(s_tip[1]), float(s_tip[0])) % two_pi  # type: ignore[index]
+        a1 = math.atan2(float(e_tip[1]), float(e_tip[0])) % two_pi  # type: ignore[index]
+        removed.append((a0, a1, int(tip_arc["direction"])))  # type: ignore[arg-type]
+
+        sc = seat_arc["center"]
+        sr = float(seat_arc["radius"])  # type: ignore[arg-type]
+        sa0 = math.atan2(float(seat_arc["start"][1] - sc[1]), float(seat_arc["start"][0] - sc[0])) % two_pi  # type: ignore[index]
+        sa1 = math.atan2(float(seat_arc["end"][1] - sc[1]), float(seat_arc["end"][0] - sc[0])) % two_pi  # type: ignore[index]
+        ssweep = (sa1 - sa0) % two_pi if int(seat_arc["direction"]) == SW_ARC_DIRECTION_COUNTERCLOCKWISE else (sa0 - sa1) % two_pi  # type: ignore[arg-type]
+        for card in (0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi):
+            rel = (card - sa0) % two_pi if int(seat_arc["direction"]) == SW_ARC_DIRECTION_COUNTERCLOCKWISE else (sa0 - card) % two_pi  # type: ignore[arg-type]
+            if 0.0 <= rel <= ssweep:
+                pts.append((float(sc[0]) + sr * math.cos(card), float(sc[1]) + sr * math.sin(card)))  # type: ignore[index]
+
+    def _in_removed_tip(theta: float) -> bool:
+        th = theta % two_pi
+        for a0, a1, direction in removed:
+            if direction == SW_ARC_DIRECTION_COUNTERCLOCKWISE:
+                sweep = (a1 - a0) % two_pi
+                rel = (th - a0) % two_pi
+            else:
+                sweep = (a0 - a1) % two_pi
+                rel = (a0 - th) % two_pi
+            if 1e-9 < rel < sweep - 1e-9:
+                return True
+        return False
+
+    for card in (0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi):
+        if not _in_removed_tip(card):
+            pts.append((tip_r * math.cos(card), tip_r * math.sin(card)))
+
+    xs = [pt[0] for pt in pts]
+    ys = [pt[1] for pt in pts]
+    span_x = max(max(xs) - min(xs), float(spec.outer_diameter_mm))
+    span_y = max(max(ys) - min(ys), float(spec.outer_diameter_mm))
+    return (min(span_x, span_y), max(span_x, span_y))
+
+
+def roller_expected_dims_mm(
+    spec: RollerSpec,
+    layout: RollerLayout | None = None,
+) -> tuple[float, float, float]:
+    """返回滚筒实体排序后的预期三向包络 ``(d0_mm, d1_mm, d2_mm)``。"""
+
+    if layout is None:
+        layout = compute_roller_layout(spec)
+    tip_half, _, _, _ = roller_axial_extents(spec)
+    span_min, span_max = sprocket_envelope_spans_mm(spec, layout)
+    ordered = sorted((span_min, span_max, tip_half * 2.0))
+    return (ordered[0], ordered[1], ordered[2])
+
+
 def _mm(value: float) -> float:
     """草图坐标统一到 1e-6 mm，保证线段/圆弧端点重合。"""
 
@@ -6362,44 +6450,18 @@ def generate_roller_part(
                 (bounds_m[5] - bounds_m[2]) * 1000.0,
             )
         )
-        maximum_diameter = (
-            layout.sprocket_outer_diameter_mm
-            if layout.sprocket_outer_diameter_mm is not None
-            else spec.outer_diameter_mm
-        )
-        minimum_diameter = (
-            layout.sprocket_root_diameter_mm
-            if layout.sprocket_root_diameter_mm is not None
-            else spec.outer_diameter_mm
-        )
-        # 轴长必须精确；链轮端两个方向的外包尺寸受齿数影响，落在齿根圆与
-        # 齿顶圆之间即为正常，其中最大方向应等于齿顶圆直径。
+        # 轴长与两个横向外包跨度均按真实切齿轮廓（含奇数齿/4倍数齿槽相位）精确核对；
         # 无动力图纸主长度是筒身端面距，实体端到端 = 筒身 + 2×轴头台阶。
-        expected_length = tip_half * 2.0
-        dimension_ok = (
-            math.isclose(
-                dimensions[2],
-                expected_length,
-                rel_tol=1e-4,
-                abs_tol=0.05,
-            )
-            and math.isclose(
-                dimensions[1],
-                maximum_diameter,
-                rel_tol=1e-4,
-                abs_tol=0.05,
-            )
-            and minimum_diameter - 0.05
-            <= dimensions[0]
-            <= maximum_diameter + 0.05
+        expected_dims = roller_expected_dims_mm(spec, layout)
+        dimension_ok = all(
+            math.isclose(actual, target, rel_tol=1e-4, abs_tol=0.05)
+            for actual, target in zip(dimensions, expected_dims)
         )
         if not dimension_ok:
             raise SolidWorksGenerationError(
                 "SolidWorks 滚筒实体尺寸与输入不符："
                 f"实际 {tuple(round(value, 3) for value in dimensions)} mm，"
-                f"预期长度 {expected_length:g} mm、"
-                f"链轮外径 {maximum_diameter:g} mm"
-                f"（齿根圆 {minimum_diameter:g} mm 至齿顶圆之间）。"
+                f"预期包络 {tuple(round(value, 3) for value in expected_dims)} mm。"
             )
         bounds = (
             bounds_m[0] * 1000.0,

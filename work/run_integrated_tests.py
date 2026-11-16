@@ -15,13 +15,19 @@ def main(argv=None):
     parser.add_argument('--out',type=Path,required=True)
     args=parser.parse_args(argv)
     root=args.out.resolve();root.mkdir(parents=True,exist_ok=False)
-    commands=[('repository',[sys.executable,'work/run_cloud_tests.py']),
-              ('original-feature-contracts',[sys.executable,'-m','unittest','discover','-s','tests/pending_features','-v']),
-              ('feature-tree',[sys.executable,'-m','unittest','discover','-s','feature_tree/tests','-v']),
-              ('geometry-ir',[sys.executable,'-m','unittest','discover','-s','geometry_ir/tests','-v'])]
+    commands=[('repository',[sys.executable,'work/run_cloud_tests.py'],ROOT,True),
+              ('original-feature-contracts',[sys.executable,'-m','unittest','discover','-s','tests/pending_features','-v'],ROOT,True),
+              ('feature-tree',[sys.executable,'-m','unittest','discover','-s','feature_tree/tests','-v'],ROOT,True),
+              ('dependency-engine',[sys.executable,'-m','unittest','discover','-s','dependency_engine/tests','-v'],ROOT,True),
+              ('offline-verify',[sys.executable,'-m','unittest','discover','-s','offline_verify/tests','-v'],ROOT,True),
+              ('csharp-bridge',[sys.executable,'-m','unittest','discover','-s','tests','-v'],ROOT/'csharp-bridge',True),
+              ('geometry-ir',[sys.executable,'-m','unittest','discover','-s','geometry_ir/tests','-v'],ROOT,False)]
     suites=[]
-    for name,command in commands:
-        process=subprocess.run(command,cwd=ROOT,capture_output=True,text=True,encoding='utf-8',errors='replace')
+    for name,command,workdir,required in commands:
+        if not required and not (ROOT/'geometry_ir/tests').is_dir():
+            suites.append({'id':name,'command':command,'returncode':None,'status':'not_present','run':0,'passed':0,'skipped':0,'logs_sha256':{}})
+            continue
+        process=subprocess.run(command,cwd=workdir,capture_output=True,text=True,encoding='utf-8',errors='replace')
         stdout=root/(name+'.stdout.log');stderr=root/(name+'.stderr.log')
         stdout.write_text(process.stdout,encoding='utf-8');stderr.write_text(process.stderr,encoding='utf-8')
         record={'id':name,'command':command,'returncode':process.returncode,'status':'passed' if process.returncode==0 else 'failed'}
@@ -36,7 +42,7 @@ def main(argv=None):
             record.update(run=int(count[1]) if count else 0,skipped=0,passed=int(count[1]) if count and process.returncode==0 else 0)
         record['logs_sha256']={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (stdout,stderr)}
         suites.append(record)
-    report={'scope':'integrated_offline_only','status':'passed' if all(r['status']=='passed' for r in suites) else 'failed',
+    report={'scope':'integrated_offline_only','status':'passed' if all(r['status'] in {'passed','not_present'} for r in suites) else 'failed',
             'run':sum(r['run'] for r in suites),'passed':sum(r['passed'] for r in suites),'skipped':sum(r['skipped'] for r in suites),
             'suites':suites,'solidworks_live_verified':False,'native_acceptance':'pending_windows_validation'}
     (root/'summary.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')

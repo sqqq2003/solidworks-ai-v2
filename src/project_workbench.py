@@ -102,13 +102,16 @@ def capabilities():
             {'id':'sheet','state':'native_implemented_partial_live','entry':'src/sw_tool_cli.py --mode sheet'},
             {'id':'roller','state':'native_implemented_pending_live','entry':'src/sw_tool_cli.py --mode roller'},
             {'id':'turned','state':'native_implemented_pending_live','entry':'src/sw_tool_cli.py --mode turned'},
+            {'id':'tube','state':'native_implemented_pending_live','entry':'src/sw_tool_cli.py --mode tube'},
             {'id':'parametric','state':'offline_implemented_pending_mapping','entry':'src.a01_parametric.cli'},
             {'id':'function_parametric','state':'integrated_pending_native_validation','entry':'work/parametric.py'},
             {'id':'ai_model_api','state':'integrated_pending_user_connection','entry':'app.py > API settings'},
             {'id':'ql5050px','state':'offline_implemented_pending_mapping','entry':'work/project.py ql'},
             {'id':'ql_assembly_bom_drawing','state':'offline_implemented_pending_native','entry':'ql5050px.workflow'},
             {'id':'assembly_mates_motion','state':'scaffold_pending_native','entry':'src/a01_next/mate_check.py'},
+            {'id':'native_assembly_acceptance','state':'native_implemented_pending_engineering_review','entry':'work/project.py assembly-audit'},
             {'id':'native_engineering_drawings','state':'scaffold_pending_native','entry':'src/a01_next/drawing_export.py'},
+            {'id':'batch_drawing_export','state':'native_implemented_pending_engineering_review','entry':'work/project.py batch-drawings'},
             {'id':'desktop','state':'implemented_pending_desktop_test','entry':'app.py'},
         ], 'mechanical_acceptance':'unverified','pending_original_feature_contracts':0,'separately_tested_original_feature_contracts':36}
 
@@ -309,6 +312,13 @@ def build_command(job: dict, *, root=ROOT):
         if delivery_directory(job['output']).exists():raise ValueError('下料资料目录已存在，请选择新的模型输出路径')
         resize_metadata(job.get('uniform_scale'),job.get('preserve_circle_holes',False))
         cmd.append('--sheet-delivery')
+    if job.get('part_delivery'):
+        if job.get('part_delivery') is not True or kind not in {'roller','turned','tube'} or action!='generate':
+            raise ValueError('单件零件资料包仅支持滚筒/车件/方管原生生成')
+        from square_tube_part import part_delivery_directory
+        if part_delivery_directory(job['output']).exists():
+            raise ValueError('单件零件资料目录已存在，请选择新的模型输出路径')
+        cmd.append('--part-delivery')
     if action in {'analyze','plan'} and source.suffix.casefold() == '.dwg' and job.get('sw_exe'):
         executable = Path(job['sw_exe']).expanduser().resolve()
         if not executable.is_file() or executable.name.casefold() != 'sldworks.exe':
@@ -433,6 +443,8 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
                     'bend_allowance':{'spec':{'mode':'bend_deduction' if deduction is not None else 'k_factor'}}}
                 validate_native(expected,(done.get('reopen') or {}).get('sheet_native') or {})
                 status='reopen_sheet_parameters_verified'
+            elif (done.get('reopen') or {}).get('status') in {'reopen_dimensions_verified','reopened_rebuilt'}:
+                status = done['reopen']['status']
         result = {**base,'status':status,'returncode':completed.returncode,'events':events,
                   'stderr':completed.stderr,'non_json_output':raw,'command':command,
                   'elapsed_seconds':round(time.monotonic()-started,3)}
@@ -447,6 +459,14 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
                 raise RuntimeError('generation reported success without a nonempty product')
             result['artifact'] = {'path':str(output),'sha256':hashlib.sha256(output.read_bytes()).hexdigest()}
             result['cad_verified'] = status == 'reopen_geometry_verified'
+            if job.get('part_delivery'):
+                if status not in {'reopen_dimensions_verified','reopened_rebuilt','reopen_geometry_verified'}:
+                    raise ValueError('单件零件资料包缺少保存重开核验证据')
+                from square_tube_part import part_delivery_directory, verify_part_delivery_bundle
+                bundle_dir = part_delivery_directory(output)
+                verify_part_delivery_bundle(bundle_dir, expected_source_sha256=job['source_sha256'])
+                result['output_dir'] = str(bundle_dir)
+                result['part_delivery_verified'] = True
             if job.get('sheet_delivery'):
                 if status!='reopen_sheet_parameters_verified':raise ValueError('下料资料缺少保存重开参数证据')
                 from sheet_desktop_delivery import inspect_delivery_manifest,resize_metadata,validate_delivery_receipt

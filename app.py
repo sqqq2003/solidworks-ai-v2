@@ -28,7 +28,7 @@ def job_from_form(values,action,*,confirmed=False,flip=False,allow_inferred=Fals
     if kind=='sheet' and action!='analyze':
         job.update({k:float(values[k]) for k in ('thickness','radius','angle','k_factor')})
         job['profile']=int(values['profile'])
-    if kind in {'roller','turned'}:job['variant']=int(values['variant'])
+    if kind in {'roller','turned','tube'}:job['variant']=int(values['variant'])
     if action=='generate' and confirmed:job=confirm_job(job)
     return job
 
@@ -80,11 +80,11 @@ def main():
     from ql5050px.repair_panel import RepairPanel
     repair=RepairPanel(tabs,ROOT,args.repair_demo)
     tabs.add(repair.frame,text='整机试改验证')
-    form = ttk.LabelFrame(jobs_tab,text='工作副本与参数（钣金轮廓从 1 开始，滚筒/车件规格从 0 开始）')
+    form = ttk.LabelFrame(jobs_tab,text='工作副本与参数（钣金轮廓从 1 开始，滚筒/车件/方管规格从 0 开始）')
     form.pack(fill='x',pady=6)
-    modes = ttk.Combobox(form,textvariable=values['kind'],values=('sheet','roller','turned','parametric','ql5050px'),state='readonly')
+    modes = ttk.Combobox(form,textvariable=values['kind'],values=('sheet','roller','turned','tube','parametric','ql5050px'),state='readonly')
     modes.grid(row=0,column=1,sticky='ew',padx=6,pady=3)
-    ttk.Label(form,text='类型：钣金 / 滚筒 / 车件 / 整机参数').grid(row=0,column=0,sticky='w')
+    ttk.Label(form,text='类型：钣金 / 滚筒 / 车件 / 方管 / 整机参数').grid(row=0,column=0,sticky='w')
     def choose(key):
         if key == 'output' and values['kind'].get()=='ql5050px':
             parent = filedialog.askdirectory(title='选择父目录；将在其中新建 QL 输出目录')

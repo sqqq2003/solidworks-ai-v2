@@ -238,6 +238,11 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
     if axis_evidence:
         hypotheses.append({'family':'rotational_candidate','evidence':list(dict.fromkeys(axis_evidence)),
             'pending':['axis_and_views_must_agree','outer_profile','bore_vs_external_diameter']})
+    from square_tube_part import _TUBE_SECTION_RE
+    tube_text_ids=[r['id'] for r in rows if r['type'] in {'TEXT','MTEXT','ATTRIB'} and r['geometry'] and _TUBE_SECTION_RE.search(r['geometry'].get('text',''))]
+    if tube_text_ids:
+        hypotheses.append({'family':'square_tube_candidate','evidence':tube_text_ids,
+            'pending':['section_and_wall_thickness','overall_length','miter_and_hole_face_mapping']})
     if not hypotheses:hypotheses.append({'family':'unknown','evidence':[],'pending':['insufficient_geometry_evidence']})
     from drawing_regions import propose_regions
     analyses=[propose_regions(rows,layout_plans.get(layout.name),units_confirmed=bool(unit),layout_name=layout.name,callouts=callouts)

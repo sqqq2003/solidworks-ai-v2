@@ -125,7 +125,7 @@ def format_overview(result: dict) -> str:
         lines.extend(['','图元证据与零件候选（尚未确认）：',
             f"含块展开和布局共 {evidence['entity_count']} 条记录；开放图元 {evidence['open_entity_count']} 条；待复核 {evidence['flagged_count']} 条。",
             '候选：'+', '.join({'plate_or_sheet_candidate':'板件或钣金','rotational_candidate':'回转件',
-                               'unknown':'证据不足'}.get(h['family'],h['family']) for h in evidence['hypotheses']),
+                               'square_tube_candidate':'方管或型材','unknown':'证据不足'}.get(h['family'],h['family']) for h in evidence['hypotheses']),
             '待核实：'+(', '.join(evidence['issues']) or '零件类别、视图对应、参数来源与特征用途'),
             '开放线尚未判为折弯线；候选方案不能直接执行 CAD。'])
         regions=evidence.get('region_summary',{})
