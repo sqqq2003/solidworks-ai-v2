@@ -52,3 +52,24 @@ class ProbeTests(unittest.TestCase):
     def test_fault_without_output_is_distinct(self):
         r=run_single_probe(self.source,self.root/'run','default','fake.exe',driver_context=self.driver(fail=True,write=False))
         self.assertFalse(r['output_exists']);self.assertNotIn('output_readonly',r)
+
+    def test_xy_unit_normal_variant_and_feature_frame_inspection(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import patch
+        from export_alignment_probe import _inspect_feature_frames
+        r=run_single_probe(self.source,self.root/'unit','xy_unit_normal','fake.exe',driver_context=self.driver())
+        self.assertEqual(r['status'],'api_returned_true')
+        self.assertEqual(r['alignment'][-1],1.0)
+        released=[]
+        face=NS(Normal=[0.0,0.0,-1.0],GetBox=lambda:[-0.04,-0.02,-0.003,0.04,0.02,-0.003])
+        fp_def=NS(AccessSelections=lambda m,c:True,FixedFace2=face,ReleaseSelectionAccess=lambda:released.append(True))
+        sk_xf=NS(ArrayData=[1.0]+[0.0]*15)
+        sk_obj=NS(ModelToSketchTransform=sk_xf)
+        f_flat=NS(Name='平板型式1',GetTypeName2=lambda:'FlatPattern',GetDefinition=lambda:fp_def,GetNextFeature=lambda:None)
+        f_sk=NS(Name='草图1',GetTypeName2=lambda:'ProfileFeature',GetSpecificFeature2=lambda:sk_obj,GetNextFeature=lambda:f_flat)
+        model_doc=NS(FirstFeature=lambda:f_sk)
+        with patch('solidworks_generator._as_interface',side_effect=lambda tlb,obj,name:model_doc if name=='IModelDoc2' else obj):
+            frames=_inspect_feature_frames(None,model_doc)
+        self.assertEqual(len(frames),2)
+        self.assertEqual(frames[1]['fixed_face_normal'],[0.0,0.0,-1.0])
+        self.assertEqual(released,[True])

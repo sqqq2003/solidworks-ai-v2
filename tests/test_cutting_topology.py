@@ -68,3 +68,38 @@ class CuttingTopologyTests(unittest.TestCase):
         notes=self.path.with_suffix('.txt')
         with self.assertRaises(ValueError):write_shop_notes(notes,cutting_dxf=self.path,expected_size_mm=[80,40],thickness_mm=3,bend_count=0)
         self.assertFalse(notes.exists())
+
+    def test_partial_collinear_and_arc_overlaps_rejected(self):
+        # Split bottom edge into two partially overlapping segments (degree still 2 if loop wraps back, or overlap on edge).
+        self.rect();self.m.add_line((10,0),(50,0))
+        r=self.audit()
+        self.assertIn('overlapping_cutting_primitives',r['issues'])
+        # Arc overlapping a circle
+        self.doc=ezdxf.new();self.doc.units=4;self.m=self.doc.modelspace()
+        self.rect();self.m.add_circle((20,20),5);self.m.add_arc((20,20),5,0,90)
+        self.assertIn('overlapping_cutting_primitives',self.audit()['issues'])
+
+    def test_bowtie_self_intersection_hole_crossing_and_ring_intersection_rejected(self):
+        # Bowtie figure-8 with matching 80x40 bounds and degree-2 vertices
+        self.m.add_lwpolyline([(0,0),(80,40),(80,0),(0,40)],close=True)
+        r=self.audit()
+        self.assertTrue(r['numeric_scale_verified'])
+        self.assertIn('self_or_ring_intersecting_cutting_path',r['issues'])
+        # Hole crossing outer boundary
+        self.doc=ezdxf.new();self.doc.units=4;self.m=self.doc.modelspace()
+        self.rect();self.m.add_circle((3,20),5)
+        self.assertIn('self_or_ring_intersecting_cutting_path',self.audit((82,40))['issues'])
+        # Two internal holes intersecting each other
+        self.doc=ezdxf.new();self.doc.units=4;self.m=self.doc.modelspace()
+        self.rect();self.m.add_circle((30,20),6);self.m.add_circle((38,20),6)
+        self.assertIn('self_or_ring_intersecting_cutting_path',self.audit()['issues'])
+
+    def test_nested_island_inside_hole_and_disjoint_outer_loops_rejected(self):
+        # Island inside a hole (depth 2)
+        self.rect();self.m.add_circle((40,20),12);self.m.add_circle((40,20),4)
+        self.assertIn('nested_island_or_wrong_contour_hierarchy',self.audit()['issues'])
+        # Disjoint loop tucked inside concave notch of an L-plate (same 80x40 bounds)
+        self.doc=ezdxf.new();self.doc.units=4;self.m=self.doc.modelspace()
+        self.m.add_lwpolyline([(0,0),(80,0),(80,20),(40,20),(40,40),(0,40)],close=True)
+        self.m.add_circle((60,30),4)
+        self.assertIn('multiple_disjoint_outer_contours',self.audit()['issues'])

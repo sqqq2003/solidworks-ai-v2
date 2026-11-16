@@ -56,9 +56,22 @@ def model_catalog(config, *, opener=None):
 def available_models(config, *, opener=None):
     return tuple(dict.fromkeys(row['id'] for row in model_catalog(config,opener=opener)))
 
+_NON_TEXT_TYPES={'image','audio','music','video','embedding','rerank','tts','stt'}
+
+def text_chat_model(row):
+    kind=row.get('type')
+    if isinstance(kind,str) and kind.strip().lower() in _NON_TEXT_TYPES:return False
+    if 'modalities' not in row:return True
+    modalities=row.get('modalities')
+    outputs=modalities.get('output') if isinstance(modalities,dict) else modalities
+    if outputs is None:return True
+    return isinstance(outputs,list) and bool(outputs) and all(output=='text' for output in outputs)
+
+
 def free_text_model(row):
     # Only explicit zero input/output pricing, never infer free from names.
     from decimal import Decimal,InvalidOperation
+    if not text_chat_model(row):return False
     pricing=row.get('pricing');modalities=row.get('modalities',{})
     outputs=modalities.get('output',[]) if isinstance(modalities,dict) else modalities
     if not isinstance(outputs,list) or not outputs or any(output!='text' for output in outputs):return False
@@ -70,8 +83,10 @@ def free_text_model(row):
 def load_magpie_config(path=None, *, model=None, opener=None):
     config=read_magpie_config(path,model=model)
     rows=model_catalog(config,opener=opener);models=tuple(dict.fromkeys(row['id'] for row in rows))
-    free=tuple(row['id'] for row in rows if free_text_model(row))
+    free=tuple(dict.fromkeys(row['id'] for row in rows if free_text_model(row)))
+    text_models=tuple(dict.fromkeys(row['id'] for row in rows if text_chat_model(row)))
     if model and model not in models:raise AssistantError('指定模型不在 Magpie 当前可用列表中。')
-    selected=(model if model else (free[0] if free else (config.model if config.model in models else next((m for m in ('auto/glm-5.3-flash','auto/glm-5.2') if m in models),models[0]))))
+    if not model and not free and not text_models:raise AssistantError('Magpie 当前没有可用于文字对话的模型。')
+    selected=(model if model else (free[0] if free else (config.model if config.model in text_models else next((m for m in ('auto/glm-5.3-flash','auto/glm-5.2') if m in text_models),text_models[0]))))
     _SELECTION_NOTES[(config.normalized_base(),selected)]=('当前模型由 Magpie 标价为零，实际额度以渠道为准。' if selected in free else '当前模型未确认免费，费用与额度请在 Magpie 核对。')
     return replace(config,model=selected)

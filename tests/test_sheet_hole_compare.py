@@ -58,8 +58,31 @@ class HoleCompareTests(unittest.TestCase):
         r=self.check();self.assertEqual(r['status'],'alignment_required');self.assertFalse(r['geometry_matches_declared_frame'])
 
     def test_unsupported_hole_shape_is_not_silently_omitted(self):
-        d=ezdxf.readfile(self.source);d.modelspace().add_lwpolyline([(65,28),(68,28),(68,31),(65,31)],close=True);d.saveas(self.source)
+        d=ezdxf.readfile(self.source);d.modelspace().add_lwpolyline([(65,28),(69,28),(70,31),(67,33),(64,31)],close=True);d.saveas(self.source)
         with self.assertRaisesRegex(ValueError,'孔型'):self.check(axis_map='xy')
+
+    def test_rectangular_holes_match_and_reject_wrong_size_center_or_angle(self):
+        import math
+        def add_rect(path, cx, cy, w, h, angle_deg=0.0, mirror_x=False):
+            d=ezdxf.readfile(path);m=d.modelspace();rad=math.radians(angle_deg)
+            c,s=math.cos(rad),math.sin(rad)
+            pts=[]
+            for dx,dy in ((-w/2,-h/2),(w/2,-h/2),(w/2,h/2),(-w/2,h/2)):
+                px=cx+dx*c-dy*s;py=cy+dx*s+dy*c
+                pts.append((80-px if mirror_x else px,py))
+            m.add_lwpolyline(pts,close=True);d.saveas(path)
+        draw(self.source);add_rect(self.source,66,12,8,4,angle_deg=25)
+        a=analyze_cad_file(self.source);self.profile=next(i+1 for i in range(len(a.profiles)) if outermost_containing_profile_index(a.profiles,i)==i)
+        draw(self.cut,mirror=True);add_rect(self.cut,66,12,8,4,angle_deg=25,mirror_x=True)
+        r=self.check(axis_map='-xy');self.assertTrue(r['geometry_matches_declared_frame']);self.assertEqual(r['expected_count'],4)
+        # Wrong width, length, center, or rotation angle must fail.
+        for bad in ((66,12,8.1,4,25),(66,12,8,4.1,25),(66.2,12,8,4,25),(66,12,8,4,-25),(66,12,8,4,26)):
+            with self.subTest(bad=bad):
+                draw(self.cut,mirror=True);add_rect(self.cut,*bad,mirror_x=True)
+                self.assertFalse(self.check(axis_map='-xy')['geometry_matches_declared_frame'])
+        # Preserving hole sizes with rectangular holes remains explicitly refused.
+        with self.assertRaisesRegex(ValueError,'孔径保持不变'):
+            self.check(axis_map='-xy',scale=1.5,preserve_holes=True)
 
     def test_unknown_units_invalid_scale_profile_and_loose_tolerance_refuse(self):
         for kw in ({'scale':float('nan')},{'preserve_holes':True},{'tolerance_mm':10}):

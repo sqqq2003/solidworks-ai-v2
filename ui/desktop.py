@@ -188,10 +188,12 @@ def _describe_hole_check(status,reason=None):
     if status=='legacy_unverified':return '\n旧版或无轮廓孔槽证据，仅核对基本下料尺寸与闭合检查（较低验证范围）。'
     if status=='frame_review_required':
         if reason=='outer_frame_ambiguous':return '\n对称外轮廓存在多个方向，孔槽位置与方向仍待人工确认。'
-        if reason=='curved_outer_unsupported':return '\n含曲边或复杂外轮廓，孔槽位置与方向仍待人工确认。'
+        if reason in {'curved_outer_unsupported','curved_or_complex_outer_frame_not_supported'}:
+            return '\n含曲边或复杂外轮廓，孔槽位置与方向仍待人工确认。'
         return '\n外轮廓方向或形状仍待人工确认，孔槽未自动通过。'
     if status in {'unsupported_hole_type','review_required'}:return '\n存在未支持孔型或需复核特征，孔槽仍待人工确认。'
-    return '\n孔槽状态：'+str(status)+'（仍待确认）。'
+    if status in {'not_recorded','not_requested',None,''}:return '\n未执行孔槽自动核对，孔槽位置与尺寸仍待人工确认。'
+    return '\n孔槽核对状态待人工复核（未自动通过）。'
 
 
 def explain_task_result(row):

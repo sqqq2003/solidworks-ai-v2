@@ -51,6 +51,62 @@ class ExportFrameTests(unittest.TestCase):
         coords=list(p.get_points('xy'));coords[4]=(coords[4][0]-1,coords[4][1]);p.set_points(coords,format='xy');d.saveas(self.cut)
         self.assertEqual(self.check()['status'],'mismatch')
 
+    def test_curved_asymmetric_outer_uniquely_binds_and_rejects_radius_or_polyline_fake(self):
+        import math
+        from cad_analyzer import analyze_cad_file
+        from profile_selection import outermost_containing_profile_index
+        # Asymmetric plate: 80x40 with a single R8 quarter-circle fillet at top-right corner (72,40)->(80,32)
+        def curved_asym(path, *, mirror=False, r_fillet=8.0, polyline_approx=False):
+            doc=ezdxf.new();doc.units=4;m=doc.modelspace()
+            def pt(x,y):return (80-x if mirror else x, y)
+            if polyline_approx:
+                pts=[pt(0,0),pt(80,0),pt(80,40-r_fillet)]
+                for k in range(1,16):
+                    ang=math.pi/2*(k/16)
+                    pts.append(pt(80-r_fillet+r_fillet*math.cos(ang),40-r_fillet+r_fillet*math.sin(ang)))
+                pts.extend([pt(80-r_fillet,40),pt(0,40)])
+                m.add_lwpolyline(pts,close=True)
+            else:
+                # bulge = tan(theta/4); CCW from (80, 40-r) to (80-r, 40) is +90 deg -> bulge = tan(pi/8)
+                b=math.tan(math.pi/8)
+                verts=[(*pt(0,0),0),(*pt(80,0),0),(*pt(80,40-r_fillet),-b if mirror else b),(*pt(80-r_fillet,40),0),(*pt(0,40),0)]
+                m.add_lwpolyline(verts,format='xyb',close=True)
+            m.add_circle(pt(15,12),2.5)
+            doc.saveas(path)
+        curved_asym(self.source,mirror=False)
+        a=analyze_cad_file(self.source)
+        self.profile=next(i+1 for i in range(len(a.profiles)) if outermost_containing_profile_index(a.profiles,i)==i)
+        curved_asym(self.cut,mirror=True)
+        r=self.check();self.assertEqual(r['status'],'matched');self.assertEqual(r['axis_map'],'-xy')
+        # Wrong fillet radius (R6 instead of R8, same 80x40 bounds!) must be rejected
+        curved_asym(self.cut,mirror=True,r_fillet=6.0)
+        self.assertEqual(self.check()['status'],'mismatch')
+        # Polyline approximation of the arc must be rejected
+        curved_asym(self.cut,mirror=True,r_fillet=8.0,polyline_approx=True)
+        self.assertEqual(self.check()['status'],'mismatch')
+
+    def test_symmetric_rounded_rectangle_stays_frame_review_required(self):
+        import math
+        from cad_analyzer import analyze_cad_file
+        from profile_selection import outermost_containing_profile_index
+        def sym_rounded(path, r=4.0):
+            doc=ezdxf.new();doc.units=4;m=doc.modelspace();b=math.tan(math.pi/8)
+            m.add_lwpolyline([
+                (r,0,0),(60-r,0,b),(60,r,0),(60,35-r,b),
+                (60-r,35,0),(r,35,b),(0,35-r,0),(0,r,b)
+            ],format='xyb',close=True)
+            m.add_circle((15,10),2.0)
+            doc.saveas(path)
+        sym_rounded(self.source,4.0);sym_rounded(self.cut,4.0)
+        a=analyze_cad_file(self.source)
+        self.profile=next(i+1 for i in range(len(a.profiles)) if outermost_containing_profile_index(a.profiles,i)==i)
+        r=self.check()
+        self.assertEqual(r['status'],'frame_review_required')
+        self.assertEqual(r['reason'],'outer_frame_ambiguous')
+        # Wrong radius on symmetric rounded rectangle still fails!
+        sym_rounded(self.cut,2.0)
+        self.assertEqual(self.check()['status'],'mismatch')
+
     def test_delivery_publishes_check_and_revalidates_without_touching_files(self):
         part=self.root/'test.SLDPRT';part.write_bytes(b'synthetic, not CAD evidence')
         def exporter(part,target,**kw):target.write_bytes(self.cut.read_bytes())

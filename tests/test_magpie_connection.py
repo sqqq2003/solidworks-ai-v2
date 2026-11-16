@@ -38,4 +38,27 @@ class MagpieConnectionTests(unittest.TestCase):
         with self.assertRaises(AssistantError) as caught:read_magpie_config(self.path.parent/'missing')
         self.assertNotIn(str(self.path.parent),str(caught.exception))
 
+    def test_mixed_music_image_and_unknown_price_models_never_pick_non_text_or_fake_free(self):
+        from ai_assistant.magpie import selection_note
+        def raw_opener(rows):
+            op=Mock();op.open.return_value=io.BytesIO(json.dumps({'data':rows}).encode());return op
+        # Even when music/image models come first and are priced 0, fallback must pick text model and not claim free when pricing is missing.
+        rows=[
+            {'id':'suno/music-free','modalities':{'output':['audio']},'pricing':{'prompt':'0','completion':'0'}},
+            {'id':'flux/image-free','modalities':{'output':['image']},'pricing':{'prompt':'0','completion':'0'}},
+            {'id':'omni/image-out','modalities':{'output':['text','image']},'pricing':{'prompt':'0','completion':'0'}},
+            {'id':'chat/unpriced-free-in-name','modalities':{'output':['text']}},
+        ]
+        cfg=load_magpie_config(self.path,opener=raw_opener(rows))
+        self.assertEqual(cfg.model,'chat/unpriced-free-in-name')
+        self.assertIn('未确认免费',selection_note(cfg))
+        # When an explicit zero-priced text-only model exists, prefer it over unpriced text models.
+        rows_with_free=rows+[{'id':'chat/verified-zero','modalities':{'output':['text']},'pricing':{'prompt':'0','completion':'0'}}]
+        cfg_free=load_magpie_config(self.path,opener=raw_opener(rows_with_free))
+        self.assertEqual(cfg_free.model,'chat/verified-zero')
+        self.assertIn('标价为零',selection_note(cfg_free))
+        # Catalog with only music/image output models must refuse rather than select audio/image for text chat.
+        with self.assertRaises(AssistantError):
+            load_magpie_config(self.path,opener=raw_opener(rows[:3]))
+
 if __name__=='__main__':unittest.main()
