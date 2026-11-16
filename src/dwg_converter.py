@@ -121,6 +121,7 @@ def convert_dwg_with_solidworks(source: str | Path, target: str | Path) -> None:
     solidworks, _ = lease.native_launch.reconnect(lease)
     imported_document: Any = None
     imported_title: str | None = None
+    prev_multisheet: tuple[Any, int] | None = None
     stage = "枚举已有文档"
     try:
         existing_titles = _open_document_titles(solidworks)
@@ -128,6 +129,16 @@ def convert_dwg_with_solidworks(source: str | Path, target: str | Path) -> None:
         import_data = solidworks.GetImportFileData(str(source_path))
         if import_data is None:
             raise DwgConversionError("SolidWorks 未能为此 DWG 创建导入设置。")
+        is_real_com_import = hasattr(import_data, "_oleobj_")
+        if is_real_com_import:
+            try:
+                from solidworks_generator import _as_interface, ensure_solidworks_typelib
+
+                tlb = ensure_solidworks_typelib()
+                typed_import = _as_interface(tlb, import_data, "IImportDxfDwgData")
+                typed_import.SetSheetScale("", 1.0, 1.0)
+            except Exception:
+                pass
         sw_session.require_model_write(lease)
         stage = "导入 DWG"
         loaded = solidworks.LoadFile3(str(source_path), "", import_data)
@@ -150,6 +161,33 @@ def convert_dwg_with_solidworks(source: str | Path, target: str | Path) -> None:
         stage = "核对导入文档类型"
         if _com_read(document, "GetType") != 3:
             raise DwgConversionError("SolidWorks 没有将此 DWG 作为工程图导入。")
+        if is_real_com_import and hasattr(document, "_oleobj_"):
+            try:
+                from solidworks_generator import _as_interface, ensure_solidworks_typelib
+
+                tlb = ensure_solidworks_typelib()
+                typed_app = _as_interface(tlb, solidworks, "ISldWorks")
+                m_doc = _as_interface(tlb, document, "IModelDoc2")
+                d_doc = _as_interface(tlb, document, "IDrawingDoc")
+                sheets = [str(s) for s in (d_doc.GetSheetNames() or ())]
+                if sheets:
+                    non_blank = [s for s in sheets if s not in {"图纸1", "Sheet1"}]
+                    target_sheet = "Model" if "Model" in sheets else (non_blank[0] if non_blank else sheets[-1])
+                    d_doc.ActivateSheet(target_sheet)
+                    for s_name in sheets:
+                        if s_name != target_sheet and s_name in {"图纸1", "Sheet1"}:
+                            if m_doc.Extension.SelectByID2(s_name, "SHEET", 0.0, 0.0, 0.0, False, 0, None, 0):
+                                m_doc.Extension.DeleteSelection2(0)
+                    cur_sheet = _as_interface(tlb, d_doc.GetCurrentSheet(), "ISheet")
+                    cur_name = str(cur_sheet.GetName())
+                    props = list(cur_sheet.GetProperties2())
+                    # 13 = swDwgTemplateNone: 剥离 SolidWorks 默认 GB 模板图框网格，保留 DWG 原始 1:1 几何
+                    d_doc.SetupSheet5(cur_name, 12, 13, 1.0, 1.0, True, "", float(props[5]), float(props[6]), "", True)
+                old_opt = int(typed_app.GetUserPreferenceIntegerValue(253))
+                typed_app.SetUserPreferenceIntegerValue(253, 0)  # swDxfMultiSheetOption = swDxfActiveSheetOnly
+                prev_multisheet = (typed_app, old_opt)
+            except Exception:
+                pass
         target_path.parent.mkdir(parents=True, exist_ok=True)
         sw_session.require_model_write(lease)
         stage = "保存 DXF"
@@ -169,6 +207,11 @@ def convert_dwg_with_solidworks(source: str | Path, target: str | Path) -> None:
     except Exception as error:
         raise DwgConversionError(f"SolidWorks 处理 DWG 在“{stage}”阶段出错：{error}") from error
     finally:
+        if prev_multisheet is not None:
+            try:
+                prev_multisheet[0].SetUserPreferenceIntegerValue(253, prev_multisheet[1])
+            except Exception:
+                pass
         sw_session.release_task_documents(
             lease, solidworks, title=imported_title, close=bool(imported_title),
             resolve_title=(lambda: _com_read(imported_document, "GetTitle"))
