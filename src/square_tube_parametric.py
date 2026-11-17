@@ -1019,22 +1019,23 @@ def create_parametric_square_tube_native(
             else:
                 dim_eq_lines.append(f'"{pattern_dim_info["pitch_dim"]}" = "HolePitch"')
 
-        # 为斜切草图的 4 个显式驱动尺寸直接绑定关于 TubeOuterH / TubeLength 与斜率系数的精确方程
-        for key_prefix, cap in (("start", "MiterStartAbsDeg"), ("end", "MiterEndAbsDeg")):
+        # 为斜切草图的 4 个显式驱动尺寸绑定纯长度全局变量与无量纲字面系数（避免 SW 将无单位全局变量当成 mm 导致 mm*mm 量纲错误）
+        if miter_dims:
+            first_margin = next(iter(miter_dims.values()))["margin_mm"]
+            global_eq_lines.append(f'"MiterMargin" = {first_margin:.12g}mm')
+        for key_prefix in ("start", "end"):
             if key_prefix not in miter_dims:
                 continue
             info = miter_dims[key_prefix]
             abs_deg = info["initial_abs_deg"]
             tan_val = math.tan(math.radians(abs_deg))
-            margin = info["margin_mm"]
-            global_eq_lines.append(f'"{cap}" = {abs_deg:.12g}')
-            dim_eq_lines.append(f'"{info["leg_y_dim"]}" = "TubeOuterH" + {2.0 * margin:.12g}mm')
-            dim_eq_lines.append(f'"{info["leg_z_dim"]}" = ("TubeOuterH" + {2.0 * margin:.12g}mm) * {tan_val:.12g}')
-            dim_eq_lines.append(f'"{info["corner_y_dim"]}" = "TubeOuterH" / 2 + {margin:.12g}mm')
+            dim_eq_lines.append(f'"{info["leg_y_dim"]}" = "TubeOuterH" + 2 * "MiterMargin"')
+            dim_eq_lines.append(f'"{info["leg_z_dim"]}" = ("TubeOuterH" + 2 * "MiterMargin") * {tan_val:.12g}')
+            dim_eq_lines.append(f'"{info["corner_y_dim"]}" = "TubeOuterH" / 2 + "MiterMargin"')
             if key_prefix == "start":
-                dim_eq_lines.append(f'"{info["corner_z_dim"]}" = {margin * tan_val:.12g}mm')
+                dim_eq_lines.append(f'"{info["corner_z_dim"]}" = "MiterMargin" * {tan_val:.12g}')
             else:
-                dim_eq_lines.append(f'"{info["corner_z_dim"]}" = "TubeLength" + {margin * tan_val:.12g}mm')
+                dim_eq_lines.append(f'"{info["corner_z_dim"]}" = "TubeLength" + "MiterMargin" * {tan_val:.12g}')
 
         eq_lines = global_eq_lines + dim_eq_lines
 
@@ -1042,17 +1043,13 @@ def create_parametric_square_tube_native(
             if int(eq_mgr.Add2(-1, eq, True)) < 0:
                 raise sw.SolidWorksGenerationError(f"SolidWorks 拒绝方管参数方程：{eq}")
         eq_mgr.EvaluateAll()
-        rebuild_ok = bool(model.ForceRebuild3(False))
-        feat_errs = [
-            (str(f.Name), sw._com_read(f, "GetErrorCode2"))
-            for f in sw._features(model, module)
-            if sw._com_read(f, "GetErrorCode2") not in (0, (0, False), None)
-        ]
-        if not rebuild_ok or feat_errs:
-            eq_dump = [str(eq_mgr.Equation(i)) for i in range(int(sw._com_read(eq_mgr, "GetCount") or 0))]
-            raise sw.SolidWorksGenerationError(
-                f"参数化方管方程式全量重建失败: rebuild_ok={rebuild_ok}, feat_errs={feat_errs}, eqs={eq_dump}"
-            )
+        if not model.ForceRebuild3(False):
+            feat_errs = [
+                (str(f.Name), sw._com_read(f, "GetErrorCode2"))
+                for f in sw._features(model, module)
+                if sw._com_read(f, "GetErrorCode2") not in (0, (0, False), None)
+            ]
+            raise sw.SolidWorksGenerationError(f"参数化方管方程式全量重建失败: feat_errs={feat_errs}")
 
         active_cfg = apply_part_configuration_name(model, pspec.configuration_name, sw)
         live_readback = inspect_square_tube_features_native(model, module)
@@ -1225,20 +1222,14 @@ def modify_square_tube_part_native(
         miter_bind = binding.get("miter_info") or {}
         if abs(base_pspec.miter_start_deg) > 1e-6 and "start" in miter_bind:
             s_info = miter_bind["start"]
-            s_abs = abs(target_pspec.miter_start_deg)
-            s_tan = math.tan(math.radians(s_abs))
-            s_margin = float(s_info["margin_mm"])
-            updates['"MiterStartAbsDeg"'] = f'"MiterStartAbsDeg" = {s_abs:.12g}'
-            updates[f'"{s_info["leg_z_dim"]}"'] = f'"{s_info["leg_z_dim"]}" = ("TubeOuterH" + {2.0 * s_margin:.12g}mm) * {s_tan:.12g}'
-            updates[f'"{s_info["corner_z_dim"]}"'] = f'"{s_info["corner_z_dim"]}" = {s_margin * s_tan:.12g}mm'
+            s_tan = math.tan(math.radians(abs(target_pspec.miter_start_deg)))
+            updates[f'"{s_info["leg_z_dim"]}"'] = f'"{s_info["leg_z_dim"]}" = ("TubeOuterH" + 2 * "MiterMargin") * {s_tan:.12g}'
+            updates[f'"{s_info["corner_z_dim"]}"'] = f'"{s_info["corner_z_dim"]}" = "MiterMargin" * {s_tan:.12g}'
         if abs(base_pspec.miter_end_deg) > 1e-6 and "end" in miter_bind:
             e_info = miter_bind["end"]
-            e_abs = abs(target_pspec.miter_end_deg)
-            e_tan = math.tan(math.radians(e_abs))
-            e_margin = float(e_info["margin_mm"])
-            updates['"MiterEndAbsDeg"'] = f'"MiterEndAbsDeg" = {e_abs:.12g}'
-            updates[f'"{e_info["leg_z_dim"]}"'] = f'"{e_info["leg_z_dim"]}" = ("TubeOuterH" + {2.0 * e_margin:.12g}mm) * {e_tan:.12g}'
-            updates[f'"{e_info["corner_z_dim"]}"'] = f'"{e_info["corner_z_dim"]}" = "TubeLength" + {e_margin * e_tan:.12g}mm'
+            e_tan = math.tan(math.radians(abs(target_pspec.miter_end_deg)))
+            updates[f'"{e_info["leg_z_dim"]}"'] = f'"{e_info["leg_z_dim"]}" = ("TubeOuterH" + 2 * "MiterMargin") * {e_tan:.12g}'
+            updates[f'"{e_info["corner_z_dim"]}"'] = f'"{e_info["corner_z_dim"]}" = "TubeLength" + "MiterMargin" * {e_tan:.12g}'
 
         pat_info = binding.get("pattern_info") or {}
         if target_pspec.hole_pattern is not None and pat_info:
