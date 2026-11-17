@@ -823,17 +823,17 @@ def create_parametric_square_tube_native(
             if not at_end:
                 z_tip_ext = z_sign * (-slope_ext)
                 z_inward_ext = z_sign * (dz + slope_ext)
-                z_beyond = z_sign * (-margin - slope_ext)
             else:
                 z_tip_ext = z_sign * (pspec.length_mm + slope_ext)
                 z_inward_ext = z_sign * (pspec.length_mm - dz - slope_ext)
-                z_beyond = z_sign * (pspec.length_mm + margin + slope_ext)
 
-            tri_3d = [
-                (0.0, y_keep_ext, z_tip_ext),
-                (0.0, y_out, z_inward_ext),
-                (0.0, y_out, z_beyond),
-            ]
+            # 构造严格正交直角切口三角形：P_corner (直角顶点，在管外), P_vert (沿Y立边端点), P_inward (沿Z底边端点)
+            # 斜边 P_vert -> P_inward 精确穿过管端斜切平面，两条直角边分别平行于 Y 轴和 Z 轴，避免 45° 等腰数值歧义
+            p_corner_3d = (0.0, y_out, z_tip_ext)
+            p_vert_3d = (0.0, y_keep_ext, z_tip_ext)
+            p_inward_3d = (0.0, y_out, z_inward_ext)
+            tri_3d = [p_corner_3d, p_vert_3d, p_inward_3d]
+
             known_sk = {
                 str(f.Name)
                 for f in sw._features(model, module)
@@ -843,11 +843,18 @@ def create_parametric_square_tube_native(
             sw._as_interface(module, planes["yz"], "IEntity").Select4(False, None)
             sk_mgr.InsertSketch(True)
             active_sk = sw._as_interface(module, sk_mgr.ActiveSketch, "ISketch")
+            origin_2d_m = _model_to_sketch_xy(math_util, active_sk, (0.0, 0.0, 0.0))
+            unit_z_2d_m = _model_to_sketch_xy(math_util, active_sk, (0.0, 0.0, z_sign * 100.0))
+            z_is_sk_x = abs(unit_z_2d_m[0] - origin_2d_m[0]) >= abs(unit_z_2d_m[1] - origin_2d_m[1])
+
             pts_2d = [_model_to_sketch_xy(math_util, active_sk, p) for p in tri_3d]
             prev_db = sk_mgr.AddToDB
             sk_mgr.AddToDB = True
             created_lines = []
             try:
+                # line 0: P_corner -> P_vert (沿模型 Y 方向)
+                # line 1: P_vert -> P_inward (斜边)
+                # line 2: P_inward -> P_corner (沿模型 Z 方向)
                 for (x0, y0), (x1, y1) in zip(pts_2d, pts_2d[1:] + pts_2d[:1]):
                     ln = sk_mgr.CreateLine(x0, y0, 0.0, x1, y1, 0.0)
                     if ln is None:
@@ -856,11 +863,61 @@ def create_parametric_square_tube_native(
             finally:
                 sk_mgr.AddToDB = prev_db
 
+            line_y_seg = created_lines[0]
+            line_z_seg = created_lines[2]
+            # 给两条直角边添加水平/竖直几何约束
+            model.ClearSelection2(True)
+            sw._as_interface(module, line_y_seg, "ISketchSegment").Select4(False, None)
+            model.SketchAddConstraints("sgVERTICAL2D" if z_is_sk_x else "sgHORIZONTAL2D")
+            model.ClearSelection2(True)
+            sw._as_interface(module, line_z_seg, "ISketchSegment").Select4(False, None)
+            model.SketchAddConstraints("sgHORIZONTAL2D" if z_is_sk_x else "sgVERTICAL2D")
+
+            def _add_miter_seg_dim(seg_obj, lx: float, ly: float) -> str:
+                model.ClearSelection2(True)
+                sw._as_interface(module, seg_obj, "ISketchSegment").Select4(False, None)
+                disp = model.AddDimension2(lx, ly, 0.0)
+                if disp is None:
+                    raise sw.SolidWorksGenerationError(f"{end_name} 直角边驱动尺寸创建失败")
+                dim = sw._as_interface(module, sw._as_interface(module, disp, "IDisplayDimension").GetDimension2(0), "IDimension")
+                return "@".join(str(dim.FullName).split("@")[:2])
+
+            leg_y_dim = _add_miter_seg_dim(line_y_seg, pts_2d[0][0] - 0.015, (pts_2d[0][1] + pts_2d[1][1]) * 0.5)
+            leg_z_dim = _add_miter_seg_dim(line_z_seg, (pts_2d[0][0] + pts_2d[2][0]) * 0.5, pts_2d[0][1] - 0.015)
+
+            # 定位直角顶点 P_corner (line_y_seg 的起点) 到草图原点
+            corner_pt = sw._as_interface(
+                module,
+                sw._com_read(sw._as_interface(module, line_y_seg, "ISketchLine"), "GetStartPoint2"),
+                "ISketchPoint",
+            )
+            z_dim_method = "AddHorizontalDimension2" if z_is_sk_x else "AddVerticalDimension2"
+            y_dim_method = "AddVerticalDimension2" if z_is_sk_x else "AddHorizontalDimension2"
+
+            model.ClearSelection2(True)
+            corner_pt.Select4(False, None)
+            _origin(model, module, append=True, mark=0)
+            disp_z = getattr(model, z_dim_method)(pts_2d[0][0] * 0.5, pts_2d[0][1] * 0.5, 0.0)
+            if disp_z is None:
+                raise sw.SolidWorksGenerationError(f"{end_name} 轴向定位尺寸创建失败")
+            corner_z_dim = "@".join(
+                str(sw._as_interface(module, sw._as_interface(module, disp_z, "IDisplayDimension").GetDimension2(0), "IDimension").FullName).split("@")[:2]
+            )
+
+            model.ClearSelection2(True)
+            corner_pt.Select4(False, None)
+            _origin(model, module, append=True, mark=0)
+            disp_y = getattr(model, y_dim_method)(pts_2d[0][0] * 0.5 + 0.01, pts_2d[0][1] * 0.5 + 0.01, 0.0)
+            if disp_y is None:
+                raise sw.SolidWorksGenerationError(f"{end_name} 横向定位尺寸创建失败")
+            corner_y_dim = "@".join(
+                str(sw._as_interface(module, sw._as_interface(module, disp_y, "IDisplayDimension").GetDimension2(0), "IDimension").FullName).split("@")[:2]
+            )
+
             fully_define_owned_sketch(model, module)
             sk_mgr.InsertSketch(True)
             miter_sk_feat = sw._latest_profile_sketch(model, module, known_sk)
             miter_sk_feat.Name = f"{end_name}草图"
-            sk_rows = dimension_rows(miter_sk_feat, module)
 
             _select_sketch(model, module, miter_sk_feat)
             m_cut_raw, m_detail = _feature_cut(
@@ -880,7 +937,10 @@ def create_parametric_square_tube_native(
                 "sign": 1 if deg_val > 0 else -1,
                 "initial_abs_deg": abs_deg,
                 "margin_mm": margin,
-                "sketch_dimensions": sk_rows,
+                "leg_y_dim": leg_y_dim,
+                "leg_z_dim": leg_z_dim,
+                "corner_y_dim": corner_y_dim,
+                "corner_z_dim": corner_z_dim,
             }
 
         # 4. 写入原生方程式（IEquationMgr）：驱动截面宽高、壁厚、管长、孔边距/孔距及斜切草图定位
@@ -921,45 +981,26 @@ def create_parametric_square_tube_native(
             else:
                 eq_lines.append(f'"{pattern_dim_info["pitch_dim"]}" = "HolePitch"')
 
-        # 为斜切草图的每个尺寸绑定关于 TubeOuterH / TubeLength / MiterStartDeg / MiterEndDeg 的精确方程
-        for key_prefix, cap in (("start", "MiterStartAbsDeg"), ("end", "MiterEndAbsDeg")):
+        # 为斜切草图的 4 个显式驱动尺寸直接绑定关于 TubeOuterH / TubeLength / Miter*Tan 的精确方程（无角度单位弧度/度歧义）
+        for key_prefix, cap, tan_cap in (
+            ("start", "MiterStartAbsDeg", "MiterStartTan"),
+            ("end", "MiterEndAbsDeg", "MiterEndTan"),
+        ):
             if key_prefix not in miter_dims:
                 continue
             info = miter_dims[key_prefix]
             abs_deg = info["initial_abs_deg"]
+            tan_val = math.tan(math.radians(abs_deg))
             margin = info["margin_mm"]
             eq_lines.append(f'"{cap}" = {abs_deg:.12g}')
-            h0 = pspec.outer_height_mm
-            l0 = pspec.length_mm
-            dz0 = h0 * math.tan(math.radians(abs_deg))
-            se0 = margin * math.tan(math.radians(abs_deg))
-            # FullyDefineSketch 对直角切口三角形生成的 4 个数值唯一对应：
-            # 1) 切口高度 (H + 2*margin) -> "TubeOuterH" + 2*margin
-            # 2) 切口轴向总宽 (dz + margin + 2*se) -> ("TubeOuterH" + 2*margin)*tan(...) + margin  (或水平/竖直边及原点定位)
-            candidates_expr: list[tuple[float, str]] = [
-                (h0 / 2.0 + margin, f'"TubeOuterH" / 2 + {margin:.12g}mm'),
-                (h0 + 2.0 * margin, f'"TubeOuterH" + {2.0 * margin:.12g}mm'),
-                (dz0 + 2.0 * se0, f'("TubeOuterH" + {2.0 * margin:.12g}mm) * tan("{cap}" * pi / 180)'),
-                (dz0 + 2.0 * se0 + margin, f'("TubeOuterH" + {2.0 * margin:.12g}mm) * tan("{cap}" * pi / 180) + {margin:.12g}mm'),
-                (se0, f'{margin:.12g}mm * tan("{cap}" * pi / 180)'),
-                (margin + se0, f'{margin:.12g}mm + {margin:.12g}mm * tan("{cap}" * pi / 180)'),
-                (dz0 + se0, f'("TubeOuterH" + {margin:.12g}mm) * tan("{cap}" * pi / 180)'),
-            ]
-            if key_prefix == "end":
-                candidates_expr.extend(
-                    [
-                        (l0 + se0, f'"TubeLength" + {margin:.12g}mm * tan("{cap}" * pi / 180)'),
-                        (l0 + margin + se0, f'"TubeLength" + {margin:.12g}mm + {margin:.12g}mm * tan("{cap}" * pi / 180)'),
-                        (l0 - dz0 - se0, f'"TubeLength" - ("TubeOuterH" + {margin:.12g}mm) * tan("{cap}" * pi / 180)'),
-                    ]
-                )
-            bound_miter_dims = []
-            for d_row in info["sketch_dimensions"]:
-                matches = [expr for val, expr in candidates_expr if math.isclose(d_row["value_mm"], val, abs_tol=1e-3)]
-                if len(matches) == 1:
-                    eq_lines.append(f'"{d_row["name"]}" = {matches[0]}')
-                    bound_miter_dims.append({"name": d_row["name"], "expr": matches[0]})
-            info["bound_equations"] = bound_miter_dims
+            eq_lines.append(f'"{tan_cap}" = {tan_val:.12g}')
+            eq_lines.append(f'"{info["leg_y_dim"]}" = "TubeOuterH" + {2.0 * margin:.12g}mm')
+            eq_lines.append(f'"{info["leg_z_dim"]}" = ("TubeOuterH" + {2.0 * margin:.12g}mm) * "{tan_cap}"')
+            eq_lines.append(f'"{info["corner_y_dim"]}" = "TubeOuterH" / 2 + {margin:.12g}mm')
+            if key_prefix == "start":
+                eq_lines.append(f'"{info["corner_z_dim"]}" = {margin:.12g}mm * "{tan_cap}"')
+            else:
+                eq_lines.append(f'"{info["corner_z_dim"]}" = "TubeLength" + {margin:.12g}mm * "{tan_cap}"')
 
         for eq in eq_lines:
             if int(eq_mgr.Add2(-1, eq, True)) < 0:
@@ -1132,9 +1173,13 @@ def modify_square_tube_part_native(
             '"TubeLength"': f'"TubeLength" = {target_pspec.length_mm:.12g}mm',
         }
         if abs(base_pspec.miter_start_deg) > 1e-6:
-            updates['"MiterStartAbsDeg"'] = f'"MiterStartAbsDeg" = {abs(target_pspec.miter_start_deg):.12g}'
+            s_abs = abs(target_pspec.miter_start_deg)
+            updates['"MiterStartAbsDeg"'] = f'"MiterStartAbsDeg" = {s_abs:.12g}'
+            updates['"MiterStartTan"'] = f'"MiterStartTan" = {math.tan(math.radians(s_abs)):.12g}'
         if abs(base_pspec.miter_end_deg) > 1e-6:
-            updates['"MiterEndAbsDeg"'] = f'"MiterEndAbsDeg" = {abs(target_pspec.miter_end_deg):.12g}'
+            e_abs = abs(target_pspec.miter_end_deg)
+            updates['"MiterEndAbsDeg"'] = f'"MiterEndAbsDeg" = {e_abs:.12g}'
+            updates['"MiterEndTan"'] = f'"MiterEndTan" = {math.tan(math.radians(e_abs)):.12g}'
 
         pat_info = binding.get("pattern_info") or {}
         if target_pspec.hole_pattern is not None and pat_info:
@@ -1153,7 +1198,7 @@ def modify_square_tube_part_native(
             cur_eq = str(eq_mgr.Equation(idx))
             lhs = cur_eq.split("=", 1)[0].strip()
             if lhs in updates:
-                eq_mgr.Equation(idx, updates[lhs])
+                eq_mgr.SetEquation(idx, updates[lhs])
 
         # 原地更新原生 LPattern 实例数量与间距
         if target_pspec.hole_pattern is not None and pat_info:
