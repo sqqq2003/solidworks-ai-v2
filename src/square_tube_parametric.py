@@ -620,6 +620,7 @@ def create_parametric_square_tube_native(
     com_initialized = False
     typed_sw = None
     document_title = None
+    input_dimension_pref: bool | None = None
     try:
         if not getattr(lease, "com_initialized", False):
             pythoncom.CoInitialize()
@@ -629,6 +630,9 @@ def create_parametric_square_tube_native(
         typed_sw = sw._as_interface(module, raw_sw, "ISldWorks")
         lease.note_bound_application(typed_sw)
         sw._set_sw_automation_mode(typed_sw, True)
+        # swconst.tlb SW2025: swInputDimValOnCreate = 10；创建草图驱动尺寸前必须关闭弹窗阻塞，退出时恢复
+        input_dimension_pref = bool(typed_sw.GetUserPreferenceToggle(10))
+        typed_sw.SetUserPreferenceToggle(10, False)
 
         tpl = typed_sw.GetUserPreferenceStringValue(sw.SW_DEFAULT_TEMPLATE_PART)
         if not tpl or not Path(tpl).is_file():
@@ -1048,6 +1052,11 @@ def create_parametric_square_tube_native(
         }
     finally:
         try:
+            if typed_sw is not None and input_dimension_pref is not None:
+                try:
+                    typed_sw.SetUserPreferenceToggle(10, input_dimension_pref)
+                except Exception:
+                    pass
             if typed_sw is not None and document_title and document_title in lease.owned_docs:
                 session.close_owned_document(lease, typed_sw, document_title)
         finally:
