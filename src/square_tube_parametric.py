@@ -585,7 +585,10 @@ def _constrain_centered_double_rect(model, module, w_mm: float, h_mm: float, t_m
     }
     dims["outer_dx"], dims["outer_dy"] = _dim_datum_point(o_min, -0.01)
     dims["inner_dx"], dims["inner_dy"] = _dim_datum_point(i_min, 0.01)
-    fully_define_owned_sketch(model, module)
+    if int(sw._com_read(sketch, "GetConstrainedStatus")) != 3:
+        fully_define_owned_sketch(model, module)
+    if int(sw._com_read(sketch, "GetConstrainedStatus")) != 3:
+        raise RuntimeError("方管截面草图未能达到完全定义状态 (status != 3)")
     return dims
 
 
@@ -752,7 +755,10 @@ def create_parametric_square_tube_native(
                 rel = "sgVERTICAL2D" if axial_is_x else "sgHORIZONTAL2D"
                 model.SketchAddConstraints(rel)
 
-            fully_define_owned_sketch(model, module)
+            if int(sw._com_read(active_sk, "GetConstrainedStatus")) != 3:
+                fully_define_owned_sketch(model, module)
+            if int(sw._com_read(active_sk, "GetConstrainedStatus")) != 3:
+                raise sw.SolidWorksGenerationError("种子孔草图未达到完全定义状态")
             sk_mgr.InsertSketch(True)
             hole_sk_feat = sw._latest_profile_sketch(model, module, known_sk)
             hole_sk_feat.Name = "种子孔草图"
@@ -867,6 +873,18 @@ def create_parametric_square_tube_native(
             finally:
                 sk_mgr.AddToDB = prev_db
 
+            # AddToDB=True 下逐条 CreateLine 不会自动合并端点，显式添加三处顶点重合约束使其闭合
+            for idx_ln in range(3):
+                ln_a = sw._as_interface(module, created_lines[idx_ln], "ISketchLine")
+                ln_b = sw._as_interface(module, created_lines[(idx_ln + 1) % 3], "ISketchLine")
+                pt_end = sw._as_interface(module, sw._com_read(ln_a, "GetEndPoint2"), "ISketchPoint")
+                pt_start = sw._as_interface(module, sw._com_read(ln_b, "GetStartPoint2"), "ISketchPoint")
+                if pt_end is not None and pt_start is not None:
+                    model.ClearSelection2(True)
+                    pt_end.Select4(False, None)
+                    pt_start.Select4(True, None)
+                    model.SketchAddConstraints("sgCOINCIDENT")
+
             line_y_seg = created_lines[0]
             line_z_seg = created_lines[2]
             # 给两条直角边添加水平/竖直几何约束
@@ -918,7 +936,10 @@ def create_parametric_square_tube_native(
                 str(sw._as_interface(module, sw._as_interface(module, disp_y, "IDisplayDimension").GetDimension2(0), "IDimension").FullName).split("@")[:2]
             )
 
-            fully_define_owned_sketch(model, module)
+            if int(sw._com_read(active_sk, "GetConstrainedStatus")) != 3:
+                fully_define_owned_sketch(model, module)
+            if int(sw._com_read(active_sk, "GetConstrainedStatus")) != 3:
+                raise sw.SolidWorksGenerationError(f"{end_name}草图未达到完全定义状态")
             sk_mgr.InsertSketch(True)
             miter_sk_feat = sw._latest_profile_sketch(model, module, known_sk)
             miter_sk_feat.Name = f"{end_name}草图"
