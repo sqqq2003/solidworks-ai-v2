@@ -231,7 +231,7 @@ def discover_result_entries(row, report_path=None):
             if cand.is_file():
                 entries['pdf_or_bom'] = str(cand.resolve())
                 break
-        for cand in (folder / 'delivery-manifest.json', folder / 'part-delivery-manifest.json', folder / 'batch_drawing_manifest.json'):
+        for cand in (folder / 'delivery-manifest.json', folder / 'manifest.json', folder / 'part-delivery-manifest.json', folder / 'batch_drawing_manifest.json'):
             if cand.is_file():
                 entries['inspection_record'] = str(cand.resolve())
                 break
