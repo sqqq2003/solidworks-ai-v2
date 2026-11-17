@@ -1039,8 +1039,11 @@ def create_parametric_square_tube_native(
 
         eq_lines = global_eq_lines + dim_eq_lines
 
+        # SW2025: Add2 with Solve=True triggers premature per-equation evaluation that marks
+        # equations at index >= 1 as Disabled. Using Solve=False for all insertions and a
+        # single EvaluateAll() at the end avoids this bug (confirmed by SOLIDWORKS API docs).
         for eq in eq_lines:
-            if int(eq_mgr.Add2(-1, eq, True)) < 0:
+            if int(eq_mgr.Add2(-1, eq, False)) < 0:
                 raise sw.SolidWorksGenerationError(f"SolidWorks 拒绝方管参数方程：{eq}")
         eq_mgr.EvaluateAll()
         if not model.ForceRebuild3(False):
