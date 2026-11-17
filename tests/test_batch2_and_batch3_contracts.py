@@ -23,6 +23,24 @@ if str(ROOT) not in sys.path:
 class SquareTubeParametricAndCounterexampleTests(unittest.TestCase):
     """T-PRT-04.B1 / T-PRT-05.B2 / T-PRT-05.B3 / T-VAR-05.B1."""
 
+    def test_equation_targets_reject_driven_unknown_and_missing_dimensions(self):
+        from types import SimpleNamespace
+        from square_tube_parametric import _require_driving_dimension
+        _require_driving_dimension(SimpleNamespace(DrivenState=2, FullName="D1@section"))
+        for state in (0, 1):
+            with self.subTest(state=state), self.assertRaisesRegex(ValueError, "驱动尺寸"):
+                _require_driving_dimension(SimpleNamespace(DrivenState=state, FullName="D2@section"))
+        with self.assertRaisesRegex(ValueError, "不存在"):
+            _require_driving_dimension(None)
+
+    def test_native_save_rejects_truthy_failure_tuple_and_missing_error_receipt(self):
+        from square_tube_parametric import _verify_save_result
+        self.assertEqual(_verify_save_result((True, 0, 0)), 0)
+        self.assertEqual(_verify_save_result((True, 0, 4)), 4)
+        for receipt in ((False, 1, 0), (True, 2, 0), True, (True, 0), (True, False, 0)):
+            with self.subTest(receipt=receipt), self.assertRaises(RuntimeError):
+                _verify_save_result(receipt)
+
     def test_parametric_resize_preserves_end_margins_or_fixed_pitch_and_guards_bounds(self):
         from square_tube_parametric import (
             ParametricSquareTubeSpec,

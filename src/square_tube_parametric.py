@@ -505,10 +505,30 @@ def inspect_saved_square_tube_native(part_path: str | Path, expected: SquareTube
                 pythoncom.CoUninitialize()
 
 
+def _require_driving_dimension(dimension) -> None:
+    """A reference/driven dimension cannot be the target of a CAD equation."""
+    if dimension is None:
+        raise ValueError("方管方程引用的尺寸不存在")
+    if int(dimension.DrivenState) != 2:  # swDimensionDriving, SW2025 type library
+        raise ValueError(f"方管方程目标必须是驱动尺寸：{dimension.FullName}")
+
+
+def _verify_save_result(result) -> int:
+    """Early-bound Save3 returns (saved, errors, warnings), not one boolean."""
+    if not isinstance(result, tuple) or len(result) != 3:
+        raise RuntimeError("方管保存未返回完整的成功状态/错误码/警告码")
+    saved, errors, warnings = result
+    if saved is not True or type(errors) is not int or errors != 0:
+        raise RuntimeError(f"方管保存失败：saved={saved!r}, errors={errors!r}")
+    if type(warnings) is not int or warnings < 0:
+        raise RuntimeError("方管保存警告码无效")
+    return warnings
+
+
 def _constrain_centered_double_rect(model, module, w_mm: float, h_mm: float, t_mm: float) -> dict[str, str]:
     """在激活草图中绘制外环 W×H 与内环 (W-2t)×(H-2t)，添加驱动尺寸与原点定位尺寸并完全定义草图。"""
     import solidworks_generator as sw
-    from native_plate_equations import _origin, fully_define_owned_sketch
+    from native_plate_equations import _origin
 
     sk_mgr = sw._as_interface(module, model.SketchManager, "ISketchManager")
     sketch = sw._as_interface(module, sk_mgr.ActiveSketch, "ISketch")
@@ -521,16 +541,42 @@ def _constrain_centered_double_rect(model, module, w_mm: float, h_mm: float, t_m
     prev_db = sk_mgr.AddToDB
     sk_mgr.AddToDB = True
     try:
-        outer_segs = sk_mgr.CreateCornerRectangle(
-            -w_mm / 2000.0, -h_mm / 2000.0, 0.0, w_mm / 2000.0, h_mm / 2000.0, 0.0
-        )
-        inner_segs = sk_mgr.CreateCornerRectangle(
-            -iw_mm / 2000.0, -ih_mm / 2000.0, 0.0, iw_mm / 2000.0, ih_mm / 2000.0, 0.0
-        )
-        if not outer_segs or not inner_segs:
-            raise sw.SolidWorksGenerationError("方管参数化双矩形截面草图创建失败")
+        def rectangle_lines(width, height):
+            x, y = width / 2000.0, height / 2000.0
+            points = [(-x, -y), (x, -y), (x, y), (-x, y)]
+            lines = [sk_mgr.CreateLine(a[0], a[1], 0., b[0], b[1], 0.)
+                     for a, b in zip(points, points[1:] + points[:1])]
+            if any(line is None for line in lines):
+                raise sw.SolidWorksGenerationError("方管参数化双矩形截面草图创建失败")
+            return lines
+        # CreateCornerRectangle can infer a square Equal relation even with
+        # AddToDB enabled. Draw explicit lines to keep width and height free.
+        outer_segs = rectangle_lines(w_mm, h_mm)
+        inner_segs = rectangle_lines(iw_mm, ih_mm)
     finally:
         sk_mgr.AddToDB = prev_db
+
+    # Define only the intended rectangle geometry. Broad automatic inference
+    # can make the height driven, invalidating independent W/H equations.
+    for segments in (outer_segs, inner_segs):
+        for raw in segments:
+            line = sw._as_interface(module, raw, "ISketchLine")
+            start = sw._as_interface(module, sw._com_read(line, "GetStartPoint2"), "ISketchPoint")
+            end = sw._as_interface(module, sw._com_read(line, "GetEndPoint2"), "ISketchPoint")
+            horizontal = abs(float(start.Y) - float(end.Y)) < 1e-9
+            model.ClearSelection2(True)
+            if not sw._as_interface(module, raw, "ISketchSegment").Select4(False, None):
+                raise RuntimeError("无法选择矩形边添加几何约束")
+            model.SketchAddConstraints("sgHORIZONTAL2D" if horizontal else "sgVERTICAL2D")
+        for index, raw in enumerate(segments):
+            first = sw._as_interface(module, raw, "ISketchLine")
+            second = sw._as_interface(module, segments[(index + 1) % len(segments)], "ISketchLine")
+            end = sw._as_interface(module, sw._com_read(first, "GetEndPoint2"), "ISketchPoint")
+            start = sw._as_interface(module, sw._com_read(second, "GetStartPoint2"), "ISketchPoint")
+            model.ClearSelection2(True)
+            end.Select4(False, None)
+            start.Select4(True, None)
+            model.SketchAddConstraints("sgCOINCIDENT")
 
     def _classify_rect_lines(seg_tuple):
         horiz, vert = [], []
@@ -557,6 +603,7 @@ def _constrain_centered_double_rect(model, module, w_mm: float, h_mm: float, t_m
         if disp is None:
             raise RuntimeError("方管截面驱动尺寸创建失败")
         dim = sw._as_interface(module, sw._as_interface(module, disp, "IDisplayDimension").GetDimension2(0), "IDimension")
+        _require_driving_dimension(dim)
         return "@".join(str(dim.FullName).split("@")[:2])
 
     def _dim_datum_point(pt_info, label_offset: float) -> tuple[str, str]:
@@ -571,6 +618,7 @@ def _constrain_centered_double_rect(model, module, w_mm: float, h_mm: float, t_m
             if disp is None:
                 raise RuntimeError(f"方管截面定位尺寸 {method_name} 创建失败")
             dim = sw._as_interface(module, sw._as_interface(module, disp, "IDisplayDimension").GetDimension2(0), "IDimension")
+            _require_driving_dimension(dim)
             names_pair.append("@".join(str(dim.FullName).split("@")[:2]))
         return names_pair[0], names_pair[1]
 
@@ -586,9 +634,16 @@ def _constrain_centered_double_rect(model, module, w_mm: float, h_mm: float, t_m
     dims["outer_dx"], dims["outer_dy"] = _dim_datum_point(o_min, -0.01)
     dims["inner_dx"], dims["inner_dy"] = _dim_datum_point(i_min, 0.01)
     if int(sw._com_read(sketch, "GetConstrainedStatus")) != 3:
-        fully_define_owned_sketch(model, module)
+        model.ClearSelection2(True)
+        _origin(model, module)
+        # Only horizontal, vertical and coincident relations. Never Equal,
+        # which would silently turn the independent height into a reference.
+        sk_mgr.FullyDefineSketch(True, True, 2 | 4 | 512, True, 1, None, 1, None, 1, 1)
+        model.ClearSelection2(True)
     if int(sw._com_read(sketch, "GetConstrainedStatus")) != 3:
-        raise RuntimeError("方管截面草图未能达到完全定义状态 (status != 3)")
+        raise RuntimeError(f"方管截面草图未能达到完全定义状态：{sw._com_read(sketch, 'GetConstrainedStatus')}")
+    for name in dims.values():
+        _require_driving_dimension(model.Parameter(name))
     return dims
 
 
@@ -1039,20 +1094,39 @@ def create_parametric_square_tube_native(
 
         eq_lines = global_eq_lines + dim_eq_lines
 
-        # SW2025: Add2 with Solve=True triggers premature per-equation evaluation that marks
-        # equations at index >= 1 as Disabled. Using Solve=False for all insertions and a
-        # single EvaluateAll() at the end avoids this bug (confirmed by SOLIDWORKS API docs).
+        if int(sw._com_read(eq_mgr, "GetCount")) != 0:
+            raise ValueError("参数化方管模板必须没有预存方程")
+        # Validate driving state before binding. Disabled(i) on the installed
+        # SW2025 wrapper disagrees with GetDisabledEquationCount; it is not a
+        # reliable explanation for a failed model rebuild.
+        for eq in dim_eq_lines:
+            name = eq.split("=", 1)[0].strip().strip('"')
+            dimension = model.Parameter(name)
+            if dimension is None:
+                raise ValueError(f"方管方程引用的尺寸不存在：{name}")
+            _require_driving_dimension(dimension)
         for eq in eq_lines:
-            if int(eq_mgr.Add2(-1, eq, False)) < 0:
-                raise sw.SolidWorksGenerationError(f"SolidWorks 拒绝方管参数方程：{eq}")
+            ret = int(eq_mgr.Add2(-1, eq, False))
+            if ret < 0:
+                raise sw.SolidWorksGenerationError(f"SolidWorks 拒绝方管参数方程（Add2）：{eq}")
+        # EvaluateAll returns -1 on both success and failure per the API;
+        # require actual equation/value readback and a successful rebuild.
         eq_mgr.EvaluateAll()
+        if int(sw._com_read(eq_mgr, "GetCount")) != len(eq_lines):
+            raise sw.SolidWorksGenerationError("方管方程数量与计划不一致")
+        if int(eq_mgr.GetDisabledEquationCount()) != 0:
+            raise sw.SolidWorksGenerationError("方管存在未启用的方程")
         if not model.ForceRebuild3(False):
             feat_errs = [
                 (str(f.Name), sw._com_read(f, "GetErrorCode2"))
                 for f in sw._features(model, module)
                 if sw._com_read(f, "GetErrorCode2") not in (0, (0, False), None)
             ]
-            raise sw.SolidWorksGenerationError(f"参数化方管方程式全量重建失败: feat_errs={feat_errs}")
+            eq_count = int(sw._com_read(eq_mgr, "GetCount") or 0)
+            eq_states = [(i, str(eq_mgr.Equation(i)), bool(eq_mgr.Disabled(i))) for i in range(eq_count)]
+            raise sw.SolidWorksGenerationError(
+                f"参数化方管方程式全量重建失败: feat_errs={feat_errs}, eq_states={eq_states}"
+            )
 
         active_cfg = apply_part_configuration_name(model, pspec.configuration_name, sw)
         live_readback = inspect_square_tube_features_native(model, module)
@@ -1285,7 +1359,8 @@ def modify_square_tube_part_native(
         if features_before != features_after:
             raise sw.SolidWorksGenerationError("原地参数编辑前后特征树序列发生变化，违反原地联动约束")
 
-        save_ok = bool(sw._com_read(model, "Save3", 1, 0, 0) if hasattr(model, "Save3") else model.Save())
+        save_warnings = _verify_save_result(model.Save3(1, 0, 0))
+        assert_native_save(dst_file, 0)
         session.close_owned_document(lease, typed_sw, title)
         title = None
     finally:
@@ -1314,6 +1389,7 @@ def modify_square_tube_part_native(
         "source_path": str(src_file),
         "working_copy_path": str(dst_file),
         "working_copy_sha256": hashlib.sha256(dst_file.read_bytes()).hexdigest(),
+        "save_warnings": save_warnings,
         "target_spec": asdict(target_pspec),
         "reopened": reopened_check,
         "production_approved": False,
