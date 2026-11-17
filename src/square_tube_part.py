@@ -27,7 +27,12 @@ ALLOWED_COMPANION_ROLES = frozenset({"cutting_dxf", "bend_reference_dxf", "sourc
 
 _TUBE_SECTION_RE = re.compile(
     r"(?:方管|矩管|矩形管|方通|□)\s*(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)"
-    r"|(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)\s*(?:mm)?\s*(?:方管|矩管|矩形管|方通)",
+    r"|(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)\s*(?:mm)?\s*(?:方管|矩管|矩形管|方通)"
+    r"|(\d+(?:\.\d+)?)\s*[-×xX*]\s*(\d+(?:\.\d+)?)\s*(?:方管|矩管|矩形管|方通)\s*[-:：=]?\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*厚?",
+    re.IGNORECASE,
+)
+_CUTLIST_ITEM_RE = re.compile(
+    r"(?:^\s*\d+\s*[:：、.]\s*)?(\d+(?:\.\d+)?)\s*(?:mm|毫米)\s*[xX×*]\s*(\d+)\s*(?:支|件|根)",
     re.IGNORECASE,
 )
 _LENGTH_RE = re.compile(r"(?:总长|长度|L)\s*[=:：]?\s*(\d+(?:\.\d+)?)\s*(?:mm)?", re.IGNORECASE)
@@ -350,6 +355,179 @@ def _reconcile_miter_angle(
     return geom_deg
 
 
+def _detect_paired_wall_strips(
+    closed_profiles: list[Primitive],
+    outer_w: float,
+    outer_h: float,
+    wall_t: float,
+    region_box: tuple[float, float, float, float] | None = None,
+) -> tuple[tuple[float, float, float, float], bool, float, float] | None:
+    """识别侧视图中上下/左右两条平行管壁细长条（例如 680×2 与 680×2 相距 40mm），还原外包框与朝向。"""
+    strips = []
+    for p in closed_profiles:
+        b = primitive_bounds(p)
+        if region_box is not None and not (
+            region_box[0] - 1.0 <= b[0] and b[2] <= region_box[2] + 1.0
+            and region_box[1] - 1.0 <= b[1] and b[3] <= region_box[3] + 1.0
+        ):
+            continue
+        sx, sy = b[2] - b[0], b[3] - b[1]
+        if sx > max(outer_w, outer_h) + 5.0 and math.isclose(sy, wall_t, abs_tol=0.35):
+            strips.append(("horiz", b, sx))
+        elif sy > max(outer_w, outer_h) + 5.0 and math.isclose(sx, wall_t, abs_tol=0.35):
+            strips.append(("vert", b, sy))
+
+    for i in range(len(strips)):
+        for j in range(i + 1, len(strips)):
+            k1, b1, len1 = strips[i]
+            k2, b2, len2 = strips[j]
+            if k1 != k2 or not math.isclose(len1, len2, abs_tol=0.6):
+                continue
+            if k1 == "horiz" and abs(b1[0] - b2[0]) <= 0.6 and abs(b1[2] - b2[2]) <= 0.6:
+                y_lo = min(b1[1], b2[1])
+                y_hi = max(b1[3], b2[3])
+                span = y_hi - y_lo
+                if math.isclose(span, outer_h, abs_tol=0.6):
+                    return ((min(b1[0], b2[0]), y_lo, max(b1[2], b2[2]), y_hi), True, outer_w, outer_h)
+                if math.isclose(span, outer_w, abs_tol=0.6):
+                    return ((min(b1[0], b2[0]), y_lo, max(b1[2], b2[2]), y_hi), True, outer_h, outer_w)
+            elif k1 == "vert" and abs(b1[1] - b2[1]) <= 0.6 and abs(b1[3] - b2[3]) <= 0.6:
+                x_lo = min(b1[0], b2[0])
+                x_hi = max(b1[2], b2[2])
+                span = x_hi - x_lo
+                if math.isclose(span, outer_h, abs_tol=0.6):
+                    return ((x_lo, min(b1[1], b2[1]), x_hi, max(b1[3], b2[3])), False, outer_w, outer_h)
+                if math.isclose(span, outer_w, abs_tol=0.6):
+                    return ((x_lo, min(b1[1], b2[1]), x_hi, max(b1[3], b2[3])), False, outer_h, outer_w)
+    return None
+
+
+def _discover_boxed_cutlist_tubes(analysis: DrawingAnalysis, closed: list[Primitive]) -> tuple[SquareTubeSpec, ...] | None:
+    """支持真实车间方管下料图：按独立矩形线框分区识别每个分框内的截面说明、下料长度清单及打孔侧视图。"""
+    text_ents = list(getattr(analysis, "text_entities", ()) or ())
+    if not text_ents or not closed:
+        return None
+
+    # 找出每个含截面说明文字所在的最小闭合外框（排除把整张图包住的总图框）
+    rect_boxes: list[tuple[float, tuple[float, float, float, float]]] = []
+    for p in closed:
+        if p.kind == "CIRCLE":
+            continue
+        b = primitive_bounds(p)
+        w, h = b[2] - b[0], b[3] - b[1]
+        if w >= 120.0 and h >= 80.0:
+            rect_boxes.append((w * h, b))
+    if not rect_boxes:
+        return None
+    rect_boxes.sort(key=lambda item: item[0])
+
+    box_map: dict[tuple[float, float, float, float], list[Any]] = {}
+    for te in text_ents:
+        txt = str(getattr(te, "text", "") or "").strip()
+        if not txt or not _TUBE_SECTION_RE.search(txt):
+            continue
+        tx, ty = float(getattr(te, "x", 0.0)), float(getattr(te, "y", 0.0))
+        enclosing = [
+            b for _area, b in rect_boxes
+            if b[0] <= tx <= b[2] and b[1] <= ty <= b[3]
+        ]
+        if not enclosing:
+            return None
+        smallest_box = enclosing[0]
+        box_map.setdefault(smallest_box, []).append(te)
+
+    # 若两个不同截面落入同一个最小分框，说明框内自身冲突，交回主逻辑报错
+    if not box_map:
+        return None
+    discovered: list[SquareTubeSpec] = []
+    seq = 1
+    for rbox in sorted(box_map.keys(), key=lambda b: (-b[3], b[0])):
+        in_box_texts = [
+            str(getattr(te, "text", "") or "").strip()
+            for te in text_ents
+            if rbox[0] <= float(getattr(te, "x", 0.0)) <= rbox[2]
+            and rbox[1] <= float(getattr(te, "y", 0.0)) <= rbox[3]
+            and str(getattr(te, "text", "") or "").strip()
+        ]
+        box_sections: list[tuple[float, float, float]] = []
+        for note in in_box_texts:
+            for m in _TUBE_SECTION_RE.finditer(note):
+                grps = [g for g in m.groups() if g is not None]
+                if len(grps) == 3:
+                    sec = (float(grps[0]), float(grps[1]), float(grps[2]))
+                    if sec not in box_sections:
+                        box_sections.append(sec)
+        if len(box_sections) != 1:
+            return None
+        w, h, t = box_sections[0]
+
+        # 1) 检查分框内是否有成对管壁侧视图（含圆孔）
+        paired = _detect_paired_wall_strips(closed, w, h, t, region_box=rbox)
+        if paired is not None:
+            obox, horiz, eff_w, eff_h = paired
+            x0, y0, x1, y1 = obox
+            length_val = (x1 - x0) if horiz else (y1 - y0)
+            center_tr = (y0 + y1) / 2.0 if horiz else (x0 + x1) / 2.0
+            holes_in_tube: list[SquareTubeHole] = []
+            for prof in closed:
+                px0, py0, px1, py1 = primitive_bounds(prof)
+                cx, cy = (px0 + px1) / 2.0, (py0 + py1) / 2.0
+                if not _point_in_box((cx, cy), obox, tol=0.5):
+                    continue
+                if prof.kind == "CIRCLE" or getattr(prof, "circle_radius", None):
+                    c_rad = getattr(prof, "circle_radius", None)
+                    dia = (c_rad * 2.0) if c_rad else ((px1 - px0 + py1 - py0) / 2.0)
+                    holes_in_tube.append(
+                        SquareTubeHole(
+                            shape="circle",
+                            x_mm=round((cx - x0) if horiz else (cy - y0), 4),
+                            offset_mm=round((cy - center_tr) if horiz else (cx - center_tr), 4),
+                            diameter_mm=round(dia, 4),
+                            face="top",
+                            through_both_walls=True,
+                        )
+                    )
+            discovered.append(
+                validate_square_tube_spec(
+                    SquareTubeSpec(
+                        outer_width_mm=eff_w,
+                        outer_height_mm=eff_h,
+                        wall_thickness_mm=t,
+                        length_mm=round(length_val, 4),
+                        holes=tuple(sorted(holes_in_tube, key=lambda item: item.x_mm)),
+                        label=f"方管{seq:02d}_{eff_w:g}x{eff_h:g}x{t:g}_L{length_val:g}",
+                    )
+                )
+            )
+            seq += 1
+            continue
+
+        # 2) 检查分框内是否有明确的下料长度条目（如 1：530mm X 2 支）
+        cut_lengths: list[float] = []
+        for note in in_box_texts:
+            for cm in _CUTLIST_ITEM_RE.finditer(note):
+                l_val = round(float(cm.group(1)), 4)
+                if l_val not in cut_lengths:
+                    cut_lengths.append(l_val)
+        if not cut_lengths:
+            return None
+        for l_val in cut_lengths:
+            discovered.append(
+                validate_square_tube_spec(
+                    SquareTubeSpec(
+                        outer_width_mm=w,
+                        outer_height_mm=h,
+                        wall_thickness_mm=t,
+                        length_mm=l_val,
+                        label=f"方管{seq:02d}_{w:g}x{h:g}x{t:g}_L{l_val:g}",
+                    )
+                )
+            )
+            seq += 1
+
+    return tuple(discovered) if discovered else None
+
+
 def discover_square_tubes(analysis: DrawingAnalysis) -> tuple[SquareTubeSpec, ...]:
     """从 DXF 文字注释、线性标注与侧视外轮廓/梯形斜切/孔位识别方管规格；缺失或矛盾时拒绝猜测。"""
     texts = [
@@ -382,7 +560,11 @@ def discover_square_tubes(analysis: DrawingAnalysis) -> tuple[SquareTubeSpec, ..
         raise ValueError(
             "图纸包含方管/矩管字样，但未识别到完整的截面×高×壁厚（例如：方管 50×50×3），拒绝猜测。"
         )
+    closed = [p for p in analysis.profiles if getattr(p, "closed", False) and not getattr(p, "is_bend", False)]
     if len(sections) > 1:
+        boxed = _discover_boxed_cutlist_tubes(analysis, closed)
+        if boxed:
+            return boxed
         raise ValueError(f"图纸存在多组冲突的方管截面说明：{sections}，请拆分或指定唯一规格。")
     outer_w, outer_h, wall_t = sections[0]
 
@@ -390,8 +572,11 @@ def discover_square_tubes(analysis: DrawingAnalysis) -> tuple[SquareTubeSpec, ..
     if len(explicit_lengths) > 1:
         raise ValueError(f"图纸存在多个冲突的方管长度说明：{sorted(explicit_lengths)}")
     explicit_length = next(iter(explicit_lengths), None)
+    if explicit_length is None:
+        boxed_single = _discover_boxed_cutlist_tubes(analysis, closed)
+        if boxed_single:
+            return boxed_single
 
-    closed = [p for p in analysis.profiles if getattr(p, "closed", False) and not getattr(p, "is_bend", False)]
     outer_profile: Primitive | None = None
     if closed:
         outer_profile = max(closed, key=lambda p: _polygon_area(list(p.points)))
