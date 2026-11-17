@@ -671,6 +671,7 @@ def create_parametric_square_tube_native(
         sk_mgr.InsertSketch(True)
         sec_feat = sw._latest_profile_sketch(model, module, known_sk)
         sec_feat.Name = "方管截面草图"
+        sec_dims = {k: f"{v.split('@')[0]}@{sec_feat.Name}" for k, v in sec_dims.items()}
 
         model.ClearSelection2(True)
         sw._as_interface(module, sec_feat, "IEntity").Select4(False, None)
@@ -762,6 +763,8 @@ def create_parametric_square_tube_native(
             sk_mgr.InsertSketch(True)
             hole_sk_feat = sw._latest_profile_sketch(model, module, known_sk)
             hole_sk_feat.Name = "种子孔草图"
+            hole_dia_dim = f"{hole_dia_dim.split('@')[0]}@{hole_sk_feat.Name}"
+            seed_axial_dim = f"{seed_axial_dim.split('@')[0]}@{hole_sk_feat.Name}"
 
             _select_sketch(model, module, hole_sk_feat)
             if hp.through_both_walls:
@@ -943,6 +946,10 @@ def create_parametric_square_tube_native(
             sk_mgr.InsertSketch(True)
             miter_sk_feat = sw._latest_profile_sketch(model, module, known_sk)
             miter_sk_feat.Name = f"{end_name}草图"
+            leg_y_dim = f"{leg_y_dim.split('@')[0]}@{miter_sk_feat.Name}"
+            leg_z_dim = f"{leg_z_dim.split('@')[0]}@{miter_sk_feat.Name}"
+            corner_y_dim = f"{corner_y_dim.split('@')[0]}@{miter_sk_feat.Name}"
+            corner_z_dim = f"{corner_z_dim.split('@')[0]}@{miter_sk_feat.Name}"
 
             _select_sketch(model, module, miter_sk_feat)
             m_cut_raw, m_detail = _feature_cut(
