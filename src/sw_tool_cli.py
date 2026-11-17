@@ -468,6 +468,8 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     failed = [item for item in results if not item.ok]
     completed_indices={item.job.profile_index for item in results}
     not_run=[job.label for job in selected if job.profile_index not in completed_indices]
+    from batch_export import summarize_sheet_batch_accounting
+    accounting=summarize_sheet_batch_accounting(selected,results)
     deliveries=None
     if getattr(args,'sheet_delivery',False):
         from batch_sheet_delivery import export_batch_deliveries
@@ -490,6 +492,7 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         ok=ok,
         failed=len(failed),
         not_run=not_run,
+        accounting=accounting,
         output_dir=str(out_root),
         mechanical_acceptance="unverified",
         status="degraded" if failed or not_run or delivery_incomplete else "passed",

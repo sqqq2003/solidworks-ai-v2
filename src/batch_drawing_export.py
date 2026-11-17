@@ -18,9 +18,13 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 def audit_sldworks_processes() -> dict[str, Any]:
     """D6 / 会话审计：枚举当前本机全部 SLDWORKS.exe 进程与命令行，识别是否存在孤儿 -Embedding 实例。"""
+    co_inited = False
     try:
+        import pythoncom
         import win32com.client
 
+        pythoncom.CoInitialize()
+        co_inited = True
         wmi = win32com.client.GetObject("winmgmts:")
         rows = []
         for proc in wmi.ExecQuery("SELECT ProcessId, CommandLine, CreationDate FROM Win32_Process WHERE Name='SLDWORKS.exe'"):
@@ -41,6 +45,59 @@ def audit_sldworks_processes() -> dict[str, Any]:
         }
     except Exception as error:
         return {"checked": False, "error": str(error), "total_count": -1, "embedding_count": -1, "processes": []}
+    finally:
+        if co_inited:
+            try:
+                import pythoncom
+
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+
+def suggest_drawing_fit_alternatives(sheet: str, denominator: int) -> list[dict[str, Any]]:
+    """当当前图幅/比例放不下三视图时，给出候选图幅与比例供用户人工确认（绝不静默自动缩小）。"""
+    candidates: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    if sheet == "A3":
+        candidates.append({"sheet": "A2", "denominator": denominator, "scale": f"1:{denominator}"})
+        seen.add(("A2", denominator))
+    for next_denom in (2, 5, 10, 20):
+        if next_denom > denominator:
+            for sh in ((sheet, "A2") if sheet == "A3" else ("A2",)):
+                if (sh, next_denom) not in seen:
+                    seen.add((sh, next_denom))
+                    candidates.append({"sheet": sh, "denominator": next_denom, "scale": f"1:{next_denom}"})
+    return candidates
+
+
+def classify_batch_drawing_failure(error: BaseException, *, sheet: str, denominator: int) -> dict[str, Any]:
+    msg = str(error)
+    if "layout_does_not_fit" in msg or "layout_title_block_conflict" in msg:
+        alts = getattr(error, "alternatives", None) or suggest_drawing_fit_alternatives(sheet, denominator)
+        return {
+            "failure_category": "layout_does_not_fit",
+            "retryable_with_user_confirmation": True,
+            "fit_alternatives": alts,
+            "layout_diagnostic": getattr(error, "diagnostic", None),
+        }
+    if "missing_reference" in msg or isinstance(error, FileNotFoundError):
+        return {
+            "failure_category": "missing_reference",
+            "retryable_with_user_confirmation": False,
+            "fit_alternatives": [],
+        }
+    if "配置" in msg:
+        return {
+            "failure_category": "configuration_mismatch",
+            "retryable_with_user_confirmation": False,
+            "fit_alternatives": [],
+        }
+    return {
+        "failure_category": "execution_error",
+        "retryable_with_user_confirmation": False,
+        "fit_alternatives": [],
+    }
 
 
 def parse_bom_quantities(cells: list[list[str]]) -> dict[str, Any]:
@@ -231,6 +288,24 @@ def export_batch_drawings(
         out_root.mkdir(parents=True, exist_ok=False)
         driver_report: dict[str, Any] = {}
         item_results: list[dict[str, Any]] = []
+        progress_path = out_root / "batch_drawing_progress.json"
+
+        def _write_progress(stage: str, current_id: str | None = None) -> None:
+            snap = {
+                "schema_version": 1,
+                "stage": stage,
+                "current_id": current_id,
+                "completed": len(item_results),
+                "total": len(validated_items),
+                "passed_count": sum(1 for r in item_results if r["status"] == "passed"),
+                "failed_count": sum(1 for r in item_results if r["status"] != "passed"),
+                "items": item_results,
+            }
+            tmp_p = out_root / "batch_drawing_progress.tmp"
+            tmp_p.write_text(json.dumps(snap, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+            tmp_p.replace(progress_path)
+
+        _write_progress("starting_solidworks")
 
         with owned_solidworks(Path(sw_exe)) as binding:
             lease = current_lease()
@@ -242,6 +317,7 @@ def export_batch_drawings(
 
             for entry in validated_items:
                 item_id = entry["id"]
+                _write_progress("exporting_item", item_id)
                 item_folder = out_root / item_id
                 record: dict[str, Any] = {
                     "id": item_id,
@@ -256,13 +332,46 @@ def export_batch_drawings(
                 try:
                     m_path = Path(entry["model_path"]).expanduser().resolve()
                     if not m_path.is_file():
-                        raise FileNotFoundError(f"模型文件不存在：{m_path}")
+                        raise FileNotFoundError(f"missing_reference: 模型文件不存在：{m_path}")
                     if not m_path.is_relative_to(models_dir):
                         raise ValueError(f"模型不在受控隔离目录内：{m_path}")
                     if m_path.suffix.lower() not in {".sldprt", ".sldasm"}:
                         raise ValueError(f"不支持的模型后缀：{m_path.suffix}")
 
+                    if m_path.suffix.lower() == ".sldasm":
+                        import solidworks_generator as sw
+                        from native_assembly_acceptance import audit_assembly_references_native
+
+                        sw_mod = sw.ensure_solidworks_typelib()
+                        sw_app = sw._as_interface(sw_mod, binding.app, "ISldWorks")
+                        ref_audit = audit_assembly_references_native(
+                            sw_app,
+                            sw_mod,
+                            m_path,
+                            expected_root=models_dir,
+                        )
+                        if ref_audit["missing_count"] > 0:
+                            missing_names = [r["path"] for r in ref_audit["missing_references"]]
+                            raise FileNotFoundError(
+                                f"missing_reference: 装配体 {m_path.name} 缺少被引用零件 {missing_names}，拒绝在不完整状态下出图"
+                            )
+                        if ref_audit["external_count"] > 0:
+                            ext_names = [r["path"] for r in ref_audit["external_references"]]
+                            raise ValueError(
+                                f"装配体 {m_path.name} 含有受控目录外的外部引用 {ext_names}，拒绝出图"
+                            )
+
+                    driver.report.pop("components", None)
                     source_doc = driver.open_document(m_path, readonly=True)
+                    missing_comps = [
+                        c.get("path") or c.get("name")
+                        for c in (driver.report.get("components") or [])
+                        if not c.get("exists", True)
+                    ]
+                    if missing_comps:
+                        raise FileNotFoundError(
+                            f"missing_reference: 装配体打开后检测到缺失组件 {missing_comps}，拒绝在不完整状态下出图"
+                        )
                     avail_configs = [str(c) for c in (read_member(source_doc, "GetConfigurationNames") or ())]
                     active_cfg = str(source_doc.ConfigurationManager.ActiveConfiguration.Name)
                     chosen_cfg = entry["configuration"] or active_cfg
@@ -339,7 +448,17 @@ def export_batch_drawings(
                         pdf_dimension_correlation=res0.get("pdf_dimension_correlation"),
                     )
                 except Exception as error:
-                    record.update(status="failed", error=str(error), error_type=type(error).__name__)
+                    failure_meta = classify_batch_drawing_failure(
+                        error,
+                        sheet=entry["sheet"],
+                        denominator=entry["denominator"],
+                    )
+                    record.update(
+                        status="failed",
+                        error=str(error),
+                        error_type=type(error).__name__,
+                        **failure_meta,
+                    )
                 finally:
                     if source_doc is not None:
                         try:
@@ -355,7 +474,9 @@ def export_batch_drawings(
                         except Exception:
                             pass
                 item_results.append(record)
+                _write_progress("item_finished", item_id)
 
+            _write_progress("completed")
             session_ev = binding.evidence()
         session_after = binding.evidence()
         return {
@@ -371,6 +492,20 @@ def export_batch_drawings(
     ]
     passed_count = sum(1 for r in run_data["items"] if r["status"] == "passed")
     failed_count = sum(1 for r in run_data["items"] if r["status"] != "passed")
+    actual_drawings = [
+        {
+            "id": r["id"],
+            "model_path": r["model_path"],
+            "configuration": r.get("resolved_configuration"),
+            "sheet": r["sheet"],
+            "scale": f"1:{r['scale'][1]}",
+            "slddrw": r["slddrw"],
+            "pdf": r["pdf"],
+            "bom_csv": (r.get("bom") or {}).get("bom_csv"),
+        }
+        for r in run_data["items"]
+        if r["status"] == "passed"
+    ]
 
     manifest = {
         "schema_version": 1,
@@ -378,6 +513,7 @@ def export_batch_drawings(
         "total": len(run_data["items"]),
         "passed_count": passed_count,
         "failed_count": failed_count,
+        "actual_drawings": actual_drawings,
         "items": run_data["items"],
         "source_hash_mismatches": mismatches,
         "process_audit": {"before": preflight_proc, "after": post_proc},
@@ -389,3 +525,44 @@ def export_batch_drawings(
         encoding="utf-8",
     )
     return manifest
+
+
+def build_retry_items_for_oversized(
+    manifest: dict[str, Any],
+    confirmed_adjustments: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """T-DRW-07.B1：仅对因图幅放不下且用户已显式确认新图幅/比例的条目生成重试清单；缺引用等其他失败绝不混入重试。"""
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("items"), list):
+        raise ValueError("无效的批量出图结果清单")
+    if not isinstance(confirmed_adjustments, dict) or not confirmed_adjustments:
+        raise ValueError("调整图幅或比例必须经操作员逐项确认")
+
+    by_id = {str(r.get("id")): r for r in manifest["items"] if isinstance(r, dict)}
+    retry_items: list[dict[str, Any]] = []
+    for item_id, choice in confirmed_adjustments.items():
+        if item_id not in by_id:
+            raise ValueError(f"确认调整的条目不存在：{item_id}")
+        orig = by_id[item_id]
+        if orig.get("status") == "passed":
+            raise ValueError(f"条目 {item_id} 已完成出图，不应重复重试")
+        if orig.get("failure_category") != "layout_does_not_fit":
+            raise ValueError(
+                f"条目 {item_id} 失败原因为 {orig.get('failure_category')!r}（非图幅放不下），禁止按改比例方式重试"
+            )
+        if not isinstance(choice, dict) or choice.get("user_confirmed") is not True:
+            raise ValueError(f"条目 {item_id} 的图幅/比例调整未经用户确认")
+        from src.ql5050px.drawing_trial import validate_trial_case
+
+        validated_case = validate_trial_case(
+            {"sheet": choice.get("sheet"), "denominator": choice.get("denominator")}
+        )
+        entry: dict[str, Any] = {
+            "id": item_id,
+            "model_path": orig["model_path"],
+            "sheet": validated_case["sheet"],
+            "denominator": validated_case["denominator"],
+        }
+        if orig.get("requested_configuration"):
+            entry["configuration"] = orig["requested_configuration"]
+        retry_items.append(entry)
+    return validate_batch_drawing_items(retry_items)

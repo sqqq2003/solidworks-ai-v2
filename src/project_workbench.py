@@ -116,6 +116,149 @@ def capabilities():
         ], 'mechanical_acceptance':'unverified','pending_original_feature_contracts':0,'separately_tested_original_feature_contracts':36}
 
 
+def _default_pid_alive(pid: int) -> bool:
+    if type(pid) is not int or pid <= 0:
+        return False
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def inspect_native_pending_marker(root=ROOT, *, process_alive_fn=None) -> dict:
+    """T-SES-03.B1：只读检查 runtime/project-workers/native.pending.json 及对应后台进程是否仍在运行。"""
+    marker = Path(root) / 'runtime' / 'project-workers' / 'native.pending.json'
+    if not marker.exists():
+        return {'present': False, 'worker_alive': False, 'marker_path': str(marker), 'pid': None, 'data': None}
+    probe = process_alive_fn or _default_pid_alive
+    try:
+        data = json.loads(marker.read_text(encoding='utf-8'))
+    except Exception as exc:
+        return {'present': True, 'worker_alive': False, 'marker_path': str(marker), 'pid': None, 'parse_error': str(exc), 'data': None}
+    pid = data.get('pid') if isinstance(data, dict) else None
+    alive = bool(probe(pid)) if isinstance(pid, int) else False
+    return {
+        'present': True,
+        'worker_alive': alive,
+        'marker_path': str(marker),
+        'pid': pid,
+        'state': data.get('state') if isinstance(data, dict) else None,
+        'data': data,
+    }
+
+
+def resolve_native_pending_marker(reviewer_note: str, *, root=ROOT, process_alive_fn=None) -> dict:
+    """T-SES-03.B1：仅当旧后台进程已退出且人工填写复核说明后，归档并解除超时恢复标记；绝不强杀进程，绝不自动启动未确认任务。"""
+    note = str(reviewer_note or '').strip()
+    if not note:
+        raise ValueError('请填写人工核实说明（确认旧 SolidWorks 后台任务已结束且无未保存冲突）')
+    info = inspect_native_pending_marker(root, process_alive_fn=process_alive_fn)
+    if not info['present']:
+        return {'status': 'already_clear', 'marker_path': info['marker_path'], 'auto_executed': False}
+    if info['worker_alive']:
+        raise RuntimeError(
+            f"旧后台进程 PID {info['pid']} 仍在运行，禁止重发新任务或清除恢复标记；请等待其自然结束。"
+        )
+    marker = Path(info['marker_path'])
+    archive = marker.parent / f"native.recovered-{int(time.time())}-{uuid.uuid4().hex[:8]}.json"
+    receipt = {
+        'recovered_at_epoch': time.time(),
+        'reviewer_note': note,
+        'previous_pid': info['pid'],
+        'previous_marker': info['data'],
+        'auto_executed': False,
+    }
+    archive.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    marker.unlink()
+    from app_logging import get_journal
+    get_journal().record('native_worker_recovered', archive_path=str(archive), previous_pid=info['pid'], reviewer_note=note)
+    return {'status': 'recovered', 'archive_path': str(archive), 'previous_pid': info['pid'], 'auto_executed': False}
+
+
+def discover_installed_solidworks() -> list[str]:
+    """只读探测常见安装盘符下的 SLDWORKS.exe，不启动 COM。"""
+    found = []
+    seen = set()
+    for drive in ('C:', 'D:', 'E:', 'F:'):
+        for sub in (
+            'Program Files/SOLIDWORKS Corp/SOLIDWORKS/SLDWORKS.exe',
+            'SOLIDWORKS Corp/SOLIDWORKS/SLDWORKS.exe',
+        ):
+            cand = Path(f'{drive}/{sub}')
+            if cand.is_file():
+                resolved = str(cand.resolve())
+                if resolved.casefold() not in seen:
+                    seen.add(resolved.casefold())
+                    found.append(resolved)
+    return found
+
+
+def preflight_environment_diagnostics(root=ROOT, *, sw_exe='', output_dir='') -> dict:
+    """UX 6：启动/执行前诊断依赖、SLDWORKS.exe、转换器、图框与BOM模板、Magpie及输出权限（只读不启动CAD）。"""
+    import shutil
+    base_doc = doctor()
+    discovered_sw = discover_installed_solidworks()
+    chosen_sw = str(sw_exe or '').strip() or (discovered_sw[0] if discovered_sw else '')
+    from capability_registry import installed_file_version
+    sw_info = installed_file_version(chosen_sw) if chosen_sw else {'path': None, 'version': None, 'reason': '未配置且未在常见路径发现 SLDWORKS.exe'}
+    templates_info = {'ready': False, 'templates': {}, 'bom_template': None, 'reason': '需先定位 SLDWORKS.exe'}
+    if sw_info.get('version'):
+        try:
+            from drawing_setup import detect_drawing_resources
+            tpls, bom_tpl = detect_drawing_resources(chosen_sw, sheets=('A2', 'A3'))
+            templates_info = {'ready': True, 'templates': tpls, 'bom_template': bom_tpl, 'reason': None}
+        except Exception as exc:
+            templates_info = {'ready': False, 'templates': {}, 'bom_template': None, 'reason': str(exc)}
+    dwg2dxf_bin = shutil.which('dwg2dxf')
+    magpie_info = {'configured': False, 'model': None, 'reason': None}
+    try:
+        from ai_assistant.magpie import load_magpie_config
+        cfg = load_magpie_config()
+        magpie_info = {'configured': True, 'model': cfg.model, 'base_url': cfg.normalized_base(), 'reason': None}
+    except Exception as exc:
+        magpie_info = {'configured': False, 'model': None, 'reason': f'未检测到本机 Magpie 配置（可使用本地审核或手动配置 API）：{exc}'}
+    target_dir = Path(output_dir).expanduser().resolve() if str(output_dir or '').strip() else (Path(root) / 'runtime')
+    probe_dir = target_dir if target_dir.is_dir() else target_dir.parent
+    writable = bool(probe_dir.is_dir() and os.access(probe_dir, os.W_OK))
+    pending_marker = inspect_native_pending_marker(root)
+    return {
+        'doctor': base_doc,
+        'discovered_solidworks': discovered_sw,
+        'solidworks': sw_info,
+        'dwg_converter': {
+            'dwg2dxf_path': dwg2dxf_bin,
+            'sw_dwg_import_available': bool(sw_info.get('version')),
+        },
+        'templates': templates_info,
+        'magpie': magpie_info,
+        'output_permission': {'checked_dir': str(probe_dir), 'writable': writable},
+        'pending_native_worker': pending_marker,
+    }
+
+
 def doctor():
     def available(name):
         try:
@@ -546,7 +689,7 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
         return {**base,'status':'failed','error':str(exc),'elapsed_seconds':round(time.monotonic()-started,3)}
 
 
-def run_batch(jobs, *, execute=execute_job, stop_requested=lambda:False):
+def run_batch(jobs, *, execute=execute_job, stop_requested=lambda:False, on_progress=None):
     if not isinstance(jobs,list) or not jobs:
         raise ValueError('nonempty jobs array required')
     # Preflight every command before the first native side effect.
@@ -565,13 +708,25 @@ def run_batch(jobs, *, execute=execute_job, stop_requested=lambda:False):
             outputs.add(output)
     results = []
     blocked = False
-    for job in jobs:
+    total = len(jobs)
+    for idx, job in enumerate(jobs, start=1):
         if blocked or stop_requested():
-            results.append({'name':job.get('name',job['kind']),'kind':job['kind'],
-                'status':'not_run','reason':'queue stopped after current job','cad_verified':False})
+            reason = 'blocked after native session failure/timeout' if blocked else 'queue stopped after current job'
+            not_run_row = {'name':job.get('name',job['kind']),'kind':job['kind'],
+                'status':'not_run','reason':reason,'cad_verified':False}
+            results.append(not_run_row)
+            if on_progress is not None:
+                try:on_progress(idx, total, 'skipped', not_run_row)
+                except Exception:pass
             continue
+        if on_progress is not None:
+            try:on_progress(idx, total, 'starting', job)
+            except Exception:pass
         result = execute(job)
         results.append(result)
+        if on_progress is not None:
+            try:on_progress(idx, total, 'finished', result)
+            except Exception:pass
         # Never continue CAD writes after an unknown native failure.
         if result['status'] == 'timed_out' or (uses_native_session(job) and result['status'] == 'failed'):
             blocked = True

@@ -196,6 +196,50 @@ def _describe_hole_check(status,reason=None):
     return '\n孔槽核对状态待人工复核（未自动通过）。'
 
 
+def discover_result_entries(row, report_path=None):
+    """UX 3：统一收集任务实际产出的文件入口；存在则可点击，未生成的保持禁用（绝不虚构产物）。"""
+    if not isinstance(row, dict):
+        return None
+    if row.get('status') in {'analyzed', 'planned'} and not row.get('artifact') and not row.get('output_dir'):
+        return None
+    entries = {
+        'model': None,
+        'flat_dxf': None,
+        'spec_note': None,
+        'pdf_or_bom': None,
+        'inspection_record': None,
+    }
+    art_path = (row.get('artifact') or {}).get('path')
+    if art_path and Path(art_path).is_file():
+        entries['model'] = str(Path(art_path).resolve())
+    out_dir = row.get('output_dir')
+    if out_dir and Path(out_dir).is_dir():
+        folder = Path(out_dir).resolve()
+        if entries['model'] is None:
+            models = sorted(folder.rglob('*.SLDPRT')) + sorted(folder.rglob('*.sldprt'))
+            if models:
+                entries['model'] = str(models[0].resolve())
+        for cand in list(folder.glob('*下料*.dxf')) + list(folder.glob('cutting.DXF')) + list(folder.rglob('*展开*.dxf')) + list(folder.glob('*.DXF')):
+            if cand.is_file() and '参考' not in cand.name and 'source' not in cand.name.casefold():
+                entries['flat_dxf'] = str(cand.resolve())
+                break
+        for cand in list(folder.rglob('*尺寸与工艺说明*.txt')) + list(folder.rglob('*.txt')):
+            if cand.is_file():
+                entries['spec_note'] = str(cand.resolve())
+                break
+        for cand in list(folder.rglob('*.pdf')) + list(folder.rglob('*.PDF')) + list(folder.rglob('*BOM*.csv')):
+            if cand.is_file():
+                entries['pdf_or_bom'] = str(cand.resolve())
+                break
+        for cand in (folder / 'delivery-manifest.json', folder / 'part-delivery-manifest.json', folder / 'batch_drawing_manifest.json'):
+            if cand.is_file():
+                entries['inspection_record'] = str(cand.resolve())
+                break
+    if entries['inspection_record'] is None and report_path and Path(report_path).is_file():
+        entries['inspection_record'] = str(Path(report_path).resolve())
+    return entries
+
+
 def explain_task_result(row):
     """Summarize failures without turning an incomplete result into a pass."""
     status=row.get('status','review_required')
@@ -310,6 +354,8 @@ class Workbench:
         self.sheet_delivery=tk.BooleanVar(value=False)
         self.part_delivery=tk.BooleanVar(value=False)
         self.sheet_preview_events=queue.Queue();self.sheet_preview_token=0;self.sheet_preview_running=False
+        self.last_sheet_resize_preview=None
+        self.progress_events=queue.Queue()
         self.batch_line_review_binding=None
         self.native_open=False;self.advanced_open=False;self.detail_open=False
         self.report_text='';self.inputs=[];self.nav_buttons={};self.row_ids=[];self.parameter_entries={}
@@ -824,9 +870,12 @@ class Workbench:
         delivery_check.grid(row=5,column=0,columnspan=2,sticky='w',pady=(8,0));self.inputs.append((delivery_check,'normal'))
         self.sheet_preview_button=self.button(self.sheet_frame,'预览改型尺寸（不启动CAD）',self.preview_sheet_dimensions)
         self.sheet_preview_button.grid(row=6,column=0,columnspan=2,sticky='ew',pady=(10,0))
+        self.sheet_diff_button=self.button(self.sheet_frame,'查看原值/目标值对比表',self.show_sheet_resize_diff)
+        self.sheet_diff_button.configure(state='disabled')
+        self.sheet_diff_button.grid(row=7,column=0,columnspan=2,sticky='ew',pady=(6,0))
         self.sheet_preview_status=tk.StringVar(value='填写轮廓编号、板厚和倍数后，可先预览改型尺寸。')
         self.sheet_preview_label=self.label(self.sheet_frame,'',size=9,wraplength=265,justify='left',textvariable=self.sheet_preview_status)
-        self.sheet_preview_label.grid(row=7,column=0,columnspan=2,sticky='w',pady=(6,0))
+        self.sheet_preview_label.grid(row=8,column=0,columnspan=2,sticky='w',pady=(6,0))
         self.machine_frame=tk.Frame(self.form,bg=WHITE);self.machine_frame.grid(row=6,column=0,sticky='ew',pady=(0,16));self.machine_frame.columnconfigure(0,weight=1)
         model=ttk.Combobox(self.machine_frame,textvariable=self.values['machine'],values=('QL-5050PX','GT-ZX'),state='readonly',width=23)
         model.grid(row=0,column=0,sticky='ew',pady=(0,12));self.inputs.append((model,'readonly'))
@@ -900,6 +949,8 @@ class Workbench:
 
     def _invalidate(self,*args):
         self.sheet_preview_token+=1
+        self.last_sheet_resize_preview=None
+        if hasattr(self,'sheet_diff_button'):self.sheet_diff_button.configure(state='disabled')
         if hasattr(self,'sheet_preview_status'):self.sheet_preview_status.set('参数已变化，请重新预览改型尺寸。')
         if args and args[0] in {str(self.values['source']),str(self.values['profile'])} and self.values['line_role_review'].get():
             self.values['line_role_review'].set('')
@@ -1057,22 +1108,39 @@ class Workbench:
         self.state['busy']=True;self.stop.clear();self._sync_buttons()
         self.journal.record('queue_started',jobs=len(jobs))
         self.add_message('开始执行',f'{len(jobs)} 项任务将按顺序处理，完成后在这里查看结果。')
-        self.status.set('运行中');self.summary.set('正在串行处理，当前任务结束后更新结果。');self.progress.place(relx=0,rely=0,relwidth=1,height=2);self.progress.start(12)
+        self.status.set(f'运行中 · 0/{len(jobs)} 完成');self.summary.set(f'正在串行处理（共 {len(jobs)} 项），可随时查看进度或请求在当前项后停止。');self.progress.place(relx=0,rely=0,relwidth=1,height=2);self.progress.start(12)
         for item in self.row_ids:self.table.set(item,'state','排队中')
+        def on_progress(idx,total,phase,payload):
+            self.progress_events.put((idx,total,phase,payload))
         def worker():
             try:
-                report=run_batch(jobs,stop_requested=self.stop.is_set)
+                report=run_batch(jobs,stop_requested=self.stop.is_set,on_progress=on_progress)
                 path=write_report(report,ROOT/'runtime/project-reports');self.messages.put((report,str(path)))
             except Exception as exc:self.messages.put(({'status':'failed','error':str(exc)},None))
         threading.Thread(target=worker,daemon=True).start()
 
     def stop_after_current(self):
         self.journal.record('queue_stop_requested')
-        self.stop.set();self.summary.set('已请求停止；等待当前任务结束，不强制关闭 SolidWorks。')
+        self.stop.set();self.summary.set('已请求停止；等待当前任务结束，未运行条目将保持未执行且不强制关闭 SolidWorks。')
 
     def poll(self):
         self._poll_ai()
         self._poll_sheet_preview()
+        try:
+            while True:
+                idx,total,phase,payload=self.progress_events.get_nowait()
+                if self.queue_running and 1<=idx<=len(self.running_rows):
+                    row_item=self.running_rows[idx-1]
+                    if phase=='starting':
+                        name=Path(payload.get('source',payload.get('config',payload.get('kind','任务')))).name if isinstance(payload,dict) else '任务'
+                        self.table.set(row_item,'state',f'运行中 ({idx}/{total})')
+                        self.status.set(f'运行中 ({idx}/{total}) · {name}')
+                        self.summary.set(f'当前阶段：第 {idx}/{total} 项执行中（已完成 {idx-1} 项，待执行 {total-idx} 项）。')
+                    elif phase in {'finished','skipped'} and isinstance(payload,dict):
+                        st=payload.get('status','review_required')
+                        self.table.set(row_item,'state',STATUS_LABELS.get(st,st))
+                        self.status.set(f'已完成 {idx}/{total} · 下一阶段准备中' if idx<total else f'收尾核验 ({total}/{total})')
+        except queue.Empty:pass
         if getattr(self,'poll_id',None):
             try:self.root.after_cancel(self.poll_id)
             except self.tk.TclError:pass
@@ -1094,7 +1162,19 @@ class Workbench:
                 translated=STATUS_LABELS.get(report.get('status'),report.get('status','待复核'))
                 analysis_only=bool(rows) and all(row.get('status')=='analyzed' for row in rows) and not report.get('error')
                 if analysis_only:translated='识别完成 · 未生成模型'
-                self.status.set(translated);self.summary.set('下一步：查看图纸概览，核对轮廓后填写建模参数。' if analysis_only else '处理结束，请查看结果。' if not report.get('error') else '任务未完成，请查看运行详情。')
+                not_run_cnt=sum(1 for r in rows if r.get('status')=='not_run')
+                timed_out_cnt=sum(1 for r in rows if r.get('status')=='timed_out')
+                if timed_out_cnt:
+                    summary_msg=f'存在 {timed_out_cnt} 项等待超时、{not_run_cnt} 项未运行；请先在「设置 → 环境」核实后台标记后再继续。'
+                elif not_run_cnt:
+                    summary_msg=f'队列已停止：已完成 {len(rows)-not_run_cnt}/{len(rows)} 项，剩余 {not_run_cnt} 项保持未运行。'
+                elif analysis_only:
+                    summary_msg='下一步：查看图纸概览，核对轮廓后填写建模参数。'
+                elif not report.get('error'):
+                    summary_msg='处理结束，请查看结果并做工程复核。'
+                else:
+                    summary_msg='任务未完成，请查看运行详情。'
+                self.status.set(translated);self.summary.set(summary_msg)
                 content='\n\n'.join(explain_task_result(row) for row in rows)
                 overview_source=None
                 for job,row in zip(self.running_jobs,rows):
@@ -1110,7 +1190,8 @@ class Workbench:
                 self.running_jobs=[]
                 output_dir=rows[0].get('output_dir') if len(rows)==1 and ((rows[0].get('kind')=='plate_variant' and rows[0].get('cad_verified') is True) or rows[0].get('sheet_delivery_verified') is True or rows[0].get('part_delivery_verified') is True or rows[0].get('batch_delivery_verified') is True) else None
                 model_path=(rows[0].get('artifact') or {}).get('path') if len(rows)==1 else None
-                self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir,model_path=model_path)
+                result_entries=discover_result_entries(rows[0],report_path=path) if len(rows)==1 else None
+                self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir,model_path=model_path,result_entries=result_entries)
                 if path:self.report_text+='报告位置：'+path+'\n'
                 self._update_log();self._sync_buttons()
         except queue.Empty:pass
@@ -1189,7 +1270,7 @@ class Workbench:
         self.quick_task(kind);self.values['source'].set(source);self.action.set('生成计划')
         self.status.set('请填写本次建模参数 · 尚未生成模型')
 
-    def add_message(self,title,body,*,request=None,overview_source=None,next_task=None,output_dir=None,model_path=None):
+    def add_message(self,title,body,*,request=None,overview_source=None,next_task=None,output_dir=None,model_path=None,result_entries=None):
         self.welcome.pack_forget()
         mine=title=='你'
         background=ACCENT_SOFT if mine else SURFACE
@@ -1213,6 +1294,20 @@ class Workbench:
         if model_path:
             self.button(card,'打开模型所在文件夹',lambda:self.locate_result_model(model_path)).pack(anchor='w',pady=(8,0))
             self.button(card,'复制模型路径',lambda:self._copy_text(str(model_path))).pack(anchor='w',pady=(8,0))
+        if isinstance(result_entries,dict):
+            entry_bar=self.tk.Frame(card,bg=background)
+            entry_bar.pack(anchor='w',fill='x',pady=(10,0))
+            for key_id,btn_label in (
+                ('model','打开模型'),
+                ('flat_dxf','下料 DXF'),
+                ('spec_note','尺寸说明'),
+                ('pdf_or_bom','PDF / BOM'),
+                ('inspection_record','检查记录'),
+            ):
+                target_file=result_entries.get(key_id)
+                btn=self.button(entry_bar,btn_label,lambda p=target_file:self.open_result_file(p))
+                btn.configure(padx=11,pady=5,font=(self.family,9),state='normal' if target_file else 'disabled')
+                btn.pack(side='left',padx=(0,6))
         if next_task:self.button(card,'填写建模参数',lambda:self.prepare_model_settings(*next_task),primary=True).pack(anchor='w',pady=(8,0))
         self.root.update_idletasks();self.feed_canvas.yview_moveto(1)
         if body=='正在思考，请稍候…':
@@ -1220,6 +1315,19 @@ class Workbench:
         else:
             self.saved_messages.append({'title':title,'body':body});self._save_workspace()
         return card
+
+    def open_result_file(self,path):
+        from tkinter import messagebox
+        if not path:return
+        try:
+            target=Path(path).expanduser().resolve(strict=True)
+            if not target.is_file():raise ValueError('目标文件不存在或已被移动。')
+            if sys.platform=='win32':os.startfile(str(target))
+            else:
+                import subprocess
+                subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open',str(target)],shell=False)
+            self.journal.record('result_file_opened',path=str(target))
+        except (OSError,ValueError) as error:messagebox.showerror('无法打开结果文件',str(error),parent=self.root)
 
     def locate_result_model(self,path):
         from tkinter import messagebox
@@ -1453,24 +1561,83 @@ class Workbench:
             self.log_widget.configure(state='normal');self.log_widget.delete('1.0','end');self.log_widget.insert('end',self.report_text or '暂无运行记录。');self.log_widget.configure(state='disabled')
 
     def show_environment(self):
-        from project_workbench import doctor
+        from project_workbench import doctor,preflight_environment_diagnostics
         from capability_registry import build_capability_report,load_records,format_capability_report
-        win=self.tk.Toplevel(self.root);win.title('环境与版本');win.geometry('790x570');win.configure(bg=WHITE)
-        self.label(win,'环境与能力状态',size=18,bold=True).pack(anchor='w',padx=24,pady=(22,10))
-        self.label(win,'环境可用不代表模型或制造验收通过。',color=MUTED).pack(anchor='w',padx=24,pady=(0,12))
-        self.button(win,'修复跨电脑模型引用',self.relocate_models).pack(anchor='w',padx=24,pady=(0,12))
+        from tkinter import messagebox
+        win=self.tk.Toplevel(self.root);win.title('环境与版本');win.geometry('860x640');win.configure(bg=WHITE)
+        self.label(win,'环境与能力状态',size=18,bold=True).pack(anchor='w',padx=24,pady=(20,6))
+        self.label(win,'环境可用不代表模型或制造验收通过；启动前自动诊断关键依赖、模板与后台恢复状态。',color=MUTED).pack(anchor='w',padx=24,pady=(0,10))
+        bar=self.tk.Frame(win,bg=WHITE);bar.pack(fill='x',padx=24,pady=(0,12))
         text=self.tk.Text(win,relief='flat',bg=SURFACE2,fg=INK,padx=20,pady=16,wrap='word')
-        text.pack(fill='both',expand=True,padx=24,pady=(0,24))
-        records,load_error=load_records(ROOT)
-        report=build_capability_report(root=ROOT,source_path=self.values['source'].get(),
-                                       sw_exe=self.values['sw_exe'].get(),records=records)
-        self.journal.record('capability_status_viewed',source_sha256=report['selected_input']['sha256'],
-                            solidworks_file_version=report['solidworks'].get('version'),
-                            capabilities=len(report['capabilities']),index_error=load_error)
-        environment=doctor()
-        text.insert('end',format_capability_report(report,load_error=load_error)+'\n\n运行环境：'+
-                    str(environment.get('platform'))+' / Python '+str(environment.get('python')))
-        text.configure(state='disabled')
+        text.pack(fill='both',expand=True,padx=24,pady=(0,22))
+        def render():
+            records,load_error=load_records(ROOT)
+            report=build_capability_report(root=ROOT,source_path=self.values['source'].get(),
+                                           sw_exe=self.values['sw_exe'].get(),records=records)
+            self.journal.record('capability_status_viewed',source_sha256=report['selected_input']['sha256'],
+                                solidworks_file_version=report['solidworks'].get('version'),
+                                capabilities=len(report['capabilities']),index_error=load_error)
+            environment=doctor()
+            diag=preflight_environment_diagnostics(ROOT,sw_exe=self.values['sw_exe'].get(),output_dir=self.values['output'].get())
+            tpl=diag['templates']
+            pm=diag['pending_native_worker']
+            diag_lines=[
+                '',
+                '--- 前置环境自检 ---',
+                f"Python / 平台：{environment.get('platform')} / Python {environment.get('python')}",
+                f"核心依赖：ezdxf={'可用' if environment.get('ezdxf_available') else '缺失'}，pywin32={'可用' if environment.get('pywin32_available') else '缺失'}，Tk={'可用' if environment.get('tkinter_available') else '缺失'}",
+                f"本机探测到的 SolidWorks：{('、'.join(diag['discovered_solidworks'])) if diag['discovered_solidworks'] else '未发现标准路径'}",
+                f"DWG 转换通道：LibreDWG={'已安装 ('+diag['dwg_converter']['dwg2dxf_path']+')' if diag['dwg_converter']['dwg2dxf_path'] else '未安装'}；SolidWorks DWG 导入={'可用' if diag['dwg_converter']['sw_dwg_import_available'] else '需先指定 SLDWORKS.exe'}",
+                f"A2/A3 图框与 BOM 模板：{'已就绪' if tpl['ready'] else ('待配置：'+str(tpl['reason']))}",
+                f"Magpie / AI 连接：{'已检测到 ('+str(diag['magpie']['model'])+')' if diag['magpie']['configured'] else str(diag['magpie']['reason'])}",
+                f"输出/运行目录写权限：{'可写' if diag['output_permission']['writable'] else '无写权限'}（{diag['output_permission']['checked_dir']}）",
+                f"超时后台恢复标记 (native.pending.json)：{'存在（PID='+str(pm['pid'])+'，进程仍在运行='+str(pm['worker_alive'])+'）' if pm['present'] else '正常（无遗留超时标记）'}",
+            ]
+            text.configure(state='normal');text.delete('1.0','end')
+            text.insert('end',format_capability_report(report,load_error=load_error)+'\n'+'\n'.join(diag_lines))
+            text.configure(state='disabled')
+            return diag
+        current_diag=[render()]
+        def fill_detected_sw():
+            found=current_diag[0]['discovered_solidworks']
+            if not found:
+                messagebox.showwarning('未探测到 SolidWorks','未在标准目录探测到 SLDWORKS.exe，请在参数面板手动选择。',parent=win);return
+            self.values['sw_exe'].set(found[0])
+            current_diag[0]=render()
+            messagebox.showinfo('已填入路径',f'已填入本机 SolidWorks 程序：\n{found[0]}\n（未自动启动 CAD，任务仍需人工确认）',parent=win)
+        self.button(bar,'自动填入本机 SolidWorks',fill_detected_sw).pack(side='left',padx=(0,8))
+        self.button(bar,'检查/恢复超时后台标记',lambda:(self.resolve_pending_worker_ui(parent=win),current_diag.__setitem__(0,render()))).pack(side='left',padx=(0,8))
+        self.button(bar,'配置 AI 连接',self.configure_ai).pack(side='left',padx=(0,8))
+        self.button(bar,'修复跨电脑模型引用',self.relocate_models).pack(side='left')
+
+    def resolve_pending_worker_ui(self,parent=None):
+        from tkinter import messagebox,simpledialog
+        from project_workbench import inspect_native_pending_marker,resolve_native_pending_marker
+        target=parent or self.root
+        info=inspect_native_pending_marker(ROOT)
+        if not info['present']:
+            messagebox.showinfo('无需恢复','当前没有遗留的 native.pending.json 超时恢复标记。',parent=target)
+            return
+        if info['worker_alive']:
+            messagebox.showwarning(
+                '旧任务仍在运行',
+                f"检测到后台进程 PID {info['pid']} 仍在运行。\n按照安全纪律，旧任务未结束前禁止重发或清除标记，也不会强杀 SolidWorks；请等待其自然退出后再恢复。",
+                parent=target,
+            )
+            return
+        note=simpledialog.askstring(
+            '确认恢复超时标记',
+            f"后台进程 PID {info['pid']} 已退出。\n请填写人工核实说明（确认无未保存 SolidWorks 冲突，恢复后不会自动执行未确认任务）：",
+            initialvalue='已核实旧后台进程退出且未知会话未受影响',
+            parent=target,
+        )
+        if not note:return
+        try:
+            res=resolve_native_pending_marker(note,root=ROOT)
+            self.status.set('已解除超时后台标记 · 待人工确认新任务')
+            messagebox.showinfo('已恢复',f"已归档并清除超时标记：\n{res.get('archive_path')}\n可重新核对并确认后续任务。",parent=target)
+        except Exception as exc:
+            messagebox.showerror('恢复未完成',str(exc),parent=target)
 
     def show_logs(self):
         from tkinter import filedialog,messagebox
@@ -1497,6 +1664,7 @@ class Workbench:
                    'job_queued':'任务入队','job_started':'任务开始','job_finished':'任务结束','job_failed':'任务失败',
                    'job_validation_failed':'参数检查失败','job_timed_out':'任务等待超时','queue_started':'队列开始',
                    'queue_finished':'队列结束','queue_stop_requested':'请求停止排队','worker_started':'后台进程启动',
+                   'native_worker_recovered':'超时标记人工恢复',
                    'drawing_started':'出图开始','drawing_finished':'出图结束','native_drawing_failed':'实机出图失败',
                    'native_drawing_checkpoint':'实机出图进度','ui_callback_exception':'界面异常',
                    'unhandled_exception':'未处理异常','worker_unhandled_exception':'后台异常','cli_analysis':'识别完成',
@@ -1510,7 +1678,7 @@ class Workbench:
         def export():
             path=filedialog.asksaveasfilename(parent=win,defaultextension='.zip',initialfile='SolidWorksAI-诊断日志.zip')
             if not path:return
-            try:self.journal.export(path);messagebox.showinfo('已导出','诊断包仅包含日志，不包含模型或图纸。',parent=win)
+            try:self.journal.export(path,root=ROOT);messagebox.showinfo('已导出','故障诊断包已生成（含任务编号、软件版本、环境诊断、异常阶段与脱敏日志；默认不含 API 密钥及客户 CAD 文件）。',parent=win)
             except (OSError,ValueError) as error:messagebox.showerror('导出失败',str(error),parent=win)
         self.button(top,'导出诊断包',export).pack(side='right');self.button(top,'刷新',refresh).pack(side='right',padx=8);refresh()
 
@@ -1557,9 +1725,13 @@ class Workbench:
                             error='图纸已变化，请重新预览';result=None
                     except OSError as exc:error=str(exc);result=None
                 if error:
+                    self.last_sheet_resize_preview=None
+                    if hasattr(self,'sheet_diff_button'):self.sheet_diff_button.configure(state='disabled')
                     self.sheet_preview_status.set('无法预览：'+error)
                     self.journal.record('sheet_dimension_preview_failed',error=error)
                 elif result is not None:
+                    self.last_sheet_resize_preview=result
+                    if hasattr(self,'sheet_diff_button'):self.sheet_diff_button.configure(state='normal')
                     self.sheet_preview_status.set(result['description'])
                     self.journal.record('sheet_dimension_preview',**result)
                 # Keep the whole preview visible in the scrollable parameter
@@ -1571,6 +1743,23 @@ class Workbench:
                 elif self.sheet_frame.winfo_y()+self.sheet_preview_label.winfo_y()<self.canvas.canvasy(0):
                     self.canvas.yview_moveto((self.sheet_frame.winfo_y()+self.sheet_preview_label.winfo_y())/max(1,self.form.winfo_height()))
         except queue.Empty:pass
+
+    def show_sheet_resize_diff(self):
+        """UX 2：并列展示原值 / 目标值 / 联动规则对比表，并显示绑定的源图与参数哈希。"""
+        preview=getattr(self,'last_sheet_resize_preview',None)
+        if not isinstance(preview,dict):return
+        win=self.tk.Toplevel(self.root);win.title('参数改动并列预览');win.geometry('820x420');win.configure(bg=WHITE)
+        self.label(win,'钣金改型参数对比（原值 vs 目标值 vs 联动规则）',size=15,bold=True).pack(anchor='w',padx=20,pady=(16,6))
+        meta=(f"来源图纸 SHA256：{preview.get('source_sha256','')[:16]}…   |   "
+              f"预览参数摘要：{preview.get('preview_digest','')[:16]}…   |   轮廓 #{preview.get('profile')}")
+        self.label(win,meta,size=9,color=MUTED).pack(anchor='w',padx=20,pady=(0,10))
+        tree=self.ttk.Treeview(win,columns=('item','orig','target','rule'),show='headings',height=6)
+        for col,title,w in (('item','核对项',150),('orig','原值',180),('target','目标值',180),('rule','联动规则',270)):
+            tree.heading(col,text=title,anchor='w');tree.column(col,width=w,anchor='w',stretch=(col=='rule'))
+        for row in preview.get('diff_rows') or []:
+            tree.insert('','end',values=(row.get('item',''),row.get('original',''),row.get('target',''),row.get('rule','')))
+        tree.pack(fill='both',expand=True,padx=20,pady=(0,12))
+        self.label(win,'确认执行后将严格校验来源图纸 SHA256 与本次确认参数摘要，板厚绝不随平面比例改变。',size=9,color=MUTED).pack(anchor='w',padx=20,pady=(0,16))
 
     def native_review(self):
         from ql5050px.repair_panel import RepairPanel
@@ -1631,10 +1820,98 @@ class Workbench:
         from tkinter import filedialog
         source=filedialog.askopenfilename(parent=self.root,title='选择已转换的钣金 DXF 工作副本',filetypes=[('DXF 图纸','*.dxf')])
         if not source:return
-        win=self.tk.Toplevel(self.root);win.title('钣金批量预检');win.geometry('950x620')
-        widget=self.tk.Text(win,wrap='word',padx=16,pady=12);widget.pack(fill='both',expand=True)
+        win=self.tk.Toplevel(self.root);win.title('钣金批量预检');win.geometry('1120x720');win.configure(bg=WHITE)
+        split=self.tk.Frame(win,bg=WHITE);split.pack(fill='both',expand=True,padx=16,pady=(12,6))
+        left_pane=self.tk.Frame(split,bg=WHITE);left_pane.pack(side='left',fill='both',expand=True)
+        cols=('no','label','kind','size','qty','thickness','pending')
+        checklist=self.ttk.Treeview(left_pane,columns=cols,show='headings',height=9,selectmode='browse')
+        for k,h,w in (
+            ('no','编号',52),('label','候选件',95),('kind','判定类型',85),
+            ('size','外形(mm)',95),('qty','数量及来源',110),('thickness','板厚及来源',135),('pending','待确认项',150)
+        ):
+            checklist.heading(k,text=h,anchor='w');checklist.column(k,width=w,anchor='w',stretch=(k in {'thickness','pending'}))
+        checklist.pack(side='left',fill='both',expand=True)
+        chk_scroll=self.ttk.Scrollbar(left_pane,orient='vertical',command=checklist.yview);chk_scroll.pack(side='right',fill='y')
+        checklist.configure(yscrollcommand=chk_scroll.set)
+        preview_canvas=self.tk.Canvas(split,width=380,bg=CANVAS_BG,highlightbackground=LINE,highlightthickness=1)
+        preview_canvas.pack(side='right',fill='both',expand=False,padx=(12,0))
+        # 保持 win 的直接子控件 tk.Text，兼容现有预检摘要与只读契约测试
+        widget=self.tk.Text(win,height=9,wrap='word',padx=16,pady=10);widget.pack(fill='x',padx=16,pady=(0,6))
         widget.insert('end','正在检查候选轮廓…');widget.configure(state='disabled')
         results=queue.Queue()
+        view_state={'report':None,'selected_profile':None,'transform':None,'item_by_profile':{}}
+        def _draw_linked_canvas():
+            preview_canvas.delete('all')
+            rep=view_state['report']
+            if not rep or not rep.get('candidates'):
+                preview_canvas.create_text(16,16,anchor='nw',text='未识别到可预览的闭合轮廓。',fill=INK3);return
+            cands=rep['candidates']
+            all_pts=[pt for c in cands for pt in (c.get('contour_points') or [])]
+            if not all_pts:
+                for c in cands:
+                    b=c.get('bounds_mm')
+                    if b and len(b)==4:all_pts.extend([(b[0],b[1]),(b[2],b[3])])
+            if not all_pts:return
+            x0=min(p[0] for p in all_pts);x1=max(p[0] for p in all_pts)
+            y0=min(p[1] for p in all_pts);y1=max(p[1] for p in all_pts)
+            cw=max(preview_canvas.winfo_width(),360);ch=max(preview_canvas.winfo_height(),260)
+            scale=min(max(cw-36,1)/max(x1-x0,1e-6),max(ch-36,1)/max(y1-y0,1e-6))
+            view_state['transform']=(x0,y0,scale,ch)
+            def to_px(wx,wy):return (18+(wx-x0)*scale,ch-18-(wy-y0)*scale)
+            sel_prof=view_state['selected_profile']
+            for c in cands:
+                prof=c.get('profile')
+                is_sel=(prof==sel_prof)
+                is_frame=bool(c.get('text_frame'))
+                pts=c.get('contour_points') or []
+                if len(pts)>=2:
+                    flat_coords=[coord for wx,wy in pts for coord in to_px(wx,wy)]
+                    preview_canvas.create_line(
+                        *flat_coords,
+                        fill=ACCENT if is_sel else (INK3 if is_frame else CANVAS_LINE),
+                        width=3 if is_sel else 1,
+                        dash=(3,3) if is_frame and not is_sel else (),
+                    )
+                for seg in c.get('bend_segments') or []:
+                    sx1,sy1=to_px(*seg[0]);sx2,sy2=to_px(*seg[1])
+                    preview_canvas.create_line(sx1,sy1,sx2,sy2,fill=WARN if is_sel else ACCENT,width=2 if is_sel else 1,dash=(5,3))
+                b=c.get('bounds_mm')
+                if b and len(b)==4:
+                    lx,ly=to_px(b[0],b[3])
+                    preview_canvas.create_text(lx+2,ly-8,anchor='sw',text=str(c.get('part_no') or f'#{prof}'),
+                        fill=ACCENT if is_sel else INK2,font=(self.family,8,'bold' if is_sel else 'normal'))
+                if is_sel:
+                    for txt in c.get('nearby_texts') or []:
+                        tx,ty=to_px(txt['x'],txt['y'])
+                        preview_canvas.create_oval(tx-4,ty-4,tx+4,ty+4,outline=WARN,width=2)
+                        preview_canvas.create_text(tx+6,ty,anchor='w',text=str(txt.get('text',''))[:18],fill=WARN,font=(self.family,8,'bold'))
+        def _on_tree_select(_event=None):
+            sel=checklist.selection()
+            if not sel or not view_state['report']:return
+            chosen_item=sel[0]
+            for prof,iid in view_state['item_by_profile'].items():
+                if iid==chosen_item:
+                    view_state['selected_profile']=prof;break
+            _draw_linked_canvas()
+        def _on_canvas_click(event):
+            rep=view_state['report'];tr=view_state['transform']
+            if not rep or not tr:return
+            x0,y0,scale,ch=tr
+            wx=x0+(event.x-18)/max(scale,1e-9)
+            wy=y0+(ch-18-event.y)/max(scale,1e-9)
+            best_prof=None;best_area=float('inf')
+            for c in rep.get('candidates') or []:
+                b=c.get('bounds_mm')
+                if b and len(b)==4 and (b[0]-3)<=wx<=(b[2]+3) and (b[1]-3)<=wy<=(b[3]+3):
+                    area=max((b[2]-b[0])*(b[3]-b[1]),1.0)
+                    if area<best_area:best_area=area;best_prof=c.get('profile')
+            if best_prof is not None and best_prof in view_state['item_by_profile']:
+                iid=view_state['item_by_profile'][best_prof]
+                checklist.selection_set(iid);checklist.see(iid);view_state['selected_profile']=best_prof
+                _draw_linked_canvas()
+        checklist.bind('<<TreeviewSelect>>',_on_tree_select)
+        preview_canvas.bind('<Button-1>',_on_canvas_click)
+        preview_canvas.bind('<Configure>',lambda _e:_draw_linked_canvas())
         def inspect():
             try:
                 from sheet_batch_review import inspect_sheet_batch,format_batch_review
@@ -1647,10 +1924,26 @@ class Workbench:
             try:status,report,body=results.get_nowait()
             except queue.Empty:win.after(150,poll_result);return
             widget.configure(state='normal');widget.delete('1.0','end');widget.insert('end',body);widget.configure(state='disabled')
+            if status=='ok' and report:
+                view_state['report']=report
+                for c in report.get('candidates') or []:
+                    prof=c['profile']
+                    kind_str='文字框(排除)' if c['text_frame'] else ('折弯钣金' if c['candidate_bend_count'] else '平板件')
+                    qty_str=f"{c['quantity']} ({c['quantity_source'] or '默认1'})"
+                    thk_str=(f"t={c['thickness_mm']:g} ({c['thickness_source'] or '图面'})" if c['thickness_mm'] is not None else '待填默认板厚')
+                    if c.get('thickness_conflict'):thk_str='冲突:'+(' / '.join(c.get('thickness_sources') or []))
+                    pend_str='；'.join(c.get('pending_items') or []) or '已齐备（待人工确认）'
+                    iid=checklist.insert('','end',values=(c.get('part_no') or f'#{prof}',c['label'],kind_str,c['size_hint'],qty_str,thk_str,pend_str))
+                    view_state['item_by_profile'][prof]=iid
+                first_real=next((c['profile'] for c in report.get('candidates',[]) if not c.get('text_frame')),None)
+                if first_real in view_state['item_by_profile']:
+                    checklist.selection_set(view_state['item_by_profile'][first_real])
+                    view_state['selected_profile']=first_real
+                _draw_linked_canvas()
             if status=='ok' and report and not report['production_approved']:
                 # 预检只是只读检查；给出「开始导出」入口，让用户确认后再走串行生成。
                 bar=self.tk.Frame(win,bg=WHITE);bar.pack(fill='x',padx=16,pady=8)
-                self.label(bar,'预检未放行生产；导出前会再次逐件确认。',color=MUTED).pack(side='left')
+                self.label(bar,'点选左侧清单或右侧轮廓可双向联动核对文字来源；预检未放行生产。',color=MUTED).pack(side='left')
                 self.button(bar,'开始导出…',lambda:self.start_sheet_batch_export(source,win)).pack(side='right')
                 self.button(bar,'逐件线用途核对…',lambda:self.open_batch_line_review(source,win)).pack(side='right',padx=8)
         threading.Thread(target=inspect,daemon=True).start();win.after(150,poll_result)

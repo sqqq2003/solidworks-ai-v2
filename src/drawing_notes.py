@@ -23,8 +23,8 @@ _MATERIAL_THICKNESS = re.compile(
     r"(?:碳钢|不锈钢|铝|黄铜|铜|铁|冷轧|热轧|SPCC|Q235)\s*板?\s*(\d+(?:\.\d+)?)\s*(?:mm|MM|毫米)?",
     re.IGNORECASE,
 )
-# 「t=2.5」「T2.5」「t 1.2」
-_THICKNESS_LETTER = re.compile(r"(?<![A-Za-z])[tT]\s*[:：=]?\s*(\d+(?:\.\d+)?)(?![\d.])")
+# 「t=2.5」「T2.5」「t 1.2」「δ=2.0」「δ4」
+_THICKNESS_LETTER = re.compile(r"(?<![A-Za-z])[tTδΔ]\s*[:：=]?\s*(\d+(?:\.\d+)?)(?![\d.])")
 # 滚筒专用：臂厚 / 壁厚（筒身壁厚，不是钣金板厚，分开记）
 _WALL_THICKNESS = re.compile(r"(?:臂厚|壁厚)\s*[:：=]?\s*(\d+(?:\.\d+)?)")
 
@@ -161,13 +161,13 @@ def hints_from_texts(texts: list[str]) -> DrawingHints:
     )
 
 
-# 「2mm」「2.0」「t=2」整段就是厚度。尺寸标注里的裸数字不能走这条。
+# 「2mm」「2.0」「t=2」「δ=2」整段就是厚度。尺寸标注里的裸数字不能走这条。
 _BARE_THICKNESS = re.compile(
-    r"^\s*(?:[tT]\s*[:：=]?\s*)?(\d+(?:\.\d+)?)\s*(?:mm|MM|毫米)?\s*$"
+    r"^\s*(?:[tTδΔ]\s*[:：=]?\s*)?(\d+(?:\.\d+)?)\s*(?:mm|MM|毫米)?\s*$"
 )
-# 「J1 X 2件」「J1×2件」「×2件」
+# 「J1 X 2件」「J1×2件」「×2件」「数量: 3件」「共2件」
 _QUANTITY = re.compile(
-    r"(?:(?P<tag>[A-Za-z]+\s*\d+)\s*)?[xX×*]\s*(?P<qty>\d+)\s*件"
+    r"(?:(?:(?P<tag>[A-Za-z]+\s*\d+)\s*)?[xX×*]\s*(?P<qty>\d+)\s*件|(?:数量|件数|共)\s*[:：=]?\s*(?P<qty_kw>\d+)\s*件)"
 )
 
 
@@ -211,7 +211,7 @@ def parse_quantity_value(text: str) -> tuple[int, str] | None:
     match = _QUANTITY.search(cleaned)
     if match is None:
         return None
-    quantity = int(match.group("qty"))
+    quantity = int(match.group("qty") or match.group("qty_kw"))
     if quantity <= 0:
         return None
     return quantity, cleaned

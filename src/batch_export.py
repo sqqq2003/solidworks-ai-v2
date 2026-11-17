@@ -115,6 +115,13 @@ class SheetPartResult:
     native_hole_patterns: tuple[dict, ...] = ()
     hole_pattern_decisions: tuple[dict, ...] = ()
     process_parameters: dict | None = None
+    outcome_category: str = ""
+    session_disconnected: bool = False
+    retryable: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.outcome_category:
+            self.outcome_category = "ok" if self.ok else "failed"
 
     @property
     def status(self) -> str:
@@ -391,6 +398,12 @@ def export_all_sheet_parts(
     """
 
     from sheet_safety import bend_note_warning
+    from sw_session import current_lease
+    lease = current_lease()
+    if lease is not None and (lease.disconnected or lease.writes_blocked or lease.timed_out or lease.poisoned):
+        raise SessionOwnershipError(
+            "检测到当前 SolidWorks 会话已断连、超时或禁止写入；拒绝继续复用故障连接执行批量建模"
+        )
     warning=bend_note_warning(analysis)
     if warning:raise ValueError(warning)
     ensure_dirs()
@@ -477,8 +490,15 @@ def _export_jobs(
             if factory_selection is not None and expected_factory_table_sha256 is not None and factory_selection['table_file_sha256']!=expected_factory_table_sha256:
                 raise ValueError('本厂扣除表在批量执行期间变化，禁止按新表继续生成，请重新确认')
         except ValueError as error:
-            item=SheetPartResult(job=job,ok=False,error=str(error));results.append(item)
-            if progress:progress(f'{job.label} 未生成：{error}')
+            item=SheetPartResult(
+                job=job,
+                ok=False,
+                error=str(error),
+                outcome_category="pending_confirmation",
+                retryable=False,
+            )
+            results.append(item)
+            if progress:progress(f'{job.label} 待确认（未生成）：{error}')
             if on_result:
                 try:on_result(item)
                 except Exception:logger.exception('on_result callback failed for pending line review')
@@ -605,12 +625,21 @@ def _export_jobs(
                 )
         except Exception as error:  # noqa: BLE001 - 单件失败不中断整批
             session_failed=isinstance(error,(SessionOwnershipError,SwCallTimeoutError)) or is_com_server_disconnect(error)
+            if session_failed:
+                from sw_session import current_lease
+                active_lease = current_lease()
+                if active_lease is not None:
+                    active_lease.disconnected = True
+                    active_lease.writes_blocked = True
             item = SheetPartResult(
                 job=job,
                 ok=False,
                 error=str(error),
                 process_parameters=process_parameters,
                 elapsed_sec=time.monotonic() - t0,
+                outcome_category="failed",
+                session_disconnected=bool(session_failed),
+                retryable=not session_failed,
             )
             logger.exception("导出失败 %s：%s", job.label, error)
             if progress:
@@ -660,3 +689,74 @@ def _export_jobs(
             ),
         )
     return results
+
+
+def summarize_sheet_batch_accounting(
+    planned_jobs: Sequence[SheetPartJob],
+    results: Sequence[SheetPartResult],
+) -> dict:
+    """T-SHT-03.B1 / T-SES-04.B1：核算计划数量 = 成功 + 失败 + 待确认 + 未运行，并给出允许重试清单。"""
+    planned = [j for j in planned_jobs if not j.text_frame]
+    by_profile = {item.job.profile_index: item for item in results}
+    ok_labels: list[str] = []
+    failed_labels: list[str] = []
+    pending_labels: list[str] = []
+    not_run_labels: list[str] = []
+    disconnected_labels: list[str] = []
+    same_session_retryable: list[str] = []
+    fresh_session_retryable: list[str] = []
+
+    for job in planned:
+        item = by_profile.get(job.profile_index)
+        if item is None:
+            not_run_labels.append(job.label)
+            fresh_session_retryable.append(job.label)
+            continue
+        if item.ok:
+            ok_labels.append(job.label)
+        elif item.outcome_category == "pending_confirmation":
+            pending_labels.append(job.label)
+        else:
+            failed_labels.append(job.label)
+            if item.session_disconnected:
+                disconnected_labels.append(job.label)
+                fresh_session_retryable.append(job.label)
+            elif item.retryable:
+                same_session_retryable.append(job.label)
+                fresh_session_retryable.append(job.label)
+
+    planned_count = len(planned)
+    ok_count = len(ok_labels)
+    failed_count = len(failed_labels)
+    pending_count = len(pending_labels)
+    not_run_count = len(not_run_labels)
+    if planned_count != (ok_count + failed_count + pending_count + not_run_count):
+        raise RuntimeError(
+            f"批次统计不守恒：planned={planned_count}, ok={ok_count}, failed={failed_count}, "
+            f"pending={pending_count}, not_run={not_run_count}"
+        )
+
+    return {
+        "planned_count": planned_count,
+        "ok_count": ok_count,
+        "failed_count": failed_count,
+        "pending_confirmation_count": pending_count,
+        "not_run_count": not_run_count,
+        "invariant_verified": True,
+        "session_disconnected": bool(disconnected_labels),
+        "ok_labels": ok_labels,
+        "failed_labels": failed_labels,
+        "pending_confirmation_labels": pending_labels,
+        "not_run_labels": not_run_labels,
+        "disconnected_labels": disconnected_labels,
+        "retryable_same_session_labels": [] if disconnected_labels else same_session_retryable,
+        "retryable_after_fresh_session_labels": fresh_session_retryable,
+    }
+
+
+def select_retryable_sheet_labels(accounting: dict, *, fresh_session_confirmed: bool = False) -> list[str]:
+    """仅返回允许重试的条目：已完成项不重跑、待确认项未补齐参数绝不自动重试、断连会话未重建新会话前拒绝重试。"""
+    if accounting.get("session_disconnected") and not fresh_session_confirmed:
+        raise SessionOwnershipError("上一次批次因 COM 断连/超时中止；未启动全新受控会话前，禁止在故障连接上重试")
+    key = "retryable_after_fresh_session_labels" if fresh_session_confirmed else "retryable_same_session_labels"
+    return list(accounting.get(key) or [])
