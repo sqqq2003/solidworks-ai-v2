@@ -109,8 +109,8 @@ def compute_resized_parametric_tube_spec(
     new_hp: SquareTubeHolePatternSpec | None = None
     if baseline.hole_pattern is not None:
         hp = baseline.hole_pattern
-        cnt = hp.count if hole_count is None else int(hole_count)
-        if cnt < 2:
+        cnt = hp.count if hole_count is None else hole_count
+        if type(cnt) is not int or cnt < 2:
             raise ValueError("修改后的孔阵列数量必须 >= 2")
         start_margin = hp.seed_x_mm
         end_margin = baseline.length_mm - (hp.seed_x_mm + (hp.count - 1) * hp.pitch_mm)
@@ -136,6 +136,9 @@ def compute_resized_parametric_tube_spec(
             through_both_walls=hp.through_both_walls,
             policy=policy,
         )
+
+    elif hole_count is not None or hole_pitch_mm is not None:
+        raise ValueError("基线没有孔阵列，不能通过参数修改新增孔特征")
 
     target = ParametricSquareTubeSpec(
         outer_width_mm=new_w,
@@ -449,7 +452,7 @@ def compare_square_tube_readback(expected: SquareTubeSpec, observed: dict[str, A
     }
 
 
-def inspect_saved_square_tube_native(part_path: str | Path, expected: SquareTubeSpec | None = None) -> dict[str, Any]:
+def inspect_saved_square_tube_native(part_path: str | Path, expected: SquareTubeSpec | None = None, *, expected_configuration: str | None = None) -> dict[str, Any]:
     """在当前独占 SolidWorks STA 会话中重开已保存的方管零件并执行特征级 B-Rep 核验。"""
     import pythoncom
     import win32com.client
@@ -459,7 +462,7 @@ def inspect_saved_square_tube_native(part_path: str | Path, expected: SquareTube
     path = Path(part_path).expanduser().resolve(strict=True)
     if not on_task_sta():
         return run_on_task_sta(
-            lambda: inspect_saved_square_tube_native(path, expected),
+            lambda: inspect_saved_square_tube_native(path, expected, expected_configuration=expected_configuration),
             timeout=300,
             task_name="inspect_saved_square_tube_native",
         )
@@ -486,12 +489,16 @@ def inspect_saved_square_tube_native(part_path: str | Path, expected: SquareTube
         lease.note_owned_document(title, handle_id=id(model))
         if not sw._com_read(model, "EditRebuild3"):
             raise RuntimeError("方管重开重建失败")
+        configuration = str(model.ConfigurationManager.ActiveConfiguration.Name)
+        if expected_configuration is not None and configuration != expected_configuration:
+            raise ValueError("方管保存重开配置与绑定配置不一致")
         observed = inspect_square_tube_features_native(model, module)
         comparison = compare_square_tube_readback(expected, observed) if expected is not None else None
         if comparison is not None and not comparison["matched"]:
             raise ValueError("方管特征级几何读回与计划不一致：" + "；".join(comparison["mismatches"]))
         return {
             "path": str(path),
+            "configuration": configuration,
             "observed": observed,
             "comparison": comparison,
             "production_approved": False,
@@ -1147,6 +1154,7 @@ def create_parametric_square_tube_native(
 
         binding = {
             "schema_version": 1,
+            "model_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
             "baseline_spec": asdict(pspec),
             "section_dimensions": sec_dims,
             "length_dimension": length_dim,
@@ -1205,6 +1213,10 @@ def modify_square_tube_part_native(
     dst_file = Path(working_copy_path).expanduser().resolve()
     if dst_file == src_file or dst_file.exists():
         raise FileExistsError(f"方管改型工作副本路径必须是新文件：{dst_file}")
+    if binding.get("schema_version") != 1 or binding.get("model_sha256") != hashlib.sha256(src_file.read_bytes()).hexdigest():
+        raise ValueError("方管模型与绑定记录哈希不一致，请重新核验模型，不能套用旧绑定")
+    if not isinstance(binding.get("configuration"), str) or not binding["configuration"].strip():
+        raise ValueError("方管绑定缺少已核验的配置名称")
 
     raw_base = binding["baseline_spec"]
     hp_raw = raw_base.get("hole_pattern")
@@ -1239,6 +1251,8 @@ def modify_square_tube_part_native(
             raise ValueError(f"{label_s} 基线无斜切特征，原地参数联动不支持从 0° 新增拓扑切口")
         if b_deg * t_deg < -1e-6:
             raise ValueError(f"{label_s} 原地参数编辑不支持正负朝向翻转（{b_deg:g}° -> {t_deg:g}°），请走几何重审")
+        if abs(b_deg) > 1e-6 and abs(t_deg) <= 1e-6:
+            raise ValueError(f"{label_s} 不能通过零尺寸退化删除斜切特征，请走几何重审")
 
     target_expanded = expand_parametric_tube_spec(target_pspec)
 
@@ -1263,7 +1277,11 @@ def modify_square_tube_part_native(
 
     src_sha_before = hashlib.sha256(src_file.read_bytes()).hexdigest()
     dst_file.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src_file, dst_file)
+    # Exclusive creation closes the exists/copy overwrite race.
+    with src_file.open("rb") as source, dst_file.open("xb") as target:
+        shutil.copyfileobj(source, target)
+    if hashlib.sha256(dst_file.read_bytes()).hexdigest() != binding["model_sha256"]:
+        raise ValueError("复制期间方管基线变化，工作副本保留供诊断，禁止继续写入")
 
     lease = session.require_model_write()
     com_initialized = False
@@ -1285,6 +1303,11 @@ def modify_square_tube_part_native(
         model = sw._as_interface(module, raw_doc, "IModelDoc2")
         title = str(sw._com_read(model, "GetTitle"))
         lease.note_owned_document(title, handle_id=id(model))
+        if str(model.ConfigurationManager.ActiveConfiguration.Name) != binding["configuration"]:
+            raise ValueError("方管实际配置与绑定不一致，拒绝修改")
+        baseline_check = compare_square_tube_readback(expand_parametric_tube_spec(base_pspec), inspect_square_tube_features_native(model, module))
+        if not baseline_check["matched"]:
+            raise ValueError("方管基线几何与绑定参数不一致，拒绝修改")
 
         features_before = [str(f.Name) for f in sw._features(model, module)]
         eq_mgr = sw._as_interface(module, sw._com_read(model, "GetEquationMgr"), "IEquationMgr")
@@ -1375,7 +1398,7 @@ def modify_square_tube_part_native(
         raise RuntimeError("原地改型期间源模型文件被修改，违反只读保护红线")
 
     # 保存关闭后从磁盘重新打开工作副本，执行完整 B-Rep 特征级核验
-    reopened_check = inspect_saved_square_tube_native(dst_file, target_expanded)
+    reopened_check = inspect_saved_square_tube_native(dst_file, target_expanded, expected_configuration=binding["configuration"])
     unconstrained = {
         k: v for k, v in reopened_check["observed"]["sketch_constraints"].items() if v != 3
     }

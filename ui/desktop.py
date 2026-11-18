@@ -231,7 +231,7 @@ def discover_result_entries(row, report_path=None):
             if cand.is_file():
                 entries['pdf_or_bom'] = str(cand.resolve())
                 break
-        for cand in (folder / 'delivery-manifest.json', folder / 'manifest.json', folder / 'part-delivery-manifest.json', folder / 'batch_drawing_manifest.json'):
+        for cand in (folder / 'delivery-manifest.json', folder / 'manifest.json', folder / 'part-delivery-manifest.json', folder / 'batch_drawing_manifest.json', folder / 'tube-model.json'):
             if cand.is_file():
                 entries['inspection_record'] = str(cand.resolve())
                 break
@@ -257,6 +257,8 @@ def explain_task_result(row):
                 +'\n结果目录：'+str(row.get('output_dir',''))+'\n每件包含下料DXF、适用的折弯参考及尺寸/工艺说明；仍需工程验收。')
     if row.get('kind')=='plate_variant' and status=='reopen_geometry_verified':
         return title+'\n已核对保存重开、原生方程和实际孔位。\n结果目录：'+str(row.get('output_dir',''))+'\n目录含模型、下料DXF及尺寸说明；仍需工程验收。'
+    if row.get('kind')=='tube_parametric' and status=='reopen_geometry_verified':
+        return title+'\n已核对保存重开、方管截面、斜切、孔阵列与草图约束。\n结果目录：'+str(row.get('output_dir',''))+'\n下次改型请选择目录内 tube-model.json；材料、公差与制造验收仍待核对。'
     if status=='reopen_sheet_parameters_verified':
         bundle=('\n下料资料目录：'+str(row.get('output_dir',''))+'\n已导出下料DXF、适用的折弯参考和工艺说明。'+_describe_hole_check(row.get('hole_check_status','not_recorded'),row.get('hole_check_reason'))) if row.get('sheet_delivery_verified') is True else ''
         return title+'\n已核对保存重开、板厚及适用的折弯半径、角度、位置和扣除参数。\n输出文件：'+str((row.get('artifact') or {}).get('path',''))+bundle+'\n完整尺寸链、孔槽及机械验收仍待核对，未批准生产。'
@@ -1769,7 +1771,30 @@ class Workbench:
 
     def open_parametric_modeling(self):
         from parametric_modeling_ui import open_parametric_modeling
-        return open_parametric_modeling(self.root,self.add_message,on_plate_variant=self.open_plate_variant)
+        return open_parametric_modeling(self.root,self.add_message,on_plate_variant=self.open_plate_variant,on_tube_variant=self.open_tube_variant)
+
+    def open_tube_variant(self):
+        from ui.tube_variant import TubeVariantWindow
+        previous=getattr(self,'tube_variant_window',None)
+        if previous is not None and not previous.closed:
+            previous.window.deiconify();previous.window.lift();return previous
+        self.tube_variant_window=TubeVariantWindow(self.root,self._queue_tube_variant,sw_exe=self.values['sw_exe'].get())
+        return self.tube_variant_window
+
+    def _queue_tube_variant(self,job):
+        if self.state['busy']:
+            self.status.set('当前任务仍在运行，请结束后再加入方管任务。');return False
+        from project_workbench import build_command
+        build_command(job)
+        if not self.state['jobs']:
+            for item in self.table.get_children():self.table.delete(item)
+            self.row_ids=[]
+        self.state['jobs'].append(job)
+        self.row_ids.append(self.table.insert('','end',values=('方管参数化',job.get('name','方管'),'待运行')))
+        self.empty.place_forget();self.queue_count.set(f"{len(self.state['jobs'])} 项待运行")
+        self.journal.record('job_queued',job=job);self._sync_buttons()
+        self.add_message('方管任务已加入队列','在任务队列开始运行；模型和绑定记录保存在：'+job['output'])
+        return True
 
     def open_line_role_review(self,source=None,profile=None):
         from ui.line_roles import LineRoleWindow

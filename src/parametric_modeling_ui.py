@@ -14,7 +14,7 @@ ROOT=Path(__file__).resolve().parents[1]
 
 
 class ParametricModelingWindow:
-    def __init__(self,parent,on_message=None,on_plate_variant=None):
+    def __init__(self,parent,on_message=None,on_plate_variant=None,on_tube_variant=None):
         import tkinter as tk
         from tkinter import ttk
         self.tk=tk;self.ttk=ttk;self.on_message=on_message
@@ -48,6 +48,8 @@ class ParametricModelingWindow:
         actions=ttk.Frame(body);actions.pack(fill='x',pady=(10,8))
         if on_plate_variant is not None:
             self.plate_variant_button=ttk.Button(actions,text='平板长宽改型',command=on_plate_variant);self.plate_variant_button.pack(side='right')
+        if on_tube_variant is not None:
+            ttk.Button(actions,text='方管参数化',command=on_tube_variant).pack(side='right',padx=6)
         self.preview_button=ttk.Button(actions,text='计算参数与依赖',command=self.calculate);self.preview_button.pack(side='left')
         self.save_button=ttk.Button(actions,text='导出方案',command=self.save,state='disabled');self.save_button.pack(side='left',padx=8)
         self.status=tk.StringVar(value='先计算参数，再读取模型尺寸或预览新零件特征计划。')
@@ -375,5 +377,5 @@ class ParametricModelingWindow:
         except (self.tk.TclError,AttributeError):pass
 
 
-def open_parametric_modeling(parent,on_message=None,on_plate_variant=None):
-    return ParametricModelingWindow(parent,on_message,on_plate_variant)
+def open_parametric_modeling(parent,on_message=None,on_plate_variant=None,on_tube_variant=None):
+    return ParametricModelingWindow(parent,on_message,on_plate_variant,on_tube_variant)
