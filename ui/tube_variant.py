@@ -65,15 +65,29 @@ class TubeVariantWindow:
     def mode_changed(self,*_):
         self.invalidate()
         modify=self.mode.get()!='新建方管'
+        hp=(self.baseline or {}).get('hole_pattern')
+        if modify and self.baseline is not None:
+            for key in ('diameter_mm','seed_x_mm','offset_mm'):
+                self.values[key].set(str(hp[key]) if hp else '')
+            self.face.set(hp['face'] if hp else 'top')
+            self.both.set(hp['through_both_walls'] if hp else True)
+            self.policy.set('固定孔距' if hp and hp['policy']=='fixed_pitch' else '保持两端孔心边距')
+            if hp is None:
+                self.values['count'].set('');self.values['pitch_mm'].set('')
+            elif hp['policy']=='preserve_end_margins':
+                self.values['pitch_mm'].set(str(hp['pitch_mm']))
         for key in ('diameter_mm','seed_x_mm','offset_mm'):
             self.entries[key].configure(state='disabled' if modify else 'normal')
         self.face_box.configure(state='disabled' if modify else 'readonly')
         self.policy_box.configure(state='disabled' if modify else 'readonly')
         self.both_check.configure(state='disabled' if modify else 'normal')
-        self.entries['pitch_mm'].configure(state='disabled' if modify and self.policy.get()=='保持两端孔心边距' else 'normal')
+        self.entries['count'].configure(state='disabled' if modify and not hp else 'normal')
+        self.entries['pitch_mm'].configure(state='disabled' if modify and (not hp or self.policy.get()=='保持两端孔心边距') else 'normal')
 
     def invalidate(self,*_):
         self.request=None;self.confirmed.set(False);self.buttons()
+        self.summary.set('输入已变化，请重新预览。')
+        self.status.set('旧审核已清除，重新预览后才能加入队列。')
 
     def buttons(self):
         self.queue_button.configure(state='normal' if self.request is not None and self.confirmed.get() else 'disabled')
@@ -82,6 +96,7 @@ class TubeVariantWindow:
         from tkinter import filedialog
         path=filedialog.askopenfilename(parent=self.window,title='选择结果目录内 tube-model.json',filetypes=[('方管绑定记录','*.json')])
         if not path:return
+        self.invalidate();self.receipt.set('');self.baseline=None
         try:
             from tube_workflow import read_model_receipt
             record,_=read_model_receipt(path);base=record['binding']['baseline_spec']
@@ -111,6 +126,10 @@ class TubeVariantWindow:
                 request=prepare_request(spec=dict(dimensions,hole_pattern=hp))
             else:
                 if not self.receipt.get():raise ValueError('请先选择本入口生成的模型绑定记录')
+                hp=(self.baseline or {}).get('hole_pattern')
+                if hp and not values['count']:raise ValueError('请填写目标孔数；当前改型不支持删除孔阵列')
+                if hp and self.policy.get()=='固定孔距' and not values['pitch_mm']:
+                    raise ValueError('请填写目标孔距，不能留空沿用旧值')
                 if values['count']:dimensions['hole_count']=int(values['count'])
                 if self.policy.get()=='固定孔距' and values['pitch_mm']:dimensions['hole_pitch_mm']=float(values['pitch_mm'])
                 request=prepare_request(receipt_path=self.receipt.get(),changes=dimensions)

@@ -126,5 +126,53 @@ class TubeWorkflowTests(unittest.TestCase):
         window.values['length_mm'].set('700');self.assertIsNone(window.request);self.assertFalse(window.confirmed.get())
         window.close()
 
+    def form(self):
+        import tkinter as tk
+        from ui.tube_variant import TubeVariantWindow
+        try:root=tk.Tk()
+        except tk.TclError:self.skipTest('Tk display unavailable')
+        root.withdraw();self.addCleanup(root.destroy)
+        window=TubeVariantWindow(root,lambda job:True,sw_exe=str(self.exe))
+        window.window.withdraw()
+        return window
+
+    def load_form(self,window,path):
+        with patch('tkinter.filedialog.askopenfilename',return_value=str(path)):
+            window.choose_receipt()
+
+    def test_switching_modes_restores_locked_baseline_hole_fields(self):
+        path,_,_=self.receipt();window=self.form();self.load_form(window,path)
+        window.mode.set('新建方管');window.values['diameter_mm'].set('20');window.face.set('side')
+        window.mode.set('修改已有参数化方管');window.preview()
+        self.assertIsNotNone(window.request)
+        self.assertEqual(float(window.values['diameter_mm'].get()),12)
+        self.assertEqual(window.face.get(),'top')
+
+    def test_cleared_modify_hole_count_cannot_silently_keep_old_count(self):
+        path,_,_=self.receipt();window=self.form();self.load_form(window,path)
+        window.values['count'].set('');window.preview()
+        self.assertIsNone(window.request)
+        self.assertIn('孔数',window.status.get())
+
+    def test_failed_receipt_load_clears_old_review_and_binding(self):
+        path,_,_=self.receipt();window=self.form();self.load_form(window,path)
+        window.preview();window.confirmed.set(True)
+        broken=self.root/'broken.json';broken.write_text('{}',encoding='utf-8')
+        self.load_form(window,broken)
+        self.assertIsNone(window.request);self.assertFalse(window.confirmed.get())
+        self.assertEqual(window.receipt.get(),'');self.assertIsNone(window.baseline)
+
+    def test_cleared_fixed_pitch_requires_value(self):
+        self.spec['hole_pattern']['policy']='fixed_pitch'
+        path,_,_=self.receipt();window=self.form();self.load_form(window,path)
+        window.values['pitch_mm'].set('');window.preview()
+        self.assertIsNone(window.request);self.assertIn('孔距',window.status.get())
+
+    def test_parameter_edit_removes_stale_preview_text(self):
+        path,_,_=self.receipt();window=self.form();self.load_form(window,path);window.preview()
+        self.assertIn('目标',window.summary.get())
+        window.values['length_mm'].set('780')
+        self.assertIn('重新预览',window.summary.get())
+
 
 if __name__=='__main__':unittest.main()
