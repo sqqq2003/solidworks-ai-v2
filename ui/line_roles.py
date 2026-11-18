@@ -21,6 +21,7 @@ class LineRoleWindow:
         self.analysis=None;self.snapshot=None;self.roles={};self.saved_path=None;self.saved_sha=None;self.saved_confirmed=False
         self.busy=False;self.closed=False;self.version=0;self.events=queue.Queue()
         self.context_window=None
+        self.frame_window=None
         self.zoom=1.0;self.pan=(0.0,0.0);self.drag_anchor=None;self.hole_indices=();self.selected_profile=None
         self.window=tk.Toplevel(parent);self.window.title('逐线用途核对');self.window.geometry('980x720');self.window.minsize(850,650)
         self.window.protocol('WM_DELETE_WINDOW',self.close);self.window.bind('<Destroy>',self._destroyed,add='+')
@@ -41,6 +42,7 @@ class LineRoleWindow:
         toolbar=ttk.Frame(controls);toolbar.grid(row=3,column=0,columnspan=3,sticky='ew',pady=(6,0))
         ttk.Button(toolbar,text='适应窗口',command=self.fit_view).pack(side='left')
         self.next_button=ttk.Button(toolbar,text='下一条待核对',command=self.next_unreviewed);self.next_button.pack(side='left',padx=6)
+        ttk.Button(toolbar,text='对照生成后的下料图',command=self.open_frame_review).pack(side='right')
         ttk.Label(toolbar,textvariable=self.progress).pack(side='left',padx=6)
         legend=ttk.Frame(controls);legend.grid(row=4,column=0,columnspan=3,sticky='w',pady=4)
         for label,color in [('外轮廓','#344454'),('候选孔','#b66a00'),*[(LABELS[key],value) for key,value in COLORS.items()]]:
@@ -86,6 +88,14 @@ class LineRoleWindow:
         if event.widget is self.window:
             for label in (self.status_label,self.detail_label):label.configure(wraplength=max(600,event.width-30))
 
+    def open_frame_review(self):
+        from ui.sheet_direction_review import SheetFrameReviewWindow
+        previous=self.frame_window
+        if previous is not None and previous.window.winfo_exists():
+            previous.window.deiconify();previous.window.lift();return previous
+        self.frame_window=SheetFrameReviewWindow(self.window,source=self.source.get(),profile=self.profile.get())
+        return self.frame_window
+
     def choose_source(self):
         from tkinter import filedialog
         path=filedialog.askopenfilename(parent=self.window,filetypes=[('DXF工作副本','*.dxf')])
@@ -93,6 +103,9 @@ class LineRoleWindow:
 
     def invalidate(self,*_):
         self.close_context()
+        if self.frame_window is not None:
+            self.frame_window.close()
+            self.frame_window=None
         self.version+=1;self.analysis=None;self.snapshot=None;self.roles={};self.saved_path=None;self.saved_confirmed=False
         self.saved_sha=None;self.hole_indices=();self.selected_profile=None;self.zoom=1.0;self.pan=(0.0,0.0);self.drag_anchor=None
         self.progress.set('尚未读取图纸');self.detail.set('输入已变化，请重新读取；旧选择与尺寸不再有效。')
@@ -364,6 +377,7 @@ class LineRoleWindow:
     def close(self,destroy=True):
         if self.closed:return
         self.close_context()
+        if self.frame_window is not None:self.frame_window.close()
         self.closed=True;self.version+=1
         try:self.window.after_cancel(self._poll_id)
         except (self.tk.TclError,AttributeError):pass
