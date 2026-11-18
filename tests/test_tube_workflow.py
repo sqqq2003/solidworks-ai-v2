@@ -174,5 +174,54 @@ class TubeWorkflowTests(unittest.TestCase):
         window.values['length_mm'].set('780')
         self.assertIn('重新预览',window.summary.get())
 
+    def test_cad_tube_conversion_and_form_handoff_preserve_review_gate(self):
+        from ui.tube_variant import cad_tube_to_parametric_spec,discover_cad_tube_parametric_spec
+        from square_tube_part import SquareTubeHole,SquareTubeSpec
+        import ezdxf
+        # 1) Uniform 3-hole linear pattern converts cleanly
+        cad_spec=SquareTubeSpec(
+            outer_width_mm=50.0,outer_height_mm=50.0,wall_thickness_mm=3.0,length_mm=600.0,
+            miter_start_deg=45.0,miter_end_deg=45.0,
+            holes=(
+                SquareTubeHole(shape='circle',x_mm=100.0,offset_mm=0.0,diameter_mm=12.0,face='top',through_both_walls=True),
+                SquareTubeHole(shape='circle',x_mm=300.0,offset_mm=0.0,diameter_mm=12.0,face='top',through_both_walls=True),
+                SquareTubeHole(shape='circle',x_mm=500.0,offset_mm=0.0,diameter_mm=12.0,face='top',through_both_walls=True),
+            ),
+        )
+        converted=cad_tube_to_parametric_spec(cad_spec)
+        self.assertEqual(converted['hole_pattern']['count'],3)
+        self.assertAlmostEqual(converted['hole_pattern']['pitch_mm'],200.0)
+        window=self.form()
+        window.load_cad_spec(cad_spec,source_label='sample.dxf (方管01)')
+        self.assertEqual(window.mode.get(),'新建方管')
+        self.assertIsNotNone(window.request)
+        self.assertFalse(window.confirmed.get())
+        self.assertIn('sample.dxf',window.receipt.get())
+
+        # 2) Irregular/single/slot holes or summary-only hole_count are explicitly refused
+        single_hole=SquareTubeSpec(50.0,50.0,3.0,600.0,holes=(cad_spec.holes[0],))
+        with self.assertRaisesRegex(ValueError,'单孔'):
+            cad_tube_to_parametric_spec(single_hole)
+        uneven=SquareTubeSpec(50.0,50.0,3.0,600.0,holes=(
+            cad_spec.holes[0],
+            SquareTubeHole(shape='circle',x_mm=260.0,offset_mm=0.0,diameter_mm=12.0,face='top',through_both_walls=True),
+            cad_spec.holes[2],
+        ))
+        with self.assertRaisesRegex(ValueError,'孔距不均匀'):
+            cad_tube_to_parametric_spec(uneven)
+        with self.assertRaisesRegex(ValueError,'缺少孔位明细'):
+            cad_tube_to_parametric_spec({'outer_width_mm':50,'outer_height_mm':50,'wall_thickness_mm':3,'length_mm':600,'hole_count':3})
+
+        # 3) DXF discovery handoff for no-hole cutlist tube
+        dxf_path=self.root/'cad_tube.dxf'
+        doc=ezdxf.new();msp=doc.modelspace()
+        msp.add_text('方管 50x50x3 L=600 两端斜切45°',dxfattribs={'height':10})
+        msp.add_lwpolyline([(0,0),(600,0),(550,50),(50,50)],close=True)
+        doc.saveas(dxf_path)
+        dxf_spec,label=discover_cad_tube_parametric_spec(dxf_path,variant=0)
+        self.assertIsNone(dxf_spec['hole_pattern'])
+        self.assertEqual(dxf_spec['length_mm'],600.0)
+        self.assertTrue(label)
+
 
 if __name__=='__main__':unittest.main()

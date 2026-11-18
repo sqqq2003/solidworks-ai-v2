@@ -1,5 +1,7 @@
 """Parametric tube form: preview first, then submit to the serial workbench queue."""
+from dataclasses import asdict, is_dataclass
 from datetime import datetime
+import math
 from pathlib import Path
 import uuid
 
@@ -8,6 +10,84 @@ FIELDS=(('outer_width_mm','截面宽 mm'),('outer_height_mm','截面高 mm'),
         ('miter_start_deg','始端斜切 °'),('miter_end_deg','末端斜切 °'),
         ('count','孔数（无孔留空）'),('pitch_mm','孔距 mm'),
         ('diameter_mm','孔径 mm'),('seed_x_mm','首孔距始端 mm'),('offset_mm','孔横向偏移 mm'))
+
+
+def cad_tube_to_parametric_spec(candidate):
+    """Convert a discovered SquareTubeSpec (or plan dict) into a parametric tube spec dict.
+
+    Only no-hole tubes or uniform axial linear circle-hole arrays (>=2 holes on the same
+    face/offset/diameter/wall-penetration) are converted. Single-hole, non-uniform pitch,
+    or slot/multi-row tubes are explicitly refused rather than silently dropping holes.
+    """
+    raw=asdict(candidate) if is_dataclass(candidate) else (dict(candidate) if isinstance(candidate,dict) else None)
+    if not isinstance(raw,dict):
+        raise ValueError('方管识别结果格式无效，无法转入参数化入口')
+    spec={
+        'outer_width_mm':float(raw['outer_width_mm']),
+        'outer_height_mm':float(raw['outer_height_mm']),
+        'wall_thickness_mm':float(raw['wall_thickness_mm']),
+        'length_mm':float(raw['length_mm']),
+        'miter_start_deg':float(raw.get('miter_start_deg',0.0) or 0.0),
+        'miter_end_deg':float(raw.get('miter_end_deg',0.0) or 0.0),
+    }
+    if isinstance(raw.get('hole_pattern'),dict):
+        hp=dict(raw['hole_pattern'])
+        spec['hole_pattern']=hp
+    else:
+        holes=list(raw.get('holes') or ())
+        if not holes and int(raw.get('hole_count',0) or 0)>0:
+            raise ValueError('当前仅含孔数量摘要而缺少孔位明细，请从 DXF 图纸或计划结果带入')
+        if not holes:
+            spec['hole_pattern']=None
+        else:
+            if len(holes)<2:
+                raise ValueError('单孔方管不属于线性孔阵列，不能自动转入孔阵列参数化入口')
+            norm_holes=[asdict(h) if is_dataclass(h) else dict(h) for h in holes]
+            if any(h.get('shape','circle')!='circle' for h in norm_holes):
+                raise ValueError('含槽孔或异形孔的方管不能转入圆孔线性阵列参数化入口')
+            h0=norm_holes[0]
+            face=str(h0.get('face','top'))
+            both=bool(h0.get('through_both_walls',True))
+            dia=float(h0['diameter_mm'])
+            off=float(h0.get('offset_mm',0.0) or 0.0)
+            for h in norm_holes[1:]:
+                if (str(h.get('face','top'))!=face or bool(h.get('through_both_walls',True)) is not both
+                        or not math.isclose(float(h['diameter_mm']),dia,abs_tol=1e-3)
+                        or not math.isclose(float(h.get('offset_mm',0.0) or 0.0),off,abs_tol=1e-3)):
+                    raise ValueError('孔面、孔径、偏移或贯穿壁数不一致，不能合并为单一线性孔阵列')
+            xs=sorted(float(h['x_mm']) for h in norm_holes)
+            pitch=(xs[-1]-xs[0])/(len(xs)-1)
+            if pitch<=0 or any(not math.isclose(x,xs[0]+i*pitch,abs_tol=0.05) for i,x in enumerate(xs)):
+                raise ValueError('孔距不均匀，不能自动合并为等距线性孔阵列')
+            spec['hole_pattern']={
+                'seed_x_mm':round(xs[0],6),
+                'diameter_mm':round(dia,6),
+                'count':len(xs),
+                'pitch_mm':round(pitch,6),
+                'offset_mm':round(off,6),
+                'face':face,
+                'through_both_walls':both,
+                'policy':'preserve_end_margins',
+            }
+    from tube_workflow import parse_spec
+    parse_spec(spec)
+    return spec
+
+
+def discover_cad_tube_parametric_spec(source_path,variant=0):
+    """Read-only DXF square tube discovery converted to a parametric tube spec."""
+    path=Path(source_path).expanduser().resolve(strict=True)
+    if path.suffix.casefold()!='.dxf':
+        raise ValueError('请先将图纸转换为 DXF，再从 DXF 识别带入方管参数')
+    from cad_analyzer import analyze_dxf
+    from square_tube_part import discover_square_tubes
+    specs=discover_square_tubes(analyze_dxf(path))
+    if not specs:
+        raise ValueError('图纸中未识别到方管候选规格')
+    idx=int(variant or 0)
+    if not 0<=idx<len(specs):
+        raise ValueError(f'方管规格索引超出范围（0..{len(specs)-1}）：{idx}')
+    return cad_tube_to_parametric_spec(specs[idx]),specs[idx].label
 
 
 class TubeVariantWindow:
@@ -25,6 +105,7 @@ class TubeVariantWindow:
         row=ttk.Frame(body);row.pack(fill='x')
         ttk.Combobox(row,textvariable=self.mode,values=['新建方管','修改已有参数化方管'],state='readonly',width=24).pack(side='left')
         ttk.Button(row,text='选择模型绑定记录',command=self.choose_receipt).pack(side='left',padx=8)
+        ttk.Button(row,text='从DXF识别带入',command=self.choose_cad_dxf).pack(side='left')
         ttk.Label(body,textvariable=self.receipt,wraplength=800).pack(anchor='w',pady=4)
         self.values={key:tk.StringVar(value='0' if key in ('miter_start_deg','miter_end_deg','offset_mm') else '') for key,_ in FIELDS}
         grid=ttk.Frame(body);grid.pack(fill='x',pady=8);self.entries={}
@@ -108,6 +189,38 @@ class TubeVariantWindow:
                 self.face.set(hp['face']);self.both.set(hp['through_both_walls'])
                 self.policy.set('保持两端孔心边距' if hp['policy']=='preserve_end_margins' else '固定孔距')
             self.mode.set('修改已有参数化方管');self.status.set('已读取基线，填写目标尺寸后预览。')
+        except Exception as exc:self.error(exc)
+
+    def load_cad_spec(self,candidate,*,source_label=''):
+        self.invalidate();self.receipt.set('');self.baseline=None
+        spec=cad_tube_to_parametric_spec(candidate)
+        self.mode.set('新建方管')
+        for key in ('outer_width_mm','outer_height_mm','wall_thickness_mm','length_mm','miter_start_deg','miter_end_deg'):
+            self.values[key].set(f"{spec[key]:g}")
+        hp=spec.get('hole_pattern')
+        if hp:
+            for key in ('count','pitch_mm','diameter_mm','seed_x_mm','offset_mm'):
+                self.values[key].set(f"{hp[key]:g}" if isinstance(hp[key],float) else str(hp[key]))
+            self.face.set(hp['face']);self.both.set(bool(hp['through_both_walls']))
+            self.policy.set('固定孔距' if hp.get('policy')=='fixed_pitch' else '保持两端孔心边距')
+        else:
+            for key in ('count','pitch_mm','diameter_mm','seed_x_mm'):
+                self.values[key].set('')
+            self.values['offset_mm'].set('0')
+        if source_label:
+            self.receipt.set('已从图纸识别带入：'+str(source_label))
+        self.preview()
+        self.confirmed.set(False);self.buttons()
+        self.status.set('已从图纸识别带入方管参数，请核对预览后勾选确认。')
+        return spec
+
+    def choose_cad_dxf(self):
+        from tkinter import filedialog
+        path=filedialog.askopenfilename(parent=self.window,title='选择方管 DXF 图纸',filetypes=[('DXF 图纸','*.dxf')])
+        if not path:return
+        try:
+            spec,label=discover_cad_tube_parametric_spec(path,variant=0)
+            self.load_cad_spec(spec,source_label=f"{Path(path).name} ({label})")
         except Exception as exc:self.error(exc)
 
     def preview(self):

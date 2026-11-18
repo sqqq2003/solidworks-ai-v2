@@ -21,7 +21,7 @@ CATALOG = (
     ('sheet_metal', '钣金零件生成', 'SolidWorks COM', ('src/sheet_metal_pipeline.py', 'src/solidworks_generator.py')),
     ('roller', '滚筒零件生成', 'SolidWorks COM', ('src/roller_spec.py', 'src/solidworks_generator.py')),
     ('turned', '车削零件生成', 'SolidWorks COM', ('src/turned_generate.py', 'src/solidworks_generator.py')),
-    ('square_tube', '方管零件生成', 'SolidWorks COM', ('src/square_tube_part.py', 'src/square_tube_parametric.py', 'src/sw_tool_cli.py')),
+    ('square_tube', '方管零件生成', 'SolidWorks COM', ('src/square_tube_part.py', 'src/square_tube_parametric.py', 'src/tube_workflow.py', 'ui/tube_variant.py', 'work/tube_parametric.py', 'src/sw_tool_cli.py')),
     ('assembly', '整机参数改型与配合', 'SolidWorks COM', ('src/a01_next/production.py', 'src/a01_next/native_production.py', 'src/native_assembly_acceptance.py')),
     ('geometry_change', '尺寸与几何变化记录', 'SolidWorks COM / 离线比较',
      ('src/geometry_evidence.py', 'src/native_geometry_snapshot.py', 'src/a01_next/native_production.py', 'src/part_verification.py')),

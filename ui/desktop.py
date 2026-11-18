@@ -1184,16 +1184,24 @@ class Workbench:
                     if row.get('status')=='failed' and source and Path(source).suffix.casefold()=='.dxf':
                         overview_source=source;break
                 next_task=None
+                tube_handoff=None
                 if analysis_only and len(rows)==1 and self.running_jobs:
                     job=self.running_jobs[0];source=job.get('source','');kind=job.get('kind')
                     if source and kind in {'sheet','roller','turned','tube'}:
                         next_task=(kind,source)
                         if Path(source).suffix.casefold()=='.dxf':overview_source=source
+                        if kind=='tube':
+                            tube_handoff={'source':source,'variant':job.get('variant',0)}
+                elif len(rows)==1 and rows[0].get('kind')=='tube' and rows[0].get('status')=='planned':
+                    plan_ev=next((ev for ev in rows[0].get('events',[]) if isinstance(ev,dict) and ev.get('event')=='plan'),None)
+                    src=(self.running_jobs[0].get('source','') if self.running_jobs else '')
+                    if plan_ev and isinstance(plan_ev.get('plan'),dict):
+                        tube_handoff={'source':src,'plan_spec':plan_ev['plan']}
                 self.running_jobs=[]
-                output_dir=rows[0].get('output_dir') if len(rows)==1 and ((rows[0].get('kind')=='plate_variant' and rows[0].get('cad_verified') is True) or rows[0].get('sheet_delivery_verified') is True or rows[0].get('part_delivery_verified') is True or rows[0].get('batch_delivery_verified') is True) else None
+                output_dir=rows[0].get('output_dir') if len(rows)==1 and ((rows[0].get('kind') in {'plate_variant','tube_parametric'} and rows[0].get('cad_verified') is True) or rows[0].get('sheet_delivery_verified') is True or rows[0].get('part_delivery_verified') is True or rows[0].get('batch_delivery_verified') is True) else None
                 model_path=(rows[0].get('artifact') or {}).get('path') if len(rows)==1 else None
                 result_entries=discover_result_entries(rows[0],report_path=path) if len(rows)==1 else None
-                self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir,model_path=model_path,result_entries=result_entries)
+                self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir,model_path=model_path,result_entries=result_entries,tube_handoff=tube_handoff)
                 if path:self.report_text+='报告位置：'+path+'\n'
                 self._update_log();self._sync_buttons()
         except queue.Empty:pass
@@ -1272,7 +1280,7 @@ class Workbench:
         self.quick_task(kind);self.values['source'].set(source);self.action.set('生成计划')
         self.status.set('请填写本次建模参数 · 尚未生成模型')
 
-    def add_message(self,title,body,*,request=None,overview_source=None,next_task=None,output_dir=None,model_path=None,result_entries=None):
+    def add_message(self,title,body,*,request=None,overview_source=None,next_task=None,output_dir=None,model_path=None,result_entries=None,tube_handoff=None):
         self.welcome.pack_forget()
         mine=title=='你'
         background=ACCENT_SOFT if mine else SURFACE
@@ -1311,6 +1319,8 @@ class Workbench:
                 btn.configure(padx=11,pady=5,font=(self.family,9),state='normal' if target_file else 'disabled')
                 btn.pack(side='left',padx=(0,6))
         if next_task:self.button(card,'填写建模参数',lambda:self.prepare_model_settings(*next_task),primary=True).pack(anchor='w',pady=(8,0))
+        if isinstance(tube_handoff,dict):
+            self.button(card,'转入方管参数化',lambda h=dict(tube_handoff):self.handoff_tube_to_parametric(**h)).pack(anchor='w',pady=(8,0))
         self.root.update_idletasks();self.feed_canvas.yview_moveto(1)
         if body=='正在思考，请稍候…':
             self._ai_pending_label=body_label
@@ -1773,13 +1783,33 @@ class Workbench:
         from parametric_modeling_ui import open_parametric_modeling
         return open_parametric_modeling(self.root,self.add_message,on_plate_variant=self.open_plate_variant,on_tube_variant=self.open_tube_variant)
 
-    def open_tube_variant(self):
+    def open_tube_variant(self,cad_spec=None,source_label=''):
         from ui.tube_variant import TubeVariantWindow
         previous=getattr(self,'tube_variant_window',None)
         if previous is not None and not previous.closed:
-            previous.window.deiconify();previous.window.lift();return previous
+            previous.window.deiconify();previous.window.lift()
+            if cad_spec is not None:
+                previous.load_cad_spec(cad_spec,source_label=source_label)
+            return previous
         self.tube_variant_window=TubeVariantWindow(self.root,self._queue_tube_variant,sw_exe=self.values['sw_exe'].get())
+        if cad_spec is not None:
+            self.tube_variant_window.load_cad_spec(cad_spec,source_label=source_label)
         return self.tube_variant_window
+
+    def handoff_tube_to_parametric(self,source='',variant=0,plan_spec=None):
+        from tkinter import messagebox
+        from ui.tube_variant import cad_tube_to_parametric_spec,discover_cad_tube_parametric_spec
+        try:
+            if isinstance(plan_spec,dict):
+                spec=cad_tube_to_parametric_spec(plan_spec)
+                label=f"{Path(source).name if source else '方管计划'} ({plan_spec.get('label','候选')})"
+            else:
+                spec,part_label=discover_cad_tube_parametric_spec(source,variant=variant)
+                label=f"{Path(source).name} ({part_label})"
+            return self.open_tube_variant(cad_spec=spec,source_label=label)
+        except Exception as exc:
+            messagebox.showerror('无法转入方管参数化',str(exc),parent=self.root)
+            return None
 
     def _queue_tube_variant(self,job):
         if self.state['busy']:
