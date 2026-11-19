@@ -689,6 +689,10 @@ class Workbench:
             command=self.open_parametric_modeling if key=='parametric' else lambda k=key:self.switch_mode(k)
             button=self.button(nav,title,command,dark=True);button.configure(anchor='w',pady=7,padx=15)
             button.pack(fill='x',padx=15,pady=1);self.nav_buttons[key]=button
+        resize_button=self.button(nav,'原件改型',self.open_existing_part_resize,dark=True)
+        resize_button.configure(anchor='w',pady=7,padx=15)
+        resize_button.pack(fill='x',padx=15,pady=1)
+        self.nav_buttons['existing_part_resize']=resize_button
         self.label(nav,'检查与输出',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(17,7))
         for title,command in (('DXF 图纸概览',self.open_dxf_overview),('钣金批量预检',self.open_sheet_batch_review),
                               ('尺寸试改预检',self.native_review),('三视图 / BOM',self.open_drawing)):
@@ -1823,6 +1827,17 @@ class Workbench:
         if cutting:
             win.cutting.set(str(cutting))
         return win
+
+    def open_existing_part_resize(self):
+        from ui.existing_part_resize import open_existing_part_resize
+        previous=getattr(self,'existing_part_resize_window',None)
+        if previous is not None and previous.winfo_exists():
+            previous.deiconify()
+            previous.lift()
+            return previous
+        self.existing_part_resize_window=open_existing_part_resize(
+            self.root,self.values['sw_exe'].get(),self.journal)
+        return self.existing_part_resize_window
 
     def open_tube_variant(self,cad_spec=None,source_label=''):
         from ui.tube_variant import TubeVariantWindow

@@ -861,7 +861,7 @@ class AttachedBinding(OwnedBinding):
         }
 
 
-def bind_attached(lifetime, discover, read_pid, list_titles, *, timeout=30, pump=None):
+def bind_attached(lifetime, discover, read_pid, list_titles, *, timeout=30, pump=None, require_empty=False):
     """Bind one existing PID. Must run on the task STA. Does not start SLDWORKS."""
     lease = current_lease()
     if lease is None or not on_task_sta():
@@ -893,7 +893,12 @@ def bind_attached(lifetime, discover, read_pid, list_titles, *, timeout=30, pump
     binding = AttachedBinding(lifetime, app, read_pid, list_titles)
     binding.rediscover = discover
     try:
-        closed, notes = _clear_until_quiet(app, list_titles, pump=pump)
+        if require_empty:
+            if list_titles(app):
+                raise SessionOwnershipError('请先保存并关闭 SolidWorks 中已打开的文档，再执行原件改型')
+            closed, notes = [], []
+        else:
+            closed, notes = _clear_until_quiet(app, list_titles, pump=pump)
     except SessionOwnershipError:
         raise
     except Exception as exc:
@@ -945,11 +950,12 @@ def _finish_attached(lease, binding, lifetime, *, body_failed):
 
 
 @contextmanager
-def attached_solidworks(executable, *, timeout=30):
+def attached_solidworks(executable, *, timeout=30, require_empty=False):
     """Reuse one running SLDWORKS whose image is ``executable``.
 
     CloseDoc documents already open (including a default 装配体1) before
     modeling writes, then CloseDoc only what this task creates afterwards.
+    When require_empty is set, refuse instead of clearing any open document.
     Does not start SLDWORKS, call ExitApp, or terminate the process.
     Zero matches and more than one match both refuse.
     """
@@ -982,7 +988,7 @@ def attached_solidworks(executable, *, timeout=30):
     try:
         binding = bind_attached(
             lifetime, _discover_attached, _read_pid, _list_open_document_titles,
-            timeout=timeout, pump=pythoncom.PumpWaitingMessages)
+            timeout=timeout, pump=pythoncom.PumpWaitingMessages, require_empty=require_empty)
     except Exception as exc:
         lease.writes_blocked = True
         lifetime.close()
