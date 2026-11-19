@@ -353,6 +353,66 @@ def validate_batch_drawing_items(items: list[dict[str, Any]]) -> list[dict[str, 
     return normalized
 
 
+def drawing_review_issues(entry, result, bom):
+    """A generated file may still be missing requested engineering evidence."""
+    from drawing_review import automatic_annotation_issues
+    issues = automatic_annotation_issues(entry, result)
+    if entry.get('populate_bom_descriptions_from_models') and (bom or {}).get('missing_descriptions'):
+        issues.append('source_bom_descriptions_missing')
+    if entry.get('title_block') or (entry.get('drawing_details') or {}).get('title_block'):
+        path = result.get('drawing_evidence')
+        try:
+            title_pdf = json.loads(Path(path).read_text(encoding='utf-8')).get('pdf_title_block', {})
+        except (OSError, TypeError, ValueError):
+            title_pdf = {}
+        if title_pdf.get('status') != 'verified':
+            issues.append('pdf_title_block_unverified')
+    return issues
+
+
+def bind_batch_outputs(items, output_root, source_hashes):
+    """Bind each drawing package to the exact configuration and files rendered."""
+    output_root = Path(output_root).resolve()
+    bound = []
+    for row in items:
+        if row['status'] not in {'passed', 'needs_review'}:
+            continue
+        source = str(Path(row['model_path']).resolve())
+        configuration = row.get('resolved_configuration')
+        issues = []
+        if not configuration or (row.get('requested_configuration') and
+                                 configuration != row['requested_configuration']):
+            issues.append('configuration_not_verified')
+        if not source_hashes.get(source):
+            issues.append('source_hash_missing')
+        if row['model_kind'] == 'assembly' and (row.get('bom') or {}).get('configuration') != configuration:
+            issues.append('bom_configuration_mismatch')
+        files = {}
+        for role, value, expected_hash in (
+            ('slddrw', row.get('slddrw'), row.get('slddrw_sha256')),
+            ('pdf', row.get('pdf'), row.get('pdf_sha256')),
+            ('bom_csv', (row.get('bom') or {}).get('bom_csv'), None),
+        ):
+            if not value and role == 'bom_csv' and row['model_kind'] == 'part':
+                continue
+            try:
+                path = Path(value).resolve(strict=True)
+                if not path.is_relative_to(output_root / row['id']) or not path.is_file():
+                    raise ValueError()
+                with path.open('rb') as stream:
+                    checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
+                if expected_hash and checksum != expected_hash:
+                    raise ValueError()
+                files[role] = {'path': str(path), 'sha256': checksum}
+            except (OSError, TypeError, ValueError):
+                issues.append('artifact_unverified:' + role)
+        bound.append({'id': row['id'], 'source': source, 'source_sha256': source_hashes.get(source),
+                      'configuration': configuration, 'artifacts': files, 'issues': issues,
+                      'status': 'needs_review' if issues else 'bound_for_review',
+                      'manufacturing_approved': False})
+    return bound
+
+
 def export_batch_drawings(
     items: list[dict[str, Any]],
     output_dir: str | Path,
@@ -402,7 +462,8 @@ def export_batch_drawings(
                 "completed": len(item_results),
                 "total": len(validated_items),
                 "passed_count": sum(1 for r in item_results if r["status"] == "passed"),
-                "failed_count": sum(1 for r in item_results if r["status"] != "passed"),
+                "failed_count": sum(1 for r in item_results if r["status"] == "failed"),
+                "review_count": sum(1 for r in item_results if r["status"] == "needs_review"),
                 "items": item_results,
             }
             tmp_p = out_root / "batch_drawing_progress.tmp"
@@ -555,8 +616,10 @@ def export_batch_drawings(
                         except Exception:
                             pass
 
+                    review_issues = drawing_review_issues(entry, res0, bom_summary)
                     record.update(
-                        status="passed",
+                        status="needs_review" if review_issues else "passed",
+                        review_issues=review_issues,
                         resolved_configuration=chosen_cfg,
                         model_kind="part" if model_kind == 1 else "assembly",
                         slddrw=res0["path"],
@@ -616,7 +679,8 @@ def export_batch_drawings(
         p for p, h in originals.items() if not Path(p).is_file() or hashlib.sha256(Path(p).read_bytes()).hexdigest() != h
     ]
     passed_count = sum(1 for r in run_data["items"] if r["status"] == "passed")
-    failed_count = sum(1 for r in run_data["items"] if r["status"] != "passed")
+    failed_count = sum(1 for r in run_data["items"] if r["status"] == "failed")
+    review_count = sum(1 for r in run_data["items"] if r["status"] == "needs_review")
     actual_drawings = [
         {
             "id": r["id"],
@@ -629,16 +693,23 @@ def export_batch_drawings(
             "bom_csv": (r.get("bom") or {}).get("bom_csv"),
         }
         for r in run_data["items"]
-        if r["status"] == "passed"
+        if r["status"] in {"passed", "needs_review"}
     ]
 
+    output_bindings = bind_batch_outputs(run_data['items'], out_root, originals)
+    binding_issues = any(row['issues'] for row in output_bindings)
     manifest = {
         "schema_version": 1,
-        "status": "passed" if failed_count == 0 and not mismatches else ("degraded" if passed_count > 0 and not mismatches else "failed"),
+        "status": (
+            "failed" if mismatches or not actual_drawings else
+            "degraded" if failed_count or review_count or binding_issues else "passed"
+        ),
         "total": len(run_data["items"]),
         "passed_count": passed_count,
         "failed_count": failed_count,
+        "review_count": review_count,
         "actual_drawings": actual_drawings,
+        "output_bindings": output_bindings,
         "items": run_data["items"],
         "source_hash_mismatches": mismatches,
         "process_audit": {"before": preflight_proc, "after": post_proc},

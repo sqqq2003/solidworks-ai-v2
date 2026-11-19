@@ -240,7 +240,40 @@ def _transform_point_m(pt_m, xform, math_util=None):
     return (float(pt_m[0]), float(pt_m[1]), float(pt_m[2]))
 
 
-def _collect_view_linear_edges(view, module, math_util):
+def _assembly_occurrence_transforms(model, module):
+    if model is None or int(read_member(model, 'GetType')) != 2:
+        return None
+    from solidworks_generator import _com_read
+    assembly = _as_iface(module, model, 'IAssemblyDoc')
+    transforms = {}
+    for raw in assembly.GetComponents(False) or ():
+        component = _as_iface(module, raw, 'IComponent2')
+        name = str(_com_read(component, 'Name2'))
+        transform = _com_read(component, 'Transform2')
+        if transform is not None:
+            transforms[name] = _as_iface(module, transform, 'IMathTransform')
+    return transforms
+
+
+def _occurrence_transform(component, module, transforms):
+    if component is None:
+        if transforms is not None:
+            raise ValueError('assembly occurrence is unavailable')
+        return None
+    if transforms is None:
+        return getattr(component, 'Transform2', None)
+    from solidworks_generator import _com_read
+    component = _as_iface(module, component, 'IComponent2')
+    name = str(_com_read(component, 'Name2'))
+    # Drawing-view components include the top-level assembly occurrence prefix.
+    path = name.split('/', 1)[-1]
+    candidates = [key for key in dict.fromkeys((name, path)) if key in transforms]
+    if len(candidates) == 1:
+        return transforms[candidates[0]]
+    raise ValueError('drawing occurrence has no unambiguous source-configuration transform: ' + name)
+
+
+def _collect_view_linear_edges(view, module, math_util, occurrence_transforms=None):
     """提取视图中带模型变换后的可见直线实体边，用于总体外形尺寸极值配对。"""
     v_xform = None
     try:
@@ -252,10 +285,10 @@ def _collect_view_linear_edges(view, module, math_util):
         comps = list(read_member(view, 'GetVisibleComponents') or ())
     except Exception:
         comps = []
-    targets = [(c, getattr(c, 'Transform2', None)) for c in comps] if comps else [(None, None)]
     linear_edges = []
-    for comp, c_xform in targets:
+    for comp in comps or (None,):
         try:
+            c_xform = _occurrence_transform(comp, module, occurrence_transforms)
             ents = view.GetVisibleEntities2(comp, 1) or ()
         except Exception:
             continue
@@ -275,7 +308,7 @@ def _collect_view_linear_edges(view, module, math_util):
                 linear_edges.append({'entity': ent, 's0': s0[:2], 's1': s1[:2]})
             except Exception:
                 continue
-    if not linear_edges and comps:
+    if not linear_edges and comps and occurrence_transforms is None:
         try:
             for ent in view.GetVisibleEntities2(None, 1) or ():
                 try:
@@ -296,10 +329,47 @@ def _collect_view_linear_edges(view, module, math_util):
     return linear_edges
 
 
+def _visible_vertex_extremes(view, module, math_util, axis, occurrence_transforms=None):
+    """Read real vertices from the drawing view when no parallel edge pair exists."""
+    try:
+        transform = read_member(view, 'ModelToViewTransform')
+    except Exception:
+        return None
+    if transform is None:
+        return None
+    try:
+        components = read_member(view, 'GetVisibleComponents') or (None,)
+    except Exception:
+        return None
+
+    candidates = []
+    for component in components:
+        try:
+            component_transform = _occurrence_transform(component, module, occurrence_transforms)
+            entities = view.GetVisibleEntities2(component, 2) or ()
+        except Exception:
+            continue
+        for entity in entities:
+            try:
+                vertex = _as_iface(module, entity, 'IVertex')
+                model_point = _transform_point_m(read_member(vertex, 'GetPoint'), component_transform, math_util)
+                projected = _transform_point_m(model_point, transform, math_util)
+                if math.isfinite(projected[axis]):
+                    candidates.append((projected[axis], entity))
+            except Exception:
+                continue
+    if len(candidates) < 2:
+        return None
+    low = min(candidates, key=lambda item: item[0])
+    high = max(candidates, key=lambda item: item[0])
+    return (low[1], high[1]), high[0] - low[0]
+
+
 def insert_overall_envelope_dimensions(driver, drawing, source_model, views, evidence):
     """为工程图三视图自动标注真实几何极值总体外形尺寸，不伪造覆盖数值。"""
     from .model_dimensions import display_dimension_value
     module = _optional_typelib(drawing, source_model, *views.values())
+    occurrence_transforms = _assembly_occurrence_transforms(source_model, module)
     math_util = None
     if hasattr(driver.app, 'GetMathUtility') and callable(getattr(driver.app, 'GetMathUtility')):
         try:
@@ -321,12 +391,13 @@ def insert_overall_envelope_dimensions(driver, drawing, source_model, views, evi
             continue
         view = views[view_id]
         if view_id not in cached_edges:
-            cached_edges[view_id] = _collect_view_linear_edges(view, module, math_util)
+            cached_edges[view_id] = _collect_view_linear_edges(view, module, math_util, occurrence_transforms)
         edges = cached_edges[view_id]
         bounds = [float(v) for v in read_member(view, 'GetOutline')]
         view_w = max(bounds[2] - bounds[0], 1e-6)
         view_h = max(bounds[3] - bounds[1], 1e-6)
         pair = None
+        vertex_span = None
         if kind == 'horizontal':
             vert_lines = [
                 e for e in edges
@@ -354,8 +425,18 @@ def insert_overall_envelope_dimensions(driver, drawing, source_model, views, evi
                     pos_x = bounds[2] + text_offset[0]
                     pos_y = (bounds[1] + bounds[3]) / 2.0
         if pair is None:
-            pending.append({'id': axis_id, 'view': view_id, 'reason': 'no_extreme_straight_edge_pair'})
-            continue
+            axis = 0 if kind == 'horizontal' else 1
+            extremes = _visible_vertex_extremes(view, module, math_util, axis, occurrence_transforms)
+            if extremes is None or extremes[1] < .65 * (view_w if axis == 0 else view_h):
+                pending.append({'id': axis_id, 'view': view_id, 'reason': 'no_reliable_visible_extremes'})
+                continue
+            pair, vertex_span = extremes
+            if axis == 0:
+                pos_x = (bounds[0] + bounds[2]) / 2
+                pos_y = bounds[3] + text_offset[1]
+            else:
+                pos_x = bounds[2] + text_offset[0]
+                pos_y = (bounds[1] + bounds[3]) / 2
         drawing.ClearSelection2(True)
         try:
             ok1 = bool(view.SelectEntity(pair[0], False))
@@ -373,7 +454,14 @@ def insert_overall_envelope_dimensions(driver, drawing, source_model, views, evi
             if actual.get('overridden') or not actual.get('uses_document_units') or actual.get('value_si', 0.0) <= 0:
                 pending.append({'id': axis_id, 'view': view_id, 'reason': 'invalid_display_dimension_state'})
                 continue
-            inserted.append((display, actual, {'id': axis_id, 'view': view_id, 'kind': kind, 'auto_overall_dimension': True}))
+            if vertex_span is not None:
+                scale = float(read_member(view, 'ScaleDecimal'))
+                if scale <= 0 or not math.isclose(actual['value_si'] * scale, vertex_span, abs_tol=.0001):
+                    pending.append({'id': axis_id, 'view': view_id, 'reason': 'vertex_dimension_projection_mismatch'})
+                    continue
+            inserted.append((display, actual, {'id': axis_id, 'view': view_id, 'kind': kind,
+                                               'auto_overall_dimension': True,
+                                               'reference_geometry': 'visible_vertices' if vertex_span is not None else 'parallel_edges'}))
         except Exception as exc:
             drawing.ClearSelection2(True)
             pending.append({'id': axis_id, 'view': view_id, 'reason': str(exc)})
@@ -584,7 +672,7 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
         for index,task in enumerate(plan['tasks']):
             required=['slddrw']
             if getattr(self,'requires_pdf_evidence',False):required.append('pdf')
-            if 'flat_DXF' in task.get('exports',[]):required.append('flat_dxf')
+            if 'flat_DXF' in task.get('exports',[]):required.extend(('flat_dxf','flat_bend_reference'))
             evidence=DrawingEvidence(folder/'evidence'/f'drawing-{index+1:04d}.json',task,
                 simulated_only=getattr(self,'simulated',False),
                 partial_model_test=getattr(self,'partial_model_test',False),required_artifacts=required,
@@ -599,7 +687,9 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
                                                                  folder,_evidence=evidence)
                 item=result['results'][0]
                 evidence.artifact('slddrw',item['path'])
-                if item.get('flat_dxf'):evidence.artifact('flat_dxf',item['flat_dxf'])
+                for role in ('flat_dxf', 'flat_bend_reference'):
+                    if item.get(role):
+                        evidence.artifact(role, item[role])
                 evidence.finish()
                 item.update(drawing_evidence=str(evidence.path),acceptance_state='reviewing',delivery_accepted=False)
                 results.append(item)
@@ -823,12 +913,26 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
                 if summary_key in _evidence.data:
                     receipt[summary_key]=_evidence.data[summary_key]
             if 'flat_DXF' in task['exports']:
-                part = self.open_document(model_path,assembly_receipt['documents'][task['node']]['configuration'])
-                dxf = folder/(Path(task['filename']).stem+'-flat.dxf')
-                if not part.ExportToDWG2(str(dxf),model_path,1,True,None,False,False,5,None) or not dxf.is_file():
-                    raise RuntimeError('flat manufacturing DXF export failed')
-                receipt['flat_dxf'] = str(dxf)
-                self.close_document(part)
+                import solidworks_generator as sw
+                from sheet_cad_delivery import export_sheet_dxf_pair
+
+                self.activate(source_model)
+                module = sw.ensure_solidworks_typelib()
+                part = sw._as_interface(module, source_model, 'IPartDoc')
+                bodies = part.GetBodies2(sw.SW_BODY_TYPE_SOLID, False) or ()
+                if len(bodies) != 1:
+                    raise RuntimeError('钣金多实体需逐实体绑定展开特征，再生成下料图')
+                stem = Path(task['filename']).stem
+                cutting = folder / (stem + '-flat.dxf')
+                reference = folder / (stem + '-bend-reference.dxf')
+                self.guard()
+                audit = export_sheet_dxf_pair(part, model_path, cutting, reference)
+                _evidence.data['flat_export'] = audit
+                cutting_issues = [issue for issue in audit['cutting_audit']['issues']
+                                  if issue != 'native_flat_size_not_supplied']
+                if cutting_issues:
+                    raise RuntimeError('钣金展开轮廓需要复核：' + ', '.join(cutting_issues))
+                receipt.update(flat_dxf=str(cutting), flat_bend_reference=str(reference), flat_export=audit)
             self.close_document(source_model)
             results.append({'task':task['id'],**receipt,'manufacturing_approved':False})
         return {'results':results,'native_status':'files_created_reopened','manufacturing_approved':False}

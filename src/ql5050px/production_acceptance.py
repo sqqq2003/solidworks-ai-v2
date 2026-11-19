@@ -32,7 +32,7 @@ def audit_production(directory):
     receipts+=checkpoint.get('drawings',{}).get('results',[])
     if not receipts:errors.append('missing_final_receipts')
     for item in receipts:
-        for key in ('path','flat_dxf'):
+        for key in ('path','flat_dxf','flat_bend_reference'):
             if item.get(key) and not checks.get(str(Path(item[key]).resolve()),False):errors.append('receipt_artifact_not_verified')
         if not item.get('path'):errors.append('receipt_missing_path')
     findings=checkpoint.get('mechanical_findings',{})

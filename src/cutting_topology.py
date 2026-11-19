@@ -102,6 +102,15 @@ def _point_in_polygon(pt, poly):
 
 def audit_cutting_topology(entities, unit_factor, *, join_mm=1e-5, max_primitives=40000):
     issues = set()
+    locations = []
+
+    def locate(issue, point):
+        issues.add(issue)
+        if len(locations) < 100:
+            row = {'issue': issue, 'xy_mm': [round(v, 6) for v in point]}
+            if row not in locations:
+                locations.append(row)
+
     keys = set()
     degrees = Counter()
     adj = defaultdict(set)
@@ -259,8 +268,9 @@ def audit_cutting_topology(entities, unit_factor, *, join_mm=1e-5, max_primitive
             if count > max_primitives:
                 break
 
-    if any(degree != 2 for degree in degrees.values()):
-        issues.add('open_or_branched_cutting_path')
+    for index, degree in sorted(degrees.items()):
+        if degree != 2:
+            locate('open_or_branched_cutting_path', to_mm(nodes[index]))
 
     # Pairwise overlap and self/ring intersection checks using sweep-and-prune on X.
     def shared_node_positions(u, v):
@@ -302,7 +312,7 @@ def audit_cutting_topology(entities, unit_factor, *, join_mm=1e-5, max_primitive
                 continue
             if shared_pts and any(math.dist(pt, sp) <= tangent_guard for sp in shared_pts):
                 continue
-            issues.add('self_or_ring_intersecting_cutting_path')
+            locate('self_or_ring_intersecting_cutting_path', pt)
             return
 
     def check_pair(u, v):
@@ -330,7 +340,7 @@ def audit_cutting_topology(entities, unit_factor, *, join_mm=1e-5, max_primitive
                 shared_pts = shared_node_positions(u, v)
                 if shared_pts and any(math.dist(pt, sp) <= tol_mm * 4 for sp in shared_pts):
                     return
-                issues.add('self_or_ring_intersecting_cutting_path')
+                locate('self_or_ring_intersecting_cutting_path', pt)
             return
 
         if ku == 'line' and kv in ('arc', 'circle'):
@@ -372,7 +382,7 @@ def audit_cutting_topology(entities, unit_factor, *, join_mm=1e-5, max_primitive
                 continue
             if shared_pts and any(math.dist(pt, sp) <= tangent_guard for sp in shared_pts):
                 continue
-            issues.add('self_or_ring_intersecting_cutting_path')
+            locate('self_or_ring_intersecting_cutting_path', pt)
             return
 
     if count <= max_primitives:
@@ -483,6 +493,7 @@ def audit_cutting_topology(entities, unit_factor, *, join_mm=1e-5, max_primitive
     return {
         'verified': not issues,
         'issues': sorted(issues),
+        'issue_locations': locations,
         'closed_loop_count': loops if not issues else None,
         'primitive_count': count,
         'endpoint_tolerance_mm': join_mm,

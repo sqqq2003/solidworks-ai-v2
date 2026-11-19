@@ -186,7 +186,10 @@ def check_export_holes(source, cutting, profile, *, scale=None, preserve_holes=F
         w, h = b[2] - b[0], b[3] - b[1]
     audit = audit_cutting_dxf(cutting, expected_size_mm=[w, h])
     if audit['issues']:
-        raise ValueError('下料切割路径未通过检查，不能定位坐标')
+        locations = audit['topology'].get('issue_locations', [])[:6]
+        points = '、'.join(f"({x:g}, {y:g})" for x,y in (item['xy_mm'] for item in locations))
+        details = '；问题位置（mm）' + points if points else ''
+        raise ValueError('下料切割路径未通过检查' + details)
     observed = analyze_cad_file(cutting)
     outer = [j for j in range(len(observed.profiles)) if outermost_containing_profile_index(observed.profiles, j) == j]
     if len(outer) != 1:

@@ -56,3 +56,19 @@ def audit_cutting_dxf(path,*,expected_size_mm=None,tolerance_mm=.05):
     return {'status':'review_required' if issues else 'pass_pending_engineering_review','units_code':doc.units,
             'entity_types':dict(counts),'size_mm':size_mm,'numeric_scale_verified':scale_verified,'topology':topology,
             'issues':issues,'cad_executed':False,'manufacturing_approved':False}
+
+
+def export_sheet_dxf_pair(part_doc, model_path, cutting, bend_reference):
+    """Export the cutting contour separately from the shop bend reference."""
+    paths = {'cutting': Path(cutting), 'bend_reference': Path(bend_reference)}
+    if len({path.resolve() for path in paths.values()}) != 2 or any(path.exists() for path in paths.values()):
+        raise FileExistsError('separate new paths are required for sheet exports')
+    result = {}
+    for purpose, path in paths.items():
+        result[purpose] = export_native_flat(
+            part_doc, model_path, path, purpose=purpose, alignment=None, empty_views=None)
+        if not path.is_file() or not path.stat().st_size:
+            raise RuntimeError(f'{purpose} DXF missing or empty')
+    result['cutting_audit'] = audit_cutting_dxf(paths['cutting'])
+    result['manufacturing_approved'] = False
+    return result

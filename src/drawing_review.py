@@ -25,7 +25,7 @@ def drawing_implementation_hashes():
         ('drawing_review.py','drawing_checkpoint.py','drawing_run.py','cad_run.py',
          'ql5050px/native_drawings.py','ql5050px/drawing_verification.py',
          'ql5050px/drawing_trial.py','ql5050px/drawing_details.py','ql5050px/auto_layout.py','ql5050px/model_dimensions.py','ql5050px/pdf_dimensions.py','part_verification.py',
-         'a01_next/native_production.py','sw_compat/com_access.py','sw_compat/annotation.py')}
+         'a01_next/native_production.py','sheet_cad_delivery.py','cutting_topology.py','sw_compat/com_access.py','sw_compat/annotation.py')}
 
 
 def atomic_json(path, value, *, exclusive=False):
@@ -57,6 +57,18 @@ def _read(path):
     return read_json(path)
 
 
+def automatic_annotation_issues(requested, data):
+    issues = []
+    if requested.get('auto_overall_dimensions'):
+        dimensions = data.get('overall_dimensions') or {}
+        required = {'overall_width', 'overall_height', 'overall_depth'}
+        if required != set(dimensions.get('inserted_ids', ())) or dimensions.get('pending'):
+            issues.append('overall_dimensions_incomplete')
+    if requested.get('auto_balloons') and (data.get('bom_balloon_sync') or {}).get('in_sync') is not True:
+        issues.append('bom_balloon_sync_unverified')
+    return issues
+
+
 class DrawingEvidence:
     def __init__(self, path, task, *, simulated_only=False, partial_model_test=False,
                  required_artifacts=('slddrw',), model_path=None):
@@ -77,6 +89,9 @@ class DrawingEvidence:
                      'member_not_found': False, 'member_not_found_events': [],
                      'delivery_accepted': False, 'manufacturing_approved': False}
         self.data['implementation_sha256']=drawing_implementation_hashes()
+        for option in ('auto_overall_dimensions', 'auto_balloons'):
+            if task.get(option):
+                self.data['requested'][option] = True
         if task.get('drawing_details'):
             self.data['requested']['drawing_details']=task['drawing_details']
         elif task.get('title_block'):
@@ -140,6 +155,8 @@ class DrawingEvidence:
         if 'pdf' in d['required_artifacts'] and title_fields_requested(d):
             d['pdf_title_block'] = check_pdf_title_block(d)
             d['complete'] = d['complete'] and d['pdf_title_block']['status'] == 'verified'
+        d['automatic_annotation_issues'] = automatic_annotation_issues(d['requested'], d)
+        d['complete'] = d['complete'] and not d['automatic_annotation_issues']
         d['technical_status'] = 'saved_reopened' if d['complete'] else 'incomplete_evidence'
         d['state'] = 'reviewing' if d['complete'] else 'generating'
         d['delivery_accepted'] = False
@@ -168,6 +185,7 @@ def _verified_evidence(path):
             not data.get('layout_readback') or data.get('annotation_reopen_verified') is not True or
             len(data.get('annotations', [])) != requested.get('annotation_count') or data.get('events_truncated')):
         issues.append('native_readback_incomplete')
+    issues.extend(automatic_annotation_issues(requested, data))
     artifacts = data.get('artifacts', {})
     if not data.get('required_artifacts') or any(role not in artifacts for role in data['required_artifacts']): issues.append('required_artifacts_missing')
     if 'pdf' in data.get('required_artifacts',[]) and data.get('pdf_validation',{}).get('parsed') is not True:issues.append('pdf_parse_unverified')

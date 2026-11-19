@@ -412,11 +412,25 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
         if resume_stage in (None, 'S0', 'S1', 'S2'):
             # S3: flat-pattern export.
             port.export_flat(part, flat)
+            flat_audit = None
             if not port.simulated:
-                import ezdxf
-                drawing = ezdxf.readfile(flat)
-                if not list(drawing.modelspace()):
-                    raise RuntimeError('flat DXF contains no geometry')
+                from sheet_cad_delivery import audit_cutting_dxf
+
+                states = evidence.get('geometry_states') or {}
+                bounds = states.get('flat_bounds') or ()
+                expected_size = None
+                if states.get('status') == 'measured' and len(bounds) == 6:
+                    spans = sorted(bounds[i+3]-bounds[i] for i in range(3))
+                    # Compare axes only when the normal dimension identifies
+                    # the model-aligned flat plane from its actual thickness.
+                    thickness = plan['parameters']['thickness_mm']
+                    if math.isclose(spans[0], thickness, rel_tol=0, abs_tol=.02):
+                        expected_size = spans[1:]
+                flat_audit = audit_cutting_dxf(flat, expected_size_mm=expected_size)
+                blockers = [issue for issue in flat_audit['issues'] if issue != 'native_flat_size_not_supplied']
+                if blockers:
+                    locations = flat_audit['topology']['issue_locations'][:6]
+                    raise RuntimeError(f'下料 DXF 待复核：{", ".join(blockers)}；问题坐标 {locations}')
             for product in (part, flat):
                 if not product.is_file() or product.stat().st_size == 0:
                     raise RuntimeError('missing or empty product: ' + product.name)
@@ -424,13 +438,14 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
                              code_sha256=plan['code_sha256'],
                              products=[{'name': p.name, 'sha256': file_hash(p)}
                                        for p in (part, flat)],
-                             evidence={'export': 'flat_exported'})
+                             evidence={'export': 'flat_exported', 'cutting_audit': flat_audit})
             checkpoints = read_checkpoints(ckpt_dir)
         run_lock.heartbeat()
         result = {'status': 'simulated_pass' if port.simulated else 'native_features_verified',
                   'plan_id': plan_id, 'simulated_only': port.simulated,
                   'sw_live_verified': not port.simulated, 'mechanical_acceptance': 'unverified',
                   'generation': generated, 'reopen': evidence,
+                  'cutting_audit': checkpoints['S3']['evidence'].get('cutting_audit'),
                   'artifact_sha256': {p.name: file_hash(p) for p in (part, flat)}}
         (stage/'result.json').write_text(json.dumps(result, indent=2, default=str, allow_nan=False)+'\n')
         _rename_with_lock_wait(stage, destination)

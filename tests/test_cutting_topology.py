@@ -22,9 +22,33 @@ class CuttingTopologyTests(unittest.TestCase):
         r=self.audit();self.assertFalse(r['issues']);self.assertEqual(r['topology']['closed_loop_count'],3)
         self.assertFalse(r['topology']['hole_geometry_verified']);self.assertFalse(r['manufacturing_approved'])
 
+    def test_flat_export_pair_keeps_bend_lines_out_of_cutting_file(self):
+        from types import SimpleNamespace
+        from sheet_cad_delivery import export_sheet_dxf_pair
+
+        self.rect()
+        calls = []
+
+        def export(path, source, action, single, alignment, flip_x, flip_y, mask, views):
+            calls.append(mask)
+            self.doc.saveas(path)
+            return True
+
+        reference = self.path.with_name('reference.dxf')
+        result = export_sheet_dxf_pair(SimpleNamespace(ExportToDWG2=export), 'part.SLDPRT',
+                                       self.path, reference)
+        self.assertEqual(calls, [1, 5])
+        self.assertTrue(result['cutting_audit']['topology']['verified'])
+        self.assertTrue(reference.is_file())
+        with self.assertRaises(FileExistsError):
+            export_sheet_dxf_pair(SimpleNamespace(ExportToDWG2=export), 'part.SLDPRT',
+                                  self.path, self.path)
+
     def test_gap_rejected_despite_matching_bounds(self):
         for p,q in [((0,0),(80,0)),((80,0),(80,40)),((80,40),(0,40)),((0,40),(0,.0001))]:self.m.add_line(p,q)
         r=self.audit();self.assertTrue(r['numeric_scale_verified']);self.assertIn('open_or_branched_cutting_path',r['issues'])
+        self.assertEqual({tuple(row['xy_mm']) for row in r['topology']['issue_locations']},
+                         {(0, 0), (0, .0001)})
 
     def test_stray_marking_line_and_branch_rejected(self):
         self.rect();self.m.add_line((40,0),(40,40))

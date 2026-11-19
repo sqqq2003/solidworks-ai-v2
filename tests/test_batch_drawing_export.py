@@ -44,6 +44,42 @@ class BatchDrawingExportOfflineTests(unittest.TestCase):
             content = csv_path.read_text(encoding="utf-8-sig")
             self.assertIn("'=SUM(1,2)", content)
 
+    def test_generated_drawing_with_missing_dimensions_stays_in_review(self):
+        from batch_drawing_export import drawing_review_issues
+        request = {'auto_overall_dimensions': True, 'auto_balloons': True,
+                   'populate_bom_descriptions_from_models': True}
+        result = {'overall_dimensions': {'inserted_ids': ['overall_depth']},
+                  'bom_balloon_sync': {'in_sync': True}}
+        self.assertEqual(drawing_review_issues(request, result, {'missing_descriptions': [{}]}),
+                         ['overall_dimensions_incomplete', 'source_bom_descriptions_missing'])
+
+    def test_delivery_binding_checks_configuration_and_artifact_hashes(self):
+        import hashlib
+        from batch_drawing_export import bind_batch_outputs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            folder = root / 'a'
+            folder.mkdir()
+            source = root / 'assembly.SLDASM'
+            proof = {'id': 'a', 'status': 'passed', 'model_path': str(source),
+                     'resolved_configuration': 'Default', 'requested_configuration': 'Default',
+                     'model_kind': 'assembly', 'bom': {'configuration': 'Different'}}
+            for name in ('slddrw', 'pdf', 'bom_csv'):
+                path = folder / name
+                path.write_bytes(b'artifact')
+                if name == 'bom_csv':
+                    proof['bom'][name] = str(path)
+                else:
+                    proof[name] = str(path)
+                    proof[name + '_sha256'] = hashlib.sha256(b'artifact').hexdigest()
+            bindings = bind_batch_outputs([proof], root, {str(source): 'digest'})
+            self.assertEqual(bindings[0]['issues'], ['bom_configuration_mismatch'])
+            proof['bom']['configuration'] = 'Default'
+            (folder / 'pdf').write_bytes(b'changed')
+            bindings = bind_batch_outputs([proof], root, {str(source): 'digest'})
+            self.assertEqual(bindings[0]['issues'], ['artifact_unverified:pdf'])
+
     def test_validate_batch_items_rejects_duplicates_and_bad_scales(self):
         valid = validate_batch_drawing_items(
             [

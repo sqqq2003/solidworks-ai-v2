@@ -437,6 +437,16 @@ class R07DrawingAndBomOfflineTests(unittest.TestCase):
             self.assertTrue(title_block_verified(ev.data))
             self.assertEqual(inspected["issues"], [])
 
+    def test_drawing_component_resolves_its_source_occurrence_transform(self):
+        from ql5050px.native_drawings import _occurrence_transform
+        from types import SimpleNamespace
+
+        component = SimpleNamespace(Name2='Assembly-1/Frame-2/Tube-1', Transform2=None)
+        transform = object()
+        self.assertIs(_occurrence_transform(component, None, {'Frame-2/Tube-1': transform}), transform)
+        with self.assertRaisesRegex(ValueError, 'source-configuration transform'):
+            _occurrence_transform(component, None, {'Frame-1/Tube-1': transform})
+
     def test_4_overall_dimensions_insertion_and_bom_balloon_sync_offline(self):
         # 构造 front (0.86m x 0.12m) 与 top (0.86m x 1.10m) 可见直线边 + 1:10 变换
         scale = 0.1
