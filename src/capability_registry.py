@@ -31,6 +31,7 @@ CATALOG = (
     ('drawing_bom_sync', '图纸 BOM 同步检查', '离线比对', ('src/drawing_bom_sync.py',)),
     ('feature_modify_verify', '特征级修改与核验', 'SolidWorks COM / 离线核验', ('src/feature_modify.py', 'src/feature_verify.py')),
     ('mate_builder_repair', '装配配合创建与修复', 'SolidWorks COM / 离线诊断', ('src/mate_repair.py', 'src/mate_builder.py')),
+    ('resize_workbench_ui', '改型闭环桌面工作台', 'Tk / 离线预检', ('ui/resize_workbench.py',)),
 )
 
 

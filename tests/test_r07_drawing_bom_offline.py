@@ -630,6 +630,89 @@ class R07DrawingAndBomOfflineTests(unittest.TestCase):
         self.assertEqual(bad_res["inserted_count"], 0)
         self.assertTrue(any(p["reason"] == "invalid_display_dimension_state" for p in bad_res["pending"]))
 
+    def test_7_overall_height_frozen_bounds_right_fallback_and_custom_prop_tuples(self):
+        # 1. 模拟插入 overall_width 后 front.GetOutline 被撑高到 0.08m（原几何高度仅 0.012m，低于 0.4*0.08=0.032m）
+        #    因插入前已冻结 initial_bounds 且使用 geom_span，overall_height 仍必须成功标出 3/3
+        scale = 0.1
+        v_xform = SimpleNamespace(ArrayData=[scale, 0, 0, 0, scale, 0, 0, 0, scale, 0.35, 0.30, 0, 1.0, 0, 0, 0])
+        top_xform = SimpleNamespace(ArrayData=[scale, 0, 0, 0, scale, 0, 0, 0, scale, 0.35, 0.16, 0, 1.0, 0, 0, 0])
+        front_edges = [
+            _FakeEdge((-0.43, 0.0, 0.0), (-0.43, 0.12, 0.0)),
+            _FakeEdge((0.43, 0.0, 0.0), (0.43, 0.12, 0.0)),
+            _FakeEdge((-0.43, 0.0, 0.0), (0.43, 0.0, 0.0)),
+            _FakeEdge((-0.43, 0.12, 0.0), (0.43, 0.12, 0.0)),
+        ]
+        top_edges = [
+            _FakeEdge((-0.43, 0.0, 0.0), (0.43, 0.0, 0.0)),
+            _FakeEdge((-0.43, 1.10, 0.0), (0.43, 1.10, 0.0)),
+        ]
+        v_front = _FakeView("工程图视图1", [0.307, 0.294, 0.393, 0.312], edges=front_edges, model_to_view=v_xform)
+        v_top = _FakeView("工程图视图2", [0.307, 0.105, 0.393, 0.215], edges=top_edges, model_to_view=top_xform)
+        v_right = _FakeView("工程图视图3", [0.160, 0.294, 0.270, 0.312], edges=[], model_to_view=v_xform)
+        sheet_view = _FakeView("图纸1", [0, 0, 0.594, 0.420])
+        views = {"front": v_front, "top": v_top, "right": v_right}
+
+        class _BloatingDrawing(_FakeDrawing):
+            def AddHorizontalDimension2(self, x, y, z):
+                # 模拟 SolidWorks 标出水平总宽后，视图 GetOutline 上边被注释撑高
+                v_front._bounds = [0.307, 0.294, 0.393, 0.380]
+                return super().AddHorizontalDimension2(x, y, z)
+
+        driver = SimpleNamespace(app=SimpleNamespace())
+        ev_bloated = {"annotations": [], "requested": {"annotation_count": 0}}
+        res_bloated = insert_overall_envelope_dimensions(
+            driver, _BloatingDrawing(sheet_view, views), None, views, ev_bloated
+        )
+        self.assertEqual(res_bloated["inserted_count"], 3)
+        self.assertEqual(res_bloated["inserted_ids"], ["overall_width", "overall_height", "overall_depth"])
+
+        # 2. 当 front 缺失水平边和顶点时，overall_height 必须自动回退到 right 视图标出
+        front_vert_only = [
+            _FakeEdge((-0.43, 0.0, 0.0), (-0.43, 0.12, 0.0)),
+            _FakeEdge((0.43, 0.0, 0.0), (0.43, 0.12, 0.0)),
+        ]
+        right_horiz = [
+            _FakeEdge((0.0, 0.0, 0.0), (1.10, 0.0, 0.0)),
+            _FakeEdge((0.0, 0.12, 0.0), (1.10, 0.12, 0.0)),
+        ]
+        v_f2 = _FakeView("工程图视图1", [0.307, 0.294, 0.393, 0.312], edges=front_vert_only, model_to_view=v_xform)
+        v_r2 = _FakeView("工程图视图3", [0.160, 0.294, 0.270, 0.312], edges=right_horiz, model_to_view=v_xform)
+        v_t2 = _FakeView("工程图视图2", [0.307, 0.105, 0.393, 0.215], edges=top_edges, model_to_view=top_xform)
+        views2 = {"front": v_f2, "top": v_t2, "right": v_r2}
+        ev_fb = {"annotations": [], "requested": {"annotation_count": 0}}
+        res_fb = insert_overall_envelope_dimensions(driver, _FakeDrawing(sheet_view, views2), None, views2, ev_fb)
+        self.assertEqual(res_fb["inserted_count"], 3)
+        self.assertEqual(res_fb["inserted_ids"], ["overall_width", "overall_height", "overall_depth"])
+        height_ann = next(a for a in ev_fb["annotations"] if a["requested"]["id"] == "overall_height")
+        self.assertEqual(height_ann["requested"]["view"], "right")
+
+        # 3. 验证 collect_component_descriptions 兼容 Get6 及多种 2/4/5 元组返回和富文本清洗
+        def _mk_comp(stem, mgr):
+            doc = SimpleNamespace(Extension=SimpleNamespace(CustomPropertyManager=lambda _c="": mgr))
+            return SimpleNamespace(
+                IsSuppressed=lambda: False,
+                GetModelDoc2=lambda: doc,
+                GetPathName=lambda: f"C:\\isolated\\{stem}.SLDPRT",
+                Name2=f"{stem}-1",
+                ReferencedConfiguration="默认",
+            )
+
+        mgr_get6 = SimpleNamespace(
+            Get6=lambda name, _use: (2, "$PRP:SW-Material", "<FONT size=3.5>SUS304</FONT>", True, False)
+            if name == "Material"
+            else (0, "", "", False, False)
+        )
+        mgr_get4 = SimpleNamespace(
+            Get4=lambda name, _use: ("raw-val", "Q235B 矩形管") if name == "说明" else (False, "")
+        )
+        asm = SimpleNamespace(
+            GetType=lambda: 2,
+            GetComponents=lambda _top: [_mk_comp("滚筒A", mgr_get6), _mk_comp("横梁B", mgr_get4)],
+        )
+        descs = collect_component_descriptions(asm)
+        self.assertEqual(descs["滚筒A"], "SUS304")
+        self.assertEqual(descs["横梁B"], "Q235B 矩形管")
+
 
 if __name__ == "__main__":
     unittest.main()

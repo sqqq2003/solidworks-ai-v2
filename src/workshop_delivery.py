@@ -67,8 +67,8 @@ def build_workshop_package(manifest, source_root, destination):
             raise ValueError(f'交付文件不在来源目录内或为空：{relative}')
         if source.suffix.casefold() not in ROLES[role]:
             raise ValueError(f'交付文件格式与用途不一致：{relative}')
-        sha256 = digest_file(source)
-        if sha256 != item.get('sha256'):
+        file_digest = digest_file(source)
+        if file_digest != item.get('sha256'):
             raise ValueError(f'交付文件已变化：{relative}')
         filename = source.name if source.suffix.casefold() in {'.sldprt', '.sldasm', '.slddrw'} else f'{role}-{source.name}'
         target_dir = Path(FOLDERS[category])

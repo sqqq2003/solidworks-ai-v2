@@ -682,28 +682,35 @@ class Workbench:
         self.new_task_button=self.button(nav,'＋  新建设计任务',self.new_task,primary=True)
         self.new_task_button.configure(pady=7)
         self.new_task_button.pack(fill='x',padx=16,pady=(0,12))
-        self.label(nav,'设计空间',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(0,7))
+        self.label(nav,'① 接单与预检',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(0,4))
+        for title,command in (('整单预检',self.open_order_preflight),('DXF 图纸概览',self.open_dxf_overview),('钣金批量预检',self.open_sheet_batch_review)):
+            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=5)
+            button.pack(fill='x',padx=15,pady=1)
+        self.label(nav,'② 建模与改型',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(10,4))
         for key,(title,_) in MODES.items():
             if key in {'roller','turned','tube'}:continue
             title={'sheet':'图纸转模型','ql5050px':'整机改型','parametric':'参数化建模'}.get(key,title)
             command=self.open_parametric_modeling if key=='parametric' else lambda k=key:self.switch_mode(k)
-            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',pady=7,padx=15)
+            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',pady=5,padx=15)
             button.pack(fill='x',padx=15,pady=1);self.nav_buttons[key]=button
         resize_button=self.button(nav,'原件改型',self.open_existing_part_resize,dark=True)
-        resize_button.configure(anchor='w',pady=7,padx=15)
+        resize_button.configure(anchor='w',pady=5,padx=15)
         resize_button.pack(fill='x',padx=15,pady=1)
         self.nav_buttons['existing_part_resize']=resize_button
-        self.label(nav,'检查与输出',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(17,7))
-        for title,command in (('整单预检',self.open_order_preflight),('DXF 图纸概览',self.open_dxf_overview),('钣金批量预检',self.open_sheet_batch_review),
-                              ('尺寸试改预检',self.native_review),('三视图 / BOM',self.open_drawing)):
-            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=6)
+        workbench_button=self.button(nav,'改型闭环核验',self.open_resize_workbench,dark=True)
+        workbench_button.configure(anchor='w',pady=5,padx=15)
+        workbench_button.pack(fill='x',padx=15,pady=1)
+        self.nav_buttons['resize_workbench']=workbench_button
+        self.label(nav,'③ 核验与交付',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(10,4))
+        for title,command in (('尺寸试改预检',self.native_review),('三视图 / BOM',self.open_drawing),
+                              ('任务队列',self.show_queue),('项目交付 / 验收',self.open_delivery)):
+            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=5)
             button.pack(fill='x',padx=15,pady=1)
-        tk.Frame(nav,bg=LINE,height=1).pack(fill='x',padx=25,pady=14)
-        for title,command in (('任务队列',self.show_queue),('项目交付 / 验收',self.open_delivery),
-                              ('AI 连接',self.configure_ai),('设置',self.show_environment),('运行记录',self.show_logs)):
-            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=6)
+        tk.Frame(nav,bg=LINE,height=1).pack(fill='x',padx=25,pady=8)
+        for title,command in (('AI 连接',self.configure_ai),('设置',self.show_environment),('运行记录',self.show_logs)):
+            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=5)
             button.pack(fill='x',padx=15,pady=1)
-        self.label(nav,'V2 · 本地工作副本',size=9,bg=NAV,color=INK3).pack(side='bottom',anchor='w',padx=25,pady=18)
+        self.label(nav,'V2 · 本地工作副本',size=9,bg=NAV,color=INK3).pack(side='bottom',anchor='w',padx=25,pady=10)
         # At 125% Windows scaling the fixed-height navigation used to push
         # settings/logs below the minimum window. Compact spacing is local to
         # the sidebar; the content workspace and stored window size stay intact.
@@ -1825,14 +1832,16 @@ class Workbench:
             on_assembly_binder=self.open_assembly_mapping_binder,
         )
 
-    def open_assembly_mapping_binder(self, assembly=""):
+    def open_assembly_mapping_binder(self, assembly="", *, sw_exe=None):
         from ui.assembly_mapping_binder import AssemblyMappingBinderWindow
         previous=getattr(self,'assembly_binder_window',None)
         if previous is not None and not previous.closed and (not assembly or previous.assembly_path.get() == assembly):
+            if sw_exe:
+                previous.sw_exe.set(sw_exe)
             previous.window.deiconify();previous.window.lift()
             return previous
-        self.assembly_binder_window=AssemblyMappingBinderWindow(self.root,sw_exe=self.values['sw_exe'].get(),
-                                                               assembly=assembly)
+        self.assembly_binder_window=AssemblyMappingBinderWindow(self.root,
+            sw_exe=sw_exe or self.values['sw_exe'].get(), assembly=assembly)
         return self.assembly_binder_window
 
     def open_sheet_frame_review(self,source='',cutting='',profile=1):
@@ -1986,6 +1995,15 @@ class Workbench:
             self.root, self.open_dxf_overview, self.journal,
             open_master=self.open_assembly_mapping_binder, sw_exe=self.values['sw_exe'].get())
         return self.order_preflight_window
+
+    def open_resize_workbench(self):
+        from ui.resize_workbench import open_resize_workbench
+        previous = getattr(self, 'resize_workbench_window', None)
+        if previous is not None and previous.winfo_exists():
+            previous.lift()
+            return previous
+        self.resize_workbench_window = open_resize_workbench(self.root, journal=self.journal)
+        return self.resize_workbench_window
 
     def open_sheet_batch_review(self):
         if self.state['busy']:return

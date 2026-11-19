@@ -67,27 +67,31 @@ def _read_table_cells(native_table, rows, cols):
     return cells
 
 
-def _read_custom_prop(ext, config_name, prop_name):
+def _read_custom_prop(ext, config_name, prop_name, module=None):
     try:
         mgr = ext.CustomPropertyManager(config_name)
     except Exception:
         return ''
     if mgr is None:
         return ''
-    for meth in ('Get5', 'Get4'):
+    mgr = _as_iface(module, mgr, 'ICustomPropertyManager')
+    for meth in ('Get6', 'Get5', 'Get4'):
         fn = getattr(mgr, meth, None)
         if fn is None:
             continue
         try:
             res = fn(prop_name, False)
-            if isinstance(res, tuple) and len(res) >= 3:
-                val = str(res[2] or res[1] or '').strip()
-            elif isinstance(res, tuple) and len(res) >= 2:
-                val = str(res[1] or '').strip()
+            if isinstance(res, tuple):
+                str_vals = [sanitize_bom_text(item) for item in res if isinstance(item, str)]
+                # 优先取 ResolvedValOut（第二个字符串），再回退 ValOut
+                candidates = [str_vals[1], str_vals[0]] if len(str_vals) >= 2 else str_vals
+            elif isinstance(res, str):
+                candidates = [sanitize_bom_text(res)]
             else:
-                val = ''
-            if val and val not in {'<未指定>', '-'}:
-                return val
+                candidates = []
+            for val in candidates:
+                if val and val not in {'<未指定>', '-'}:
+                    return val
         except Exception:
             continue
     return ''
@@ -101,12 +105,24 @@ def collect_component_descriptions(source_model, module=None):
     asm_target = _as_iface(module, source_model, 'IAssemblyDoc') if (module is not None and int(read_member(source_model, 'GetType')) == 2) else source_model
     get_comps = getattr(asm_target, 'GetComponents', None)
     if not callable(get_comps):
-        ext = getattr(source_model, 'Extension', None)
+        model_iface = _as_iface(module, source_model, 'IModelDoc2') if module is not None else source_model
+        ext = None
+        try:
+            ext = read_member(model_iface, 'Extension')
+        except Exception:
+            ext = getattr(model_iface, 'Extension', None)
         if ext is not None:
+            cfg = ''
+            try:
+                mgr = read_member(model_iface, 'ConfigurationManager')
+                acfg = read_member(mgr, 'ActiveConfiguration') if mgr is not None else None
+                cfg = str(read_member(acfg, 'Name') or '') if acfg is not None else ''
+            except Exception:
+                cfg = ''
             for prop in _DESCRIPTION_PROP_NAMES:
-                val = _read_custom_prop(ext, '', prop)
+                val = (_read_custom_prop(ext, cfg, prop, module=module) if cfg else '') or _read_custom_prop(ext, '', prop, module=module)
                 if val:
-                    path_str = str(read_member(source_model, 'GetPathName') or '')
+                    path_str = str(read_member(model_iface, 'GetPathName') or '')
                     if path_str:
                         descriptions[Path(path_str).stem] = val
                     break
@@ -120,6 +136,7 @@ def collect_component_descriptions(source_model, module=None):
             c_doc = read_member(comp, 'GetModelDoc2')
             if c_doc is None:
                 continue
+            c_doc = _as_iface(module, c_doc, 'IModelDoc2') if module is not None else c_doc
             c_path = str(read_member(comp, 'GetPathName') or '')
             stem = Path(c_path).stem if c_path else str(read_member(comp, 'Name2') or '').rsplit('-', 1)[0]
             if not stem or stem in descriptions:
@@ -129,12 +146,15 @@ def collect_component_descriptions(source_model, module=None):
                 cfg = str(read_member(comp, 'ReferencedConfiguration') or '')
             except Exception:
                 cfg = ''
-            ext = getattr(c_doc, 'Extension', None)
+            try:
+                ext = read_member(c_doc, 'Extension')
+            except Exception:
+                ext = getattr(c_doc, 'Extension', None)
             if ext is None:
                 continue
             parts = []
             for prop in _DESCRIPTION_PROP_NAMES:
-                val = (_read_custom_prop(ext, cfg, prop) if cfg else '') or _read_custom_prop(ext, '', prop)
+                val = (_read_custom_prop(ext, cfg, prop, module=module) if cfg else '') or _read_custom_prop(ext, '', prop, module=module)
                 if val and val not in parts:
                     parts.append(val)
                 if len(parts) >= 2:
@@ -358,11 +378,34 @@ def _visible_vertex_extremes(view, module, math_util, axis, occurrence_transform
                     candidates.append((projected[axis], entity))
             except Exception:
                 continue
+    if not candidates and components and occurrence_transforms is None:
+        try:
+            for entity in view.GetVisibleEntities2(None, 2) or ():
+                try:
+                    vertex = _as_iface(module, entity, 'IVertex')
+                    model_point = _transform_point_m(read_member(vertex, 'GetPoint'), None, math_util)
+                    projected = _transform_point_m(model_point, transform, math_util)
+                    if math.isfinite(projected[axis]):
+                        candidates.append((projected[axis], entity))
+                except Exception:
+                    continue
+        except Exception:
+            pass
     if len(candidates) < 2:
         return None
     low = min(candidates, key=lambda item: item[0])
     high = max(candidates, key=lambda item: item[0])
     return (low[1], high[1]), high[0] - low[0]
+
+
+def _edge_axis_span(edges, axis):
+    coords = []
+    for e in edges:
+        coords.append(e['s0'][axis])
+        coords.append(e['s1'][axis])
+    if len(coords) < 2:
+        return 0.0
+    return max(coords) - min(coords)
 
 
 def insert_overall_envelope_dimensions(driver, drawing, source_model, views, evidence):
@@ -377,94 +420,114 @@ def insert_overall_envelope_dimensions(driver, drawing, source_model, views, evi
         except Exception:
             math_util = None
 
+    # 在插入任何外形尺寸前先冻结所有视图原始包络，避免先标出 width 后撑大 GetOutline 导致后续 height 漏标
+    initial_bounds = {}
+    for vid, vobj in views.items():
+        try:
+            initial_bounds[vid] = [float(v) for v in read_member(vobj, 'GetOutline')]
+        except Exception:
+            pass
+
     plan_axes = [
-        ('overall_width', 'front', 'horizontal', (0.0, 0.014)),
-        ('overall_height', 'front', 'vertical', (0.014, 0.0)),
-        ('overall_depth', 'top', 'vertical', (0.014, 0.0)),
+        ('overall_width', ('front',), 'horizontal', (0.0, 0.014)),
+        ('overall_height', ('front', 'right'), 'vertical', (0.014, 0.0)),
+        ('overall_depth', ('top',), 'vertical', (0.014, 0.0)),
     ]
     inserted = []
     pending = []
     cached_edges = {}
-    for axis_id, view_id, kind, text_offset in plan_axes:
-        if view_id not in views:
-            pending.append({'id': axis_id, 'view': view_id, 'reason': 'view_missing'})
-            continue
-        view = views[view_id]
-        if view_id not in cached_edges:
-            cached_edges[view_id] = _collect_view_linear_edges(view, module, math_util, occurrence_transforms)
-        edges = cached_edges[view_id]
-        bounds = [float(v) for v in read_member(view, 'GetOutline')]
-        view_w = max(bounds[2] - bounds[0], 1e-6)
-        view_h = max(bounds[3] - bounds[1], 1e-6)
-        pair = None
-        vertex_span = None
-        if kind == 'horizontal':
-            vert_lines = [
-                e for e in edges
-                if abs(e['s0'][0] - e['s1'][0]) < 5e-4 and abs(e['s0'][1] - e['s1'][1]) > 2e-3
-            ]
-            if len(vert_lines) >= 2:
-                left = min(vert_lines, key=lambda e: (round((e['s0'][0] + e['s1'][0]) / 2.0, 4), -abs(e['s0'][1] - e['s1'][1])))
-                right = max(vert_lines, key=lambda e: (round((e['s0'][0] + e['s1'][0]) / 2.0, 4), abs(e['s0'][1] - e['s1'][1])))
-                span = abs((right['s0'][0] + right['s1'][0]) / 2.0 - (left['s0'][0] + left['s1'][0]) / 2.0)
-                if span >= 0.4 * view_w:
-                    pair = (left['entity'], right['entity'])
-                    pos_x = (bounds[0] + bounds[2]) / 2.0
-                    pos_y = bounds[3] + text_offset[1]
-        else:
-            horiz_lines = [
-                e for e in edges
-                if abs(e['s0'][1] - e['s1'][1]) < 5e-4 and abs(e['s0'][0] - e['s1'][0]) > 2e-3
-            ]
-            if len(horiz_lines) >= 2:
-                bottom = min(horiz_lines, key=lambda e: (round((e['s0'][1] + e['s1'][1]) / 2.0, 4), -abs(e['s0'][0] - e['s1'][0])))
-                top = max(horiz_lines, key=lambda e: (round((e['s0'][1] + e['s1'][1]) / 2.0, 4), abs(e['s0'][0] - e['s1'][0])))
-                span = abs((top['s0'][1] + top['s1'][1]) / 2.0 - (bottom['s0'][1] + bottom['s1'][1]) / 2.0)
-                if span >= 0.4 * view_h:
-                    pair = (bottom['entity'], top['entity'])
-                    pos_x = bounds[2] + text_offset[0]
-                    pos_y = (bounds[1] + bounds[3]) / 2.0
-        if pair is None:
-            axis = 0 if kind == 'horizontal' else 1
-            extremes = _visible_vertex_extremes(view, module, math_util, axis, occurrence_transforms)
-            if extremes is None or extremes[1] < .65 * (view_w if axis == 0 else view_h):
-                pending.append({'id': axis_id, 'view': view_id, 'reason': 'no_reliable_visible_extremes'})
+    for axis_id, candidate_views, kind, text_offset in plan_axes:
+        axis_inserted = False
+        failure_record = None
+        for view_id in candidate_views:
+            if view_id not in views:
+                if failure_record is None:
+                    failure_record = {'id': axis_id, 'view': view_id, 'reason': 'view_missing'}
                 continue
-            pair, vertex_span = extremes
-            if axis == 0:
-                pos_x = (bounds[0] + bounds[2]) / 2
-                pos_y = bounds[3] + text_offset[1]
+            view = views[view_id]
+            if view_id not in cached_edges:
+                cached_edges[view_id] = _collect_view_linear_edges(view, module, math_util, occurrence_transforms)
+            edges = cached_edges[view_id]
+            bounds = initial_bounds.get(view_id) or [float(v) for v in read_member(view, 'GetOutline')]
+            view_w = max(bounds[2] - bounds[0], 1e-6)
+            view_h = max(bounds[3] - bounds[1], 1e-6)
+            axis_idx = 0 if kind == 'horizontal' else 1
+            view_span = view_w if axis_idx == 0 else view_h
+            geom_span = _edge_axis_span(edges, axis_idx)
+            ref_span = min(view_span, geom_span) if geom_span > 2e-3 else view_span
+
+            pair = None
+            vertex_span = None
+            if kind == 'horizontal':
+                vert_lines = [
+                    e for e in edges
+                    if abs(e['s0'][0] - e['s1'][0]) < 5e-4 and abs(e['s0'][1] - e['s1'][1]) > 2e-3
+                ]
+                if len(vert_lines) >= 2:
+                    left = min(vert_lines, key=lambda e: (round((e['s0'][0] + e['s1'][0]) / 2.0, 4), -abs(e['s0'][1] - e['s1'][1])))
+                    right = max(vert_lines, key=lambda e: (round((e['s0'][0] + e['s1'][0]) / 2.0, 4), abs(e['s0'][1] - e['s1'][1])))
+                    span = abs((right['s0'][0] + right['s1'][0]) / 2.0 - (left['s0'][0] + left['s1'][0]) / 2.0)
+                    if span >= 0.4 * ref_span and span >= 2e-3:
+                        pair = (left['entity'], right['entity'])
+                        pos_x = (bounds[0] + bounds[2]) / 2.0
+                        pos_y = bounds[3] + text_offset[1]
             else:
-                pos_x = bounds[2] + text_offset[0]
-                pos_y = (bounds[1] + bounds[3]) / 2
-        drawing.ClearSelection2(True)
-        try:
-            ok1 = bool(view.SelectEntity(pair[0], False))
-            ok2 = bool(view.SelectEntity(pair[1], True))
-            if not (ok1 and ok2):
-                pending.append({'id': axis_id, 'view': view_id, 'reason': 'edge_selection_failed'})
-                continue
-            method = 'AddHorizontalDimension2' if kind == 'horizontal' else 'AddVerticalDimension2'
-            display = getattr(drawing, method)(pos_x, pos_y, 0)
-            drawing.ClearSelection2(True)
-            if display is None:
-                pending.append({'id': axis_id, 'view': view_id, 'reason': 'native_add_dimension_returned_none'})
-                continue
-            actual = display_dimension_value(display)
-            if actual.get('overridden') or not actual.get('uses_document_units') or actual.get('value_si', 0.0) <= 0:
-                pending.append({'id': axis_id, 'view': view_id, 'reason': 'invalid_display_dimension_state'})
-                continue
-            if vertex_span is not None:
-                scale = float(read_member(view, 'ScaleDecimal'))
-                if scale <= 0 or not math.isclose(actual['value_si'] * scale, vertex_span, abs_tol=.0001):
-                    pending.append({'id': axis_id, 'view': view_id, 'reason': 'vertex_dimension_projection_mismatch'})
+                horiz_lines = [
+                    e for e in edges
+                    if abs(e['s0'][1] - e['s1'][1]) < 5e-4 and abs(e['s0'][0] - e['s1'][0]) > 2e-3
+                ]
+                if len(horiz_lines) >= 2:
+                    bottom = min(horiz_lines, key=lambda e: (round((e['s0'][1] + e['s1'][1]) / 2.0, 4), -abs(e['s0'][0] - e['s1'][0])))
+                    top = max(horiz_lines, key=lambda e: (round((e['s0'][1] + e['s1'][1]) / 2.0, 4), abs(e['s0'][0] - e['s1'][0])))
+                    span = abs((top['s0'][1] + top['s1'][1]) / 2.0 - (bottom['s0'][1] + bottom['s1'][1]) / 2.0)
+                    if span >= 0.4 * ref_span and span >= 2e-3:
+                        pair = (bottom['entity'], top['entity'])
+                        pos_x = bounds[2] + text_offset[0]
+                        pos_y = (bounds[1] + bounds[3]) / 2.0
+            if pair is None:
+                extremes = _visible_vertex_extremes(view, module, math_util, axis_idx, occurrence_transforms)
+                if extremes is None or extremes[1] < 0.65 * ref_span or extremes[1] < 2e-3:
+                    failure_record = {'id': axis_id, 'view': view_id, 'reason': 'no_reliable_visible_extremes'}
                     continue
-            inserted.append((display, actual, {'id': axis_id, 'view': view_id, 'kind': kind,
-                                               'auto_overall_dimension': True,
-                                               'reference_geometry': 'visible_vertices' if vertex_span is not None else 'parallel_edges'}))
-        except Exception as exc:
+                pair, vertex_span = extremes
+                if axis_idx == 0:
+                    pos_x = (bounds[0] + bounds[2]) / 2
+                    pos_y = bounds[3] + text_offset[1]
+                else:
+                    pos_x = bounds[2] + text_offset[0]
+                    pos_y = (bounds[1] + bounds[3]) / 2
             drawing.ClearSelection2(True)
-            pending.append({'id': axis_id, 'view': view_id, 'reason': str(exc)})
+            try:
+                ok1 = bool(view.SelectEntity(pair[0], False))
+                ok2 = bool(view.SelectEntity(pair[1], True))
+                if not (ok1 and ok2):
+                    failure_record = {'id': axis_id, 'view': view_id, 'reason': 'edge_selection_failed'}
+                    continue
+                method = 'AddHorizontalDimension2' if kind == 'horizontal' else 'AddVerticalDimension2'
+                display = getattr(drawing, method)(pos_x, pos_y, 0)
+                drawing.ClearSelection2(True)
+                if display is None:
+                    failure_record = {'id': axis_id, 'view': view_id, 'reason': 'native_add_dimension_returned_none'}
+                    continue
+                actual = display_dimension_value(display)
+                if actual.get('overridden') or not actual.get('uses_document_units') or actual.get('value_si', 0.0) <= 0:
+                    failure_record = {'id': axis_id, 'view': view_id, 'reason': 'invalid_display_dimension_state'}
+                    continue
+                if vertex_span is not None:
+                    scale = float(read_member(view, 'ScaleDecimal'))
+                    if scale <= 0 or not math.isclose(actual['value_si'] * scale, vertex_span, abs_tol=.0001):
+                        failure_record = {'id': axis_id, 'view': view_id, 'reason': 'vertex_dimension_projection_mismatch'}
+                        continue
+                inserted.append((display, actual, {'id': axis_id, 'view': view_id, 'kind': kind,
+                                                   'auto_overall_dimension': True,
+                                                   'reference_geometry': 'visible_vertices' if vertex_span is not None else 'parallel_edges'}))
+                axis_inserted = True
+                break
+            except Exception as exc:
+                drawing.ClearSelection2(True)
+                failure_record = {'id': axis_id, 'view': view_id, 'reason': str(exc)}
+        if not axis_inserted and failure_record is not None:
+            pending.append(failure_record)
     recorded = []
     if inserted:
         read_member(drawing, 'EditRebuild3')
