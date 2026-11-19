@@ -24,6 +24,30 @@ class OrderPreflightTests(unittest.TestCase):
             self.assertFalse(r['native_references_verified'])
             self.assertEqual(dwg.read_bytes(), b'read only')
 
+    def test_saved_missing_path_can_point_to_standard_library_candidate(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, library = base / 'order', base / 'standard'
+            root.mkdir()
+            library.mkdir()
+            (root / '总装.SLDASM').write_bytes(b'assembly fixture')
+            candidate = library / '脚杯.SLDPRT'
+            candidate.write_bytes(b'library fixture')
+
+            def mock_audit(_root, rows):
+                rows[0]['reference_audit'] = {
+                    'status': 'missing_references_detected', 'dependency_count': 1,
+                    'missing_references': [{'name': '脚杯', 'path': str(base / 'old' / '脚杯.SLDPRT')}],
+                }
+
+            with patch('order_preflight._inspect_assembly_files', side_effect=mock_audit):
+                report = inspect_order(root, check_native=True, standard_directory=library)
+            audit = report['files'][0]['reference_audit']
+            self.assertEqual(audit['missing_references'][0]['standard_library_candidates'], [str(candidate.resolve())])
+            self.assertFalse(report['native_references_verified'])
+
     def test_converted_dxf_can_locate_unbound_weld_note(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

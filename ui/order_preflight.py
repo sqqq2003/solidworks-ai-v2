@@ -19,6 +19,7 @@ def open_order_preflight(parent, open_dxf, journal):
     body.rowconfigure(3, weight=1)
     order = tk.StringVar()
     converted = tk.StringVar()
+    standard_library = tk.StringVar()
     check_native = tk.BooleanVar(value=False)
     status = tk.StringVar(value='选择订单文件夹。若 DWG 已转换，可同时选择 DXF 副本所在文件夹。')
     report = None
@@ -68,6 +69,8 @@ def open_order_preflight(parent, open_dxf, journal):
                     detail.insert('end', f"{item['name']}　{item['path']}\n")
                     for candidate in item.get('same_name_candidates', []):
                         detail.insert('end', f'  同名候选：{candidate}\n')
+                    for candidate in item.get('standard_library_candidates', []):
+                        detail.insert('end', f'  标准件库候选：{candidate}\n')
             for note in row.get('notes', []):
                 detail.insert('end', f"{note['layout']} / 实体 {note['handle']} / {note['position_mm']}　{note['text']}\n")
         detail.configure(state='disabled')
@@ -75,7 +78,7 @@ def open_order_preflight(parent, open_dxf, journal):
     def scan():
         nonlocal report
         path, support = order.get().strip(), converted.get().strip()
-        check = check_native.get()
+        check, library = check_native.get(), standard_library.get()
         if not path:
             messagebox.showerror('请选择订单文件夹', '先选择需要预检的目录。', parent=window)
             return
@@ -88,7 +91,7 @@ def open_order_preflight(parent, open_dxf, journal):
 
         def worker():
             try:
-                queue.put((inspect_order(path, support, check_native=check), None))
+                queue.put((inspect_order(path, support, check_native=check, standard_directory=library), None))
             except Exception as error:
                 queue.put((None, error))
 
@@ -139,6 +142,13 @@ def open_order_preflight(parent, open_dxf, journal):
                         command=lambda: os.startfile(str(Path(current()['path']).parent)))
     folder.pack(side='left', padx=8)
     ttk.Checkbutton(actions, text='读取 SolidWorks 装配引用', variable=check_native).pack(side='left', padx=8)
+    def select_library():
+        select_folder(standard_library)
+        if standard_library.get():
+            check_native.set(True)
+            status.set('已选标准件库。开始预检后会列出同名候选。')
+
+    ttk.Button(actions, text='选择标准件库…', command=select_library).pack(side='left', padx=8)
     save = ttk.Button(actions, text='保存预检清单', state='disabled', command=save_report)
     save.pack(side='right')
     tree.bind('<<TreeviewSelect>>', sync)

@@ -7,7 +7,7 @@ FOLDERS = {'钣金': 'sheet', '车件': 'turned', '车削件': 'turned', '方管
            '焊件': 'weldment', '总装': 'assembly'}
 
 
-def inspect_order(directory, converted_directory=None, *, check_native=False):
+def inspect_order(directory, converted_directory=None, *, check_native=False, standard_directory=None):
     from dxf_overview import inspect_dxf
 
     root = Path(directory).expanduser().resolve(strict=True)
@@ -77,9 +77,22 @@ def inspect_order(directory, converted_directory=None, *, check_native=False):
         for row in files:
             if row['format'] in {'part', 'assembly'} and Path(row['path']).resolve().is_relative_to(root):
                 local_models.setdefault(Path(row['path']).name.casefold(), []).append(row['path'])
-        for row in assemblies:
-            for item in row.get('reference_audit', {}).get('missing_references', []):
-                item['same_name_candidates'] = local_models.get(Path(item['path']).name.casefold(), [])
+        missing = [item for row in assemblies
+                   for item in row.get('reference_audit', {}).get('missing_references', [])]
+        library_matches = {}
+        if standard_directory:
+            library = Path(standard_directory).expanduser().resolve(strict=True)
+            if not library.is_dir():
+                raise ValueError('请选择标准件库文件夹')
+            names = {Path(item['path']).name.casefold() for item in missing}
+            for file in sorted(library.rglob('*')):
+                name = file.name.casefold()
+                if name in names and file.is_file() and file.resolve().is_relative_to(library):
+                    library_matches.setdefault(name, []).append(str(file.resolve()))
+        for item in missing:
+            name = Path(item['path']).name.casefold()
+            item['same_name_candidates'] = local_models.get(name, [])
+            item['standard_library_candidates'] = library_matches.get(name, [])
 
     return {
         'schema_version': 1, 'order_folder': str(root),
