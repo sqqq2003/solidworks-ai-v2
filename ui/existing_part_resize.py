@@ -10,6 +10,8 @@ def open_existing_part_resize(parent, sw_exe, journal):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
     from existing_part_resize import call_resize_worker
+    from factory_part_templates import (list_part_templates, register_part_template,
+                                        require_current_template, templates_directory)
 
     window = tk.Toplevel(parent)
     window.title('原件改型')
@@ -26,7 +28,7 @@ def open_existing_part_resize(parent, sw_exe, journal):
     policy = tk.StringVar(value='保持两端局部位置')
     status = tk.StringVar(value='选择滚筒或打孔方管的 .SLDPRT 原件。请先在 SolidWorks 中保存并关闭其他文档。')
     messages = Queue()
-    state = {'preview': None, 'output': None, 'busy': False, 'delta': None}
+    state = {'preview': None, 'output': None, 'busy': False, 'delta': None, 'template': None}
     ttk.Label(body, text='SolidWorks 原件').grid(row=0, column=0, sticky='w', pady=6)
     ttk.Entry(body, textvariable=source, state='readonly').grid(row=0, column=1, sticky='ew', padx=8)
     ttk.Label(body, text='SolidWorks 程序').grid(row=1, column=0, sticky='w', pady=6)
@@ -46,6 +48,8 @@ def open_existing_part_resize(parent, sw_exe, journal):
         state['busy'] = busy
         browse.configure(state='disabled' if busy else 'normal')
         browse_exe.configure(state='disabled' if busy else 'normal')
+        load_template.configure(state='disabled' if busy else 'normal')
+        save_template.configure(state='disabled' if busy or state['preview'] is None else 'normal')
         preview_button.configure(state='disabled' if busy or not source.get() else 'normal')
         generate.configure(state='disabled' if busy or state['preview'] is None else 'normal')
         folder.configure(state='disabled' if busy or state['output'] is None else 'normal')
@@ -68,11 +72,64 @@ def open_existing_part_resize(parent, sw_exe, journal):
         selected = filedialog.askopenfilename(parent=window, filetypes=[('SolidWorks 零件', '*.sldprt')])
         if selected:
             source.set(selected)
-            state.update(preview=None, output=None)
+            state.update(preview=None, output=None, template=None)
             choices.configure(values=[])
             dimension.set('')
             status.set('点击预览，读取当前配置、实体总长及候选驱动尺寸。')
             set_busy(False)
+
+    def store_template():
+        from tkinter import simpledialog
+        preview = state['preview']
+        name = simpledialog.askstring('保存工厂模板', '模板名称', parent=window, initialvalue=Path(source.get()).stem)
+        if not name:
+            return
+        revision = simpledialog.askstring('保存工厂模板', '模板版次', parent=window, initialvalue='01')
+        if not revision:
+            return
+        try:
+            entry = register_part_template(templates_directory(), name=name, revision=revision,
+                                           preview=preview, dimension=dimension.get(), policy=policy.get())
+        except (OSError, ValueError) as error:
+            messagebox.showerror('模板保存失败', str(error), parent=window)
+            return
+        status.set(f"已保存模板 {entry['name']} · {entry['revision']}。")
+        journal.record('factory_part_template_saved', name=entry['name'], revision=entry['revision'])
+
+    def select_template():
+        rows = list_part_templates(templates_directory())
+        if not rows:
+            messagebox.showinfo('工厂模板', '读取一份原件并选择驱动尺寸后，即可保存模板。', parent=window)
+            return
+        picker = tk.Toplevel(window)
+        picker.title('选择工厂模板')
+        picker.transient(window)
+        picker.grab_set()
+        entries = tk.Listbox(picker, width=65, height=12, exportselection=False)
+        entries.pack(fill='both', expand=True, padx=12, pady=12)
+        for row in rows:
+            entries.insert('end', f"{row['name']} · {row['revision']}　{Path(row['source']).name}")
+
+        def apply():
+            if not entries.curselection():
+                return
+            template = rows[entries.curselection()[0]]
+            try:
+                path = require_current_template(template)
+            except (OSError, ValueError) as error:
+                messagebox.showerror('模板需复核', str(error), parent=picker)
+                return
+            source.set(str(path))
+            state.update(preview=None, output=None, template=template)
+            choices.configure(values=[])
+            dimension.set('')
+            policy.set(template['policy'])
+            status.set('已选择工厂模板。读取并预览，核对当前配置和驱动尺寸。')
+            set_busy(False)
+            picker.destroy()
+
+        ttk.Button(picker, text='使用模板', command=apply).pack(pady=(0, 10))
+        entries.bind('<Double-1>', lambda event: apply())
 
     def choose_executable():
         path = filedialog.askopenfilename(parent=window, filetypes=[('SolidWorks 程序', 'SLDWORKS.exe')])
@@ -107,6 +164,17 @@ def open_existing_part_resize(parent, sw_exe, journal):
                 names = tuple(result['candidates'])
                 choices.configure(values=names)
                 dimension.set(names[0] if len(names) == 1 else '')
+                template = state['template']
+                if template is not None:
+                    if (result['source_sha256'] != template['source_sha256']
+                            or result['configuration'] != template['configuration']
+                            or template['dimension'] not in names):
+                        state['preview'] = None
+                        dimension.set('')
+                        status.set('模板来源、配置或驱动尺寸与实机读回不一致。请重新选择原件。')
+                        set_busy(False)
+                        return
+                    dimension.set(template['dimension'])
                 length = result['span_mm'][result['axis']]
                 if state['delta'] is not None:
                     target.set(f"{length + state['delta']:g}")
@@ -166,6 +234,10 @@ def open_existing_part_resize(parent, sw_exe, journal):
     generate.grid(row=5, column=1, sticky='w', padx=8, pady=10)
     folder = ttk.Button(body, text='打开结果目录', command=lambda: os.startfile(state['output']))
     folder.grid(row=5, column=2)
+    load_template = ttk.Button(body, text='工厂模板库', command=select_template)
+    load_template.grid(row=7, column=0, sticky='w')
+    save_template = ttk.Button(body, text='保存为工厂模板', command=store_template)
+    save_template.grid(row=7, column=1, sticky='w', padx=8)
     window.protocol('WM_DELETE_WINDOW', lambda: None if state['busy'] else window.destroy())
     set_busy(False)
     return window
