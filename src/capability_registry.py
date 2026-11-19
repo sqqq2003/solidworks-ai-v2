@@ -29,6 +29,8 @@ CATALOG = (
     ('design_rules', '设计规则引擎', '离线约束求解', ('src/design_rules.py',)),
     ('impact_analysis', '改型影响分析', '离线依赖传播', ('src/impact_analysis.py',)),
     ('drawing_bom_sync', '图纸 BOM 同步检查', '离线比对', ('src/drawing_bom_sync.py',)),
+    ('feature_modify_verify', '特征级修改与核验', 'SolidWorks COM / 离线核验', ('src/feature_modify.py', 'src/feature_verify.py')),
+    ('mate_builder_repair', '装配配合创建与修复', 'SolidWorks COM / 离线诊断', ('src/mate_repair.py', 'src/mate_builder.py')),
 )
 
 
