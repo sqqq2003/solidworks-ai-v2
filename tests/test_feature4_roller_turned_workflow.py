@@ -239,6 +239,115 @@ class Feature4RollerTurnedWorkflowTests(unittest.TestCase):
         self.assertEqual(queued[0]["kind"], "roller_turned_parametric")
         self.assertEqual(queued[0]["rt_request"]["target_length_mm"], 850.0)
 
+    def test_paperspace_layout_dxf_loading_and_brep_fixed_interface_verification(self):
+        import ezdxf
+        import roller_turned_workflow as rt
+        from solidworks_generator import RollerSpec, compute_roller_layout
+
+        # 1. DXF with roller views placed in Paper Space layout SW_Model_1 (modelspace empty)
+        dxf_path = self.root / "paperspace_roller.dxf"
+        doc = ezdxf.new(units=ezdxf.units.MM)
+        psp = doc.layouts.new("SW_Model_1")
+        psp.add_lwpolyline([(0, -25), (700, -25), (700, 25), (0, 25)], close=True)
+        psp.add_text("201不锈钢动力滚筒-壁厚1.2mm-双排链轮4分14齿 Φ50×700", dxfattribs={"insert": (20, 40), "height": 8})
+        psp.add_text("Φ12轴外漏5mm,不含台阶", dxfattribs={"insert": (20, 60), "height": 8})
+        psp.add_text("X 52 支", dxfattribs={"insert": (20, 80), "height": 8})
+        psp.add_text("伸出13.5", dxfattribs={"insert": (20, 100), "height": 8})
+        doc.saveas(dxf_path)
+
+        info = rt.load_roller_from_dxf(dxf_path, 0)
+        self.assertEqual(info["baseline_length_mm"], 700.0)
+        self.assertEqual(info["baseline_metadata"]["layout_name"], "SW_Model_1")
+        self.assertEqual(info["baseline_metadata"]["drawing_quantity"], 52)
+
+        # 2. B-Rep verification cleanly separates geometry-verified interfaces vs parameter-record-only fields
+        base_spec = RollerSpec(
+            roller_type="动力滚筒",
+            overall_length_mm=700.0,
+            outer_diameter_mm=50.0,
+            wall_thickness_mm=1.2,
+            shaft_diameter_mm=12.0,
+            shaft_projection_mm=13.5,
+            sprocket_teeth=14,
+            chain_pitch_mm=12.7,
+            shaft_exposed_mm=5.0,
+            shaft_thread_designation="M8",
+        )
+        target_spec = RollerSpec(
+            roller_type="动力滚筒",
+            overall_length_mm=720.0,
+            outer_diameter_mm=50.0,
+            wall_thickness_mm=1.2,
+            shaft_diameter_mm=12.0,
+            shaft_projection_mm=13.5,
+            sprocket_teeth=14,
+            chain_pitch_mm=12.7,
+            shaft_exposed_mm=5.0,
+            shaft_thread_designation="M8",
+        )
+        layout = compute_roller_layout(target_spec)
+
+        def _cyl(diam, x0, x1):
+            r = diam / 2.0
+            return {
+                "kind": "cylinder",
+                "origin_mm": (0.0, 0.0, 0.0),
+                "axis": (1.0, 0.0, 0.0),
+                "radius_mm": r,
+                "box_mm": (x0, -r, -r, x1, r, r),
+            }
+
+        faces = [
+            _cyl(15.0, -360.0, -355.0),  # idle exposed journal (5.0 mm)
+            _cyl(18.0, -354.5, -349.5),  # idle step collar
+            _cyl(50.0, layout.tube_min_mm, layout.tube_max_mm),  # barrel OD (50.0)
+            _cyl(47.6, layout.tube_min_mm + 1.2, layout.tube_max_mm),  # inner cavity (wall 1.2)
+            _cyl(37.0, layout.hub_min_mm, layout.hub_min_mm + 14.0),  # hub OD (37.0)
+            _cyl(15.0, layout.body_max_mm, 360.0),  # drive shaft projection (13.5 mm)
+            _cyl(6.8, -360.0, -340.0),  # left M8 tap bore
+            _cyl(6.8, 340.0, 360.0),  # right M8 tap bore
+        ]
+        for row_s, row_e in layout.sprocket_rows_mm:
+            for _ in range(14):
+                faces.append(_cyl(layout.sprocket_outer_diameter_mm, row_s, row_e))
+        bounds = (-360.0, -33.25, -33.25, 360.0, 33.25, 33.25)
+
+        res = rt.analyze_roller_brep_faces(
+            faces,
+            bounds,
+            target_spec,
+            baseline_spec=base_spec,
+            order_quantity=52,
+            drawing_quantity=52,
+            drawing_note="201不锈钢动力滚筒",
+        )
+        self.assertTrue(res["all_geometry_interfaces_matched"], res["mismatches"])
+        by_field = {row["field"]: row for row in res["geometry_verified_interfaces"]}
+        self.assertAlmostEqual(by_field["overall_length_mm"]["measured"], 720.0)
+        self.assertAlmostEqual(by_field["barrel_length_mm"]["measured"], 693.0)
+        self.assertAlmostEqual(by_field["wall_thickness_mm"]["measured"], 1.2)
+        self.assertAlmostEqual(by_field["drive_end_shaft_projection_mm"]["measured"], 13.5)
+        self.assertAlmostEqual(by_field["idle_end_shaft_projection_mm"]["measured"], 13.5)
+        self.assertAlmostEqual(by_field["shaft_exposed_mm"]["measured"], 5.0)
+        self.assertAlmostEqual(by_field["modeled_journal_diameter_mm"]["measured"], 15.0)
+        self.assertAlmostEqual(by_field["end_bore_diameter_mm"]["measured"], 6.8)
+        self.assertEqual(by_field["sprocket_tooth_count_per_row"]["measured"], [14, 14])
+
+        rec_fields = {r["field"]: r for r in res["parameter_record_only_fields"]}
+        self.assertEqual(rec_fields["roller_type"]["value"], "动力滚筒")
+        self.assertEqual(rec_fields["shaft_thread_designation"]["value"], "M8")
+        self.assertFalse(rec_fields["production_approved"]["value"])
+        self.assertIn("dxf_callout_shaft_diameter_mm", rec_fields)
+
+        # Tampering with drive projection & journal diameter triggers mismatch detection
+        bad_faces = [f for f in faces if not (abs(f["radius_mm"] - 7.5) < 1e-6 and f["box_mm"][0] > 0)]
+        bad_faces.append(_cyl(15.0, 344.0, 360.0))  # 16.0 mm drive projection instead of 13.5 mm
+        bad_res = rt.analyze_roller_brep_faces(bad_faces, bounds, target_spec, baseline_spec=base_spec)
+        self.assertFalse(bad_res["all_geometry_interfaces_matched"])
+        mismatch_fields = {m["field"] for m in bad_res["mismatches"]}
+        self.assertIn("drive_end_shaft_projection_mm", mismatch_fields)
+        self.assertIn("barrel_length_mm", mismatch_fields)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -104,7 +104,7 @@ def _read_model_equations(model: Any, doc_name: str, cfg_name: str, sw: Any, mod
         if raw_eq is None:
             return equations
         eq_mgr = sw._as_interface(module, raw_eq, "IEquationMgr")
-        count = min(int(eq_mgr.GetCount()), 256)
+        count = min(int(eq_mgr.GetCount()), 512)
         for idx in range(count):
             raw_text = str(eq_mgr.Equation(idx) or "").strip()
             if not raw_text:
@@ -129,18 +129,64 @@ def _read_model_equations(model: Any, doc_name: str, cfg_name: str, sw: Any, mod
     return equations
 
 
+def _iter_features_with_subs(model: Any, sw: Any, module: Any, max_features: int = 1024) -> list[Any]:
+    roots = list(sw._features(model, module))
+    result: list[Any] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    def _feat_key(feat: Any) -> tuple[str, str] | None:
+        try:
+            name = str(sw._com_read(feat, "Name") or "")
+            kind = str(sw._com_read(feat, "GetTypeName2") or "")
+            return (kind, name) if name else None
+        except Exception:
+            return None
+
+    def _walk(feat: Any, depth: int = 0) -> None:
+        if feat is None or len(result) >= max_features or depth > 4:
+            return
+        key = _feat_key(feat)
+        if key is not None:
+            if key in seen_keys:
+                return
+            seen_keys.add(key)
+        result.append(feat)
+        if hasattr(feat, "GetFirstSubFeature"):
+            try:
+                sub = feat.GetFirstSubFeature()
+            except Exception:
+                sub = None
+            sub_steps = 0
+            while sub is not None and sub_steps < 128 and len(result) < max_features:
+                sub_steps += 1
+                sub_i = sw._as_interface(module, sub, "IFeature")
+                _walk(sub_i, depth + 1)
+                try:
+                    sub = sub_i.GetNextSubFeature() if hasattr(sub_i, "GetNextSubFeature") else None
+                except Exception:
+                    break
+
+    for root in roots:
+        if len(result) >= max_features:
+            break
+        _walk(root, 0)
+    return result
+
+
 def _read_model_dimensions(model: Any, doc_name: str, cfg_name: str, sw: Any, module: Any) -> list[dict[str, Any]]:
     dims: list[dict[str, Any]] = []
     seen: set[str] = set()
     try:
-        features = list(sw._features(model, module))[:256]
+        features = _iter_features_with_subs(model, sw, module, max_features=1024)
         for feat in features:
             disp = sw._com_read(feat, "GetFirstDisplayDimension")
             steps = 0
-            while disp is not None and steps < 64:
+            while disp is not None and steps < 128:
                 steps += 1
+                disp_arg = disp
                 try:
                     disp_i = sw._as_interface(module, disp, "IDisplayDimension")
+                    disp_arg = disp_i
                     dim_raw = disp_i.GetDimension2(0)
                     if dim_raw is not None:
                         dim_i = sw._as_interface(module, dim_raw, "IDimension")
@@ -170,10 +216,65 @@ def _read_model_dimensions(model: Any, doc_name: str, cfg_name: str, sw: Any, mo
                                 )
                 except Exception:
                     pass
-                disp = sw._com_read(feat, "GetNextDisplayDimension")
+                nxt = None
+                if hasattr(feat, "GetNextDisplayDimension"):
+                    try:
+                        nxt = feat.GetNextDisplayDimension(disp_arg)
+                    except TypeError:
+                        nxt = sw._com_read(feat, "GetNextDisplayDimension")
+                    except Exception:
+                        nxt = None
+                disp = nxt
     except Exception:
         pass
     return dims
+
+
+def _collect_dependency_files(app: Any, model: Any, asm_file: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    raw_tokens: Any = None
+    for getter in (
+        lambda: model.GetDependencies2(True, True, False) if hasattr(model, "GetDependencies2") else None,
+        lambda: app.GetDependencies2(str(asm_file), True, True, False) if hasattr(app, "GetDependencies2") else None,
+    ):
+        try:
+            cand = getter()
+        except Exception:
+            cand = None
+        if cand:
+            raw_tokens = list(cand)
+            break
+    deps: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    if not raw_tokens:
+        return deps, missing
+    tokens = [str(t or "").strip() for t in raw_tokens]
+    seen_paths: set[str] = set()
+    idx = 0
+    while idx < len(tokens):
+        name_tok = tokens[idx]
+        path_tok = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+        if path_tok and (":" in path_tok or "\\" in path_tok or "/" in path_tok or Path(path_tok).suffix.casefold() in {".sldprt", ".sldasm", ".slddrw"}):
+            idx += 2
+        elif ":" in name_tok or "\\" in name_tok or "/" in name_tok:
+            path_tok = name_tok
+            name_tok = Path(path_tok).name
+            idx += 1
+        else:
+            idx += 1
+            continue
+        if not path_tok or path_tok in seen_paths:
+            continue
+        seen_paths.add(path_tok)
+        exists = False
+        try:
+            exists = Path(path_tok).is_file()
+        except OSError:
+            exists = False
+        row = {"name": name_tok or Path(path_tok).name, "path": path_tok, "file_exists": exists}
+        deps.append(row)
+        if not exists:
+            missing.append({"name": row["name"], "path": path_tok})
+    return deps, missing
 
 
 def inspect_assembly_master_readonly(
@@ -181,8 +282,9 @@ def inspect_assembly_master_readonly(
     *,
     sw_exe: str | Path | None = None,
     active_session: tuple[Any, Any, Any] | None = None,
+    max_component_docs: int = 250,
 ) -> dict[str, Any]:
-    """严格以 Silent+ReadOnly 模式打开装配主模型采集配置/尺寸/方程，绝不执行任何写入或保存。"""
+    """严格以 Silent+ReadOnly 模式打开装配主模型采集配置/引用/尺寸/方程，绝不执行任何写入或保存。"""
     asm_file = Path(assembly_path).expanduser().resolve(strict=True)
     if asm_file.suffix.casefold() != ".sldasm":
         raise ValueError("装配映射扫描仅支持 .SLDASM 文件")
@@ -195,7 +297,7 @@ def inspect_assembly_master_readonly(
     from sw_session import close_owned_document, current_lease, run_on_task_sta
 
     def _adopt_all_asm_refs(lease: Any, app: Any) -> None:
-        for _ in range(8):
+        for _ in range(16):
             try:
                 res = adopt_leased_reference_documents(lease, app)
             except Exception:
@@ -206,7 +308,14 @@ def inspect_assembly_master_readonly(
     def _inspect_with_app(app: Any, module: Any, lease: Any) -> dict[str, Any]:
         # swDocASSEMBLY=2, swOpenDocOptions_Silent(1) | swOpenDocOptions_ReadOnly(2) = 3
         opened = app.OpenDoc6(str(asm_file), 2, 3, "", 0, 0)
-        raw = opened[0] if isinstance(opened, tuple) else opened
+        open_errors = 0
+        open_warnings = 0
+        if isinstance(opened, tuple):
+            raw = opened[0] if len(opened) > 0 else None
+            open_errors = int(opened[1]) if len(opened) > 1 and opened[1] is not None else 0
+            open_warnings = int(opened[2]) if len(opened) > 2 and opened[2] is not None else 0
+        else:
+            raw = opened
         if raw is None:
             raise RuntimeError(f"无法以只读方式打开装配主模型：{asm_file}")
         model = sw._as_interface(module, raw, "IModelDoc2")
@@ -230,11 +339,32 @@ def inspect_assembly_master_readonly(
             equations.extend(_read_model_equations(model, asm_file.name, active_cfg, sw, module))
             dimensions.extend(_read_model_dimensions(model, asm_file.name, active_cfg, sw, module))
 
+            _, missing_dependency_files = _collect_dependency_files(app, model, asm_file)
+
             components: list[dict[str, Any]] = []
+            unresolved_references: list[dict[str, Any]] = []
             seen_comp_docs: set[str] = set()
+            resolved_count = 0
+            lightweight_count = 0
+            suppressed_count = 0
+            virtual_count = 0
+            assembly_box_mm: list[float] | None = None
+            assembly_envelope_mm: list[float] | None = None
             try:
                 asm_doc = sw._as_interface(module, raw, "IAssemblyDoc")
-                raw_comps = list(asm_doc.GetComponents(False) or ())[:128]
+                try:
+                    raw_box = asm_doc.GetBox(0) if hasattr(asm_doc, "GetBox") else None
+                    if raw_box is not None:
+                        box_vals = [float(v) * 1000.0 for v in raw_box]
+                        if len(box_vals) == 6 and all(math.isfinite(v) for v in box_vals):
+                            env = [round(box_vals[i + 3] - box_vals[i], 4) for i in range(3)]
+                            if any(v > 0.0 for v in env):
+                                assembly_box_mm = [round(v, 4) for v in box_vals]
+                                assembly_envelope_mm = env
+                except Exception:
+                    pass
+
+                raw_comps = list(asm_doc.GetComponents(False) or ())
                 for rc in raw_comps:
                     try:
                         comp = sw._as_interface(module, rc, "IComponent2")
@@ -243,25 +373,86 @@ def inspect_assembly_master_readonly(
                         comp_path_raw = str(sw._com_read(comp, "GetPathName") or "")
                         comp_doc_name = Path(comp_path_raw).name if comp_path_raw else comp_name
                         suppressed = bool(comp.IsSuppressed()) if hasattr(comp, "IsSuppressed") else False
+                        supp_state = 0 if suppressed else 2
+                        if hasattr(comp, "GetSuppression2"):
+                            try:
+                                supp_state = int(comp.GetSuppression2())
+                                suppressed = supp_state == 0
+                            except Exception:
+                                pass
+                        is_virtual = "^" in comp_name
+                        if hasattr(comp, "IsVirtual"):
+                            try:
+                                is_virtual = bool(sw._com_read(comp, "IsVirtual"))
+                            except Exception:
+                                pass
+                        file_exists = True if is_virtual else False
+                        if not is_virtual and comp_path_raw:
+                            try:
+                                file_exists = Path(comp_path_raw).is_file()
+                            except OSError:
+                                file_exists = False
+                        raw_cmodel = None
+                        if not suppressed:
+                            try:
+                                raw_cmodel = comp.GetModelDoc2()
+                            except Exception:
+                                raw_cmodel = None
+
+                        if is_virtual:
+                            virtual_count += 1
+                        if suppressed:
+                            suppressed_count += 1
+                        elif supp_state == 1:
+                            lightweight_count += 1
+                        elif raw_cmodel is not None:
+                            resolved_count += 1
+
+                        if not is_virtual:
+                            unres_reason = None
+                            if comp_path_raw and not file_exists:
+                                unres_reason = "missing_file_on_disk"
+                            elif not comp_path_raw and raw_cmodel is None:
+                                unres_reason = "empty_component_path"
+                            elif not suppressed and raw_cmodel is None:
+                                unres_reason = "unsuppressed_model_not_loaded"
+                            if unres_reason is not None:
+                                unresolved_references.append(
+                                    {
+                                        "name": comp_name,
+                                        "document": comp_doc_name,
+                                        "referenced_path": comp_path_raw,
+                                        "configuration": ref_cfg,
+                                        "suppression_state": supp_state,
+                                        "suppressed": suppressed,
+                                        "file_exists": file_exists,
+                                        "reason": unres_reason,
+                                    }
+                                )
+
                         components.append(
                             {
                                 "name": comp_name,
                                 "document": comp_doc_name,
+                                "referenced_path": comp_path_raw,
                                 "configuration": ref_cfg,
                                 "suppressed": suppressed,
+                                "suppression_state": supp_state,
+                                "is_virtual": is_virtual,
+                                "file_exists": file_exists,
+                                "resolved": raw_cmodel is not None,
                             }
                         )
-                        if not suppressed:
-                            raw_cmodel = comp.GetModelDoc2()
-                            if raw_cmodel is not None:
-                                cmodel = sw._as_interface(module, raw_cmodel, "IModelDoc2")
-                                cm_title = str(sw._com_read(cmodel, "GetTitle") or "")
-                                if cm_title and cm_title not in getattr(lease, "foreign_titles", ()):
-                                    lease.note_owned_document(cm_title, handle_id=id(raw_cmodel))
-                                if comp_doc_name and comp_doc_name not in seen_comp_docs:
-                                    seen_comp_docs.add(comp_doc_name)
-                                    equations.extend(_read_model_equations(cmodel, comp_doc_name, ref_cfg, sw, module))
-                                    dimensions.extend(_read_model_dimensions(cmodel, comp_doc_name, ref_cfg, sw, module))
+                        if not suppressed and raw_cmodel is not None and len(seen_comp_docs) < max_component_docs:
+                            cmodel = sw._as_interface(module, raw_cmodel, "IModelDoc2")
+                            cm_title = str(sw._com_read(cmodel, "GetTitle") or "")
+                            if cm_title and cm_title not in getattr(lease, "foreign_titles", ()):
+                                lease.note_owned_document(cm_title, handle_id=id(raw_cmodel))
+                            doc_key = comp_path_raw or comp_doc_name
+                            if comp_doc_name and doc_key not in seen_comp_docs:
+                                seen_comp_docs.add(doc_key)
+                                equations.extend(_read_model_equations(cmodel, comp_doc_name, ref_cfg, sw, module))
+                                dimensions.extend(_read_model_dimensions(cmodel, comp_doc_name, ref_cfg, sw, module))
                     except Exception:
                         continue
             except Exception:
@@ -285,9 +476,25 @@ def inspect_assembly_master_readonly(
             "source_sha256_after": source_sha_after,
             "source_unchanged": True,
             "read_only_mode": True,
+            "open_errors": open_errors,
+            "open_warnings": open_warnings,
             "active_configuration": active_cfg,
             "configurations": cfg_names,
+            "assembly_box_mm": assembly_box_mm,
+            "assembly_envelope_mm": assembly_envelope_mm,
+            "component_summary": {
+                "total": len(components),
+                "resolved": resolved_count,
+                "lightweight": lightweight_count,
+                "suppressed": suppressed_count,
+                "virtual": virtual_count,
+                "unresolved": len(unresolved_references),
+                "unique_documents_scanned": len(seen_comp_docs),
+                "max_component_docs": max_component_docs,
+            },
             "components": components,
+            "unresolved_references": unresolved_references,
+            "missing_dependency_files": missing_dependency_files,
             "equations": equations,
             "dimensions": dimensions,
         }
@@ -309,7 +516,7 @@ def inspect_assembly_master_readonly(
             lease.note_bound_application(app)
             return _inspect_with_app(app, module, lease)
 
-    return run_on_task_sta(_job, timeout=300, task_name="inspect-assembly-master-readonly")
+    return run_on_task_sta(_job, timeout=600, task_name="inspect-assembly-master-readonly")
 
 
 def build_customer_mapping_receipt(

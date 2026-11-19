@@ -327,6 +327,138 @@ class Feature5AssemblyMappingBinderTests(unittest.TestCase):
         verified = verify_customer_mapping_receipt(saved, expected_assembly_path=asm)
         self.assertEqual(verified["confirmed_count"], 1)
 
+    def test_readonly_scan_captures_unresolved_missing_deps_and_over_128_components(self):
+        from unittest.mock import patch
+        import assembly_mapping_binder as binder
+        import solidworks_generator as sw
+
+        asm = self.root / "LargeMaster.SLDASM"
+        asm.write_bytes(b"LARGE-CUSTOMER-ASM-DO-NOT-TOUCH")
+        existing_part = self.root / "ExistingPart.SLDPRT"
+        existing_part.write_bytes(b"EXISTS")
+        missing_part = self.root / "MissingPart.SLDPRT"
+        suppressed_part = self.root / "SuppressedPart.SLDPRT"
+        suppressed_part.write_bytes(b"SUPPRESSED")
+
+        part_model = _FakeModel(existing_part, active_cfg="默认")
+
+        class _RichComp(_FakeComponent):
+            def __init__(self, name, path, cfg, *, model=None, supp_state=2, suppressed=False, virtual=False):
+                super().__init__(name, path, cfg, model=model)
+                self._supp_state = supp_state
+                self._suppressed = suppressed
+                self._virtual = virtual
+
+            def IsSuppressed(self):
+                return self._suppressed
+
+            def GetSuppression2(self):
+                return self._supp_state
+
+            def IsVirtual(self):
+                return self._virtual
+
+        comps = [
+            _RichComp(f"Bolt-{i}", existing_part, "默认", model=part_model, supp_state=2)
+            for i in range(138)
+        ]
+        comps.append(_RichComp("MissingChain-1", missing_part, "默认", model=None, supp_state=2))
+        comps.append(_RichComp("UnloadedDisk-1", existing_part, "默认", model=None, supp_state=1))
+        comps.append(_RichComp("OptGuard-1", suppressed_part, "默认", model=None, supp_state=0, suppressed=True))
+
+        class _RichAsmModel(_FakeModel):
+            def GetDependencies2(self, _trav, _search, _ro):
+                return [
+                    "ExistingPart",
+                    str(existing_part),
+                    "MissingPart",
+                    str(missing_part),
+                ]
+
+            def GetBox(self, _opts):
+                return (-0.9, -0.45, 0.0, 0.9, 0.45, 1.5)
+
+        asm_model = _RichAsmModel(asm, active_cfg="默认", cfgs=("默认", "ExportCfg"), components=comps)
+
+        class _RichApp(_FakeApp):
+            def OpenDoc6(self, filename, doc_type, options, configuration, errors, warnings):
+                self.open_calls.append((filename, doc_type, options))
+                return (self.model, 0, 128)
+
+        app = _RichApp(asm_model)
+        lease = _FakeLease()
+
+        # Also test multi-dimension traversal with GetNextDisplayDimension(prev) & GetFirstSubFeature
+        class _SubFeat:
+            def __init__(self, name, kind, displays):
+                self.Name = name
+                self._kind = kind
+                self._displays = list(displays)
+                self._next = None
+
+            def GetTypeName2(self):
+                return self._kind
+
+            def GetFirstDisplayDimension(self):
+                return self._displays[0] if self._displays else None
+
+            def GetNextDisplayDimension(self, prev):
+                idx = self._displays.index(prev)
+                return self._displays[idx + 1] if idx + 1 < len(self._displays) else None
+
+            def GetNextSubFeature(self):
+                return self._next
+
+        class _ParentFeat:
+            def __init__(self, name, sub):
+                self.Name = name
+                self._sub = sub
+
+            def GetTypeName2(self):
+                return "Extrusion"
+
+            def GetFirstDisplayDimension(self):
+                return None
+
+            def GetFirstSubFeature(self):
+                return self._sub
+
+        sub_sketch = _SubFeat(
+            "Sketch1",
+            "ProfileFeature",
+            [
+                _FakeDisplayDim(_FakeDim("D1@Sketch1@Master.Part", 1.26, 0)),
+                _FakeDisplayDim(_FakeDim("D2@Sketch1@Master.Part", 0.935, 0)),
+            ],
+        )
+        asm_model._features = [_ParentFeat("Boss-Extrude1", sub_sketch)]
+
+        with (
+            patch.object(sw, "_features", side_effect=lambda m, _mod: list(getattr(m, "_features", ()))),
+            patch.object(sw, "_as_interface", side_effect=lambda _m, obj, _iface: obj),
+            patch("sw_session.close_owned_document", side_effect=lambda l, a, t: l.owned_docs.discard(t)),
+        ):
+            snap = binder.inspect_assembly_master_readonly(asm, active_session=(app, None, lease))
+
+        self.assertTrue(snap["source_unchanged"])
+        self.assertFalse(asm_model.saved)
+        self.assertEqual(snap["open_errors"], 0)
+        self.assertEqual(snap["open_warnings"], 128)
+        self.assertEqual(snap["component_summary"]["total"], 141)
+        self.assertEqual(snap["component_summary"]["resolved"], 138)
+        self.assertEqual(snap["component_summary"]["suppressed"], 1)
+        self.assertEqual(snap["component_summary"]["lightweight"], 1)
+        self.assertEqual(snap["component_summary"]["unresolved"], 2)
+        self.assertEqual(snap["assembly_envelope_mm"], [1800.0, 900.0, 1500.0])
+        self.assertEqual(len(snap["missing_dependency_files"]), 1)
+        self.assertEqual(snap["missing_dependency_files"][0]["path"], str(missing_part))
+        reasons = {u["name"]: u["reason"] for u in snap["unresolved_references"]}
+        self.assertEqual(reasons["MissingChain-1"], "missing_file_on_disk")
+        self.assertEqual(reasons["UnloadedDisk-1"], "unsuppressed_model_not_loaded")
+        dim_vals = {(d["dimension"], d["value"]) for d in snap["dimensions"]}
+        self.assertIn(("D1", 1260.0), dim_vals)
+        self.assertIn(("D2", 935.0), dim_vals)
+
 
 if __name__ == "__main__":
     unittest.main()
