@@ -120,6 +120,19 @@ class DrawingRegionTests(unittest.TestCase):
         self.assertFalse(role['confirmed'])
         self.assertTrue(all(f['status']=='pending_confirmation' for f in result['proposed_tree']['features']))
 
+    def test_overview_locates_unbound_weld_note_in_its_layout(self):
+        self.rectangle()
+        layout = self.doc.layouts.new('SW_Model_1')
+        note = layout.add_mtext('打码焊接线，不用折弯', dxfattribs={'insert': (80, 12)})
+        self.doc.saveas(self.path)
+        parsed = inspect_dxf(self.path)
+        self.assertEqual(parsed['unresolved_process_note_count'], 1)
+        record, = parsed['unresolved_process_notes']
+        self.assertEqual(record['layout'], 'SW_Model_1')
+        self.assertEqual(record['handle'], note.dxf.handle)
+        self.assertIn('打码焊接线，不用折弯', format_overview(parsed))
+        self.assertFalse(parsed['production_approved'])
+
     def test_open_line_without_style_is_not_a_confirmed_bend(self):
         line = self.space.add_line((0,0),(10,0))
         result = self.inspect()

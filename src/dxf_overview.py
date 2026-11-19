@@ -94,8 +94,26 @@ def inspect_dxf(path: str | Path) -> dict:
                         'recognition_errors':{'dxf_analyze':str(exc)},'failure_reported':True}
     if _digest(source) != before:
         raise ValueError('读取期间文件发生变化，请重新检查。')
+    entity_by_id = {row['id']: row for row in evidence['entities']}
+    unresolved_notes = []
+    for callout in evidence['callout_analysis']['entries']:
+        if callout['status'] == 'linked_candidate':
+            continue
+        for note_id in callout['note_ids']:
+            note = entity_by_id.get(note_id)
+            if note is None:
+                continue
+            geometry = note['geometry']
+            unresolved_notes.append({
+                'layout': note['layout'], 'handle': note['source_handle'],
+                'text': geometry.get('text', ''), 'position_mm': geometry.get('insert'),
+                'status': callout['status'],
+            })
+    unresolved_note_count = len(unresolved_notes)
     return {'schema_version': 1, 'status': 'review_required', 'source': str(source),
         'region_candidates':region_briefs(evidence['region_analysis']),
+        'unresolved_process_notes': unresolved_notes[:20],
+        'unresolved_process_note_count': unresolved_note_count,
         'understanding':{**summary(evidence),'open_entity_count':len(evidence['open_entity_ids'])},
         'detectors':detector_probe['detectors'],
         'recognition_errors':detector_probe['recognition_errors'],
@@ -155,6 +173,12 @@ def format_overview(result: dict) -> str:
             statuses=callouts['status_counts']
             lines.extend([f"焊接/打码说明 {callouts['note_count']} 条：引线关联候选 {statuses.get('linked_candidate',0)} 组，歧义 {statuses.get('ambiguous',0)} 组，未定位 {statuses.get('unresolved',0)} 组。",
                           '红色仅是制造标记提示；焊接线、折弯线用途仍需确认。'])
+        for note in result.get('unresolved_process_notes', []):
+            position = note['position_mm']
+            xy = f' / 图纸坐标 ({position[0]:.1f}, {position[1]:.1f})' if position and len(position) >= 2 else ''
+            lines.append(f"  待定位工艺注记 / {note['layout']} / 实体 {note['handle']}{xy}：{note['text']}")
+        if result.get('unresolved_process_note_count', 0) > 20:
+            lines.append('  工艺注记较多，仅显示前 20 条。')
         if evidence.get('annotation_summary'):
             a=evidence['annotation_summary'];p=evidence['hole_pattern_summary']
             lines.extend([f"尺寸来源明确的标注图元 {a['dimension_component_count']} 条；数字附近尺寸线候选 {a['numeric_line_candidate_count']} 条（不自动删除）。",
