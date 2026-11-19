@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -176,8 +177,35 @@ def _iter_features_with_subs(model: Any, sw: Any, module: Any, max_features: int
 def _read_model_dimensions(model: Any, doc_name: str, cfg_name: str, sw: Any, module: Any) -> list[dict[str, Any]]:
     dims: list[dict[str, Any]] = []
     seen: set[str] = set()
+    feature_references: dict[str, str | None] = {}
+
+    def feature_reference(name):
+        if name not in feature_references:
+            feature_references[name] = None
+            try:
+                feature = features_by_name.get(name)
+                extension = sw._as_interface(module, sw._com_read(model, 'Extension'), 'IModelDocExtension')
+                raw = extension.GetPersistReference3(feature) if feature is not None else None
+                if raw:
+                    token = bytes(raw)
+                    resolved, status = extension.GetObjectByPersistReference3(token, 0)
+                    if status == 0 and resolved is not None:
+                        resolved_feature = sw._as_interface(module, resolved, 'IFeature')
+                        if sw._com_read(resolved_feature, 'Name') == name:
+                            feature_references[name] = base64.b64encode(token).decode('ascii')
+            except Exception:
+                # Optional native evidence must not discard a readable dimension.
+                pass
+        return feature_references[name]
+
     try:
         features = _iter_features_with_subs(model, sw, module, max_features=1024)
+        features_by_name = {}
+        for feature in features:
+            try:
+                features_by_name[str(sw._com_read(feature, 'Name'))] = feature
+            except Exception:
+                continue
         for feat in features:
             disp = sw._com_read(feat, "GetFirstDisplayDimension")
             steps = 0
@@ -210,6 +238,7 @@ def _read_model_dimensions(model: Any, doc_name: str, cfg_name: str, sw: Any, mo
                                         "feature": feature_name,
                                         "dimension": dim_name,
                                         "full_name": full_name,
+                                        "feature_persistent_reference": feature_reference(feature_name),
                                         "value": value,
                                         "unit": unit,
                                     }
@@ -539,14 +568,16 @@ def build_customer_mapping_receipt(
     if not isinstance(bindings, list) or not bindings:
         raise ValueError("至少需要一条参数映射记录")
 
-    dim_keys = {
-        (str(d.get("document", "")), str(d.get("feature", "")), str(d.get("dimension", "")))
-        for d in (assembly_snapshot.get("dimensions") or ())
+    dimensions = {
+        (str(row.get("document", "")), str(row.get("configuration", "")),
+         str(row.get("feature", "")), str(row.get("dimension", ""))): row
+        for row in (assembly_snapshot.get("dimensions") or ())
     }
     eq_keys = {
-        (str(e.get("document", "")), str(e.get("lhs", "")))
-        for e in (assembly_snapshot.get("equations") or ())
+        (str(row.get("document", "")), str(row.get("configuration", "")), str(row.get("lhs", "")))
+        for row in (assembly_snapshot.get("equations") or ())
     }
+    feature_bindings = []
     doc_names = {assembly_snapshot.get("assembly_name", "")} | {
         str(c.get("document", "")) for c in (assembly_snapshot.get("components") or ())
     }
@@ -563,12 +594,18 @@ def build_customer_mapping_receipt(
         if status == "confirmed":
             if not doc or doc not in doc_names:
                 raise ValueError(f"参数 {raw.get('parameter')} 的目标文档 {doc!r} 未在本次只读扫描中出现")
-            in_dims = (doc, feat, dim) in dim_keys
-            in_eqs = feat == "Equation" and (doc, dim) in eq_keys
-            if not (in_dims or in_eqs):
+            observed = dimensions.get((doc, cfg, feat, dim))
+            in_eqs = feat == "Equation" and (doc, cfg, dim) in eq_keys
+            if observed is None and not in_eqs:
                 raise ValueError(
                     f"参数 {raw.get('parameter')} 绑定的目标 ({doc}, {feat}, {dim}) 未在实机装配尺寸或方程中读回"
                 )
+            if observed and observed.get('feature_persistent_reference'):
+                feature_bindings.append({
+                    'parameter': str(raw['parameter']), 'document': doc, 'configuration': cfg,
+                    'feature': feat, 'dimension': dim,
+                    'feature_persistent_reference': observed['feature_persistent_reference'],
+                })
         else:
             feat = feat or "PendingMapping"
             dim = dim or str(raw.get("parameter") or "Pending")
@@ -616,6 +653,7 @@ def build_customer_mapping_receipt(
         "pending_count": sum(1 for item in serialized if item["status"] == "pending_mapping"),
         "unconfirmed_count": sum(1 for item in serialized if item["status"] == "unconfirmed"),
         "parameters": serialized,
+        "native_feature_bindings": feature_bindings,
         "production_approved": False,
     }
     receipt["receipt_sha256"] = digest(receipt)

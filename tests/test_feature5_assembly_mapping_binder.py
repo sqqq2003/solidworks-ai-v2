@@ -327,6 +327,26 @@ class Feature5AssemblyMappingBinderTests(unittest.TestCase):
         verified = verify_customer_mapping_receipt(saved, expected_assembly_path=asm)
         self.assertEqual(verified["confirmed_count"], 1)
 
+    def test_confirmed_binding_must_have_been_scanned_in_target_configuration(self):
+        from assembly_mapping_binder import build_customer_mapping_receipt
+        snap = {
+            "kind": "assembly_master_snapshot", "assembly_name": "master.SLDASM",
+            "assembly_path": "master.SLDASM", "source_unchanged": True,
+            "source_sha256_before": "a", "source_sha256_after": "a",
+            "snapshot_sha256": "snapshot", "active_configuration": "Default",
+            "dimensions": [{"document": "master.SLDASM", "configuration": "Default",
+                            "feature": "Sketch", "dimension": "D1",
+                            "feature_persistent_reference": "AQID"}],
+        }
+        row = {"parameter": "frame_length", "document": "master.SLDASM",
+               "configuration": "Suppressed", "feature": "Sketch", "dimension": "D1",
+               "allowed_range": [100, 200], "status": "confirmed"}
+        with self.assertRaises(ValueError):
+            build_customer_mapping_receipt(assembly_snapshot=snap, bindings=[row], machine="A01", reviewer="tester")
+        row["configuration"] = "Default"
+        receipt = build_customer_mapping_receipt(assembly_snapshot=snap, bindings=[row], machine="A01", reviewer="tester")
+        self.assertEqual(receipt["native_feature_bindings"][0]["feature_persistent_reference"], "AQID")
+
     def test_readonly_scan_captures_unresolved_missing_deps_and_over_128_components(self):
         from unittest.mock import patch
         import assembly_mapping_binder as binder

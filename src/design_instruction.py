@@ -25,3 +25,19 @@ def instruction_request(request):
     parsed=parse_request(request['text'])
     return {'parsed':parsed,'native_write_allowed':False,'cad_executed':False,
             'status':'review_required','request_sha256':hashlib.sha256(json.dumps(request,ensure_ascii=False,sort_keys=True).encode()).hexdigest()}
+
+
+def parse_existing_part_resize(text):
+    """Recognize a complete relative resize request for a user-selected model."""
+    match = re.fullmatch(
+        r'(?:请)?(?:把|将)?(?:这根|这个|该)?(?:原件|原模型)?(?:滚筒|方管)'
+        r'(?:的)?(?:总长)?\s*(加长|缩短)\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)[。！!，,\s]*',
+        text.strip(), re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    import math
+    amount = float(match[2])
+    if not math.isfinite(amount) or amount <= 0:
+        return None
+    return amount if match[1] == '加长' else -amount

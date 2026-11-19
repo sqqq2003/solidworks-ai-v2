@@ -7,6 +7,7 @@ def plan_frame(request):
     profiles=index(request['profiles']); members=index(request['members'])
     kerf=quantity(request['kerf'],'mm',minimum=0)
     pending=[]; failures=[]; groups={}; cutlist=[]; features=[]; totals={}
+    repeated_square_cuts = {}
     if not members: pending.append('no_frame_members')
     for key,row in members.items():
         profile=profiles[row['profile']]
@@ -29,6 +30,14 @@ def plan_frame(request):
         totals[profile['material']]=totals.get(profile['material'],0)+mass
         cutlist.append({'member':key,'profile':profile['id'],'material':profile['material'],'cut_length_mm':cut,
                         'quantity':count,'net_mass_kg':mass,'cut_type':row.get('cut_type')})
+        if row.get('cut_type') == 'square':
+            cut_key = (profile['id'], cut)
+            group = repeated_square_cuts.setdefault(cut_key, {
+                'profile': profile['id'], 'material': profile['material'],
+                'cut_length_mm': cut, 'cut_type': 'square', 'quantity': 0, 'members': [],
+            })
+            group['quantity'] += count
+            group['members'].append(key)
         groups.setdefault(profile['id'],[]).extend([{'member':key,'length_mm':cut} for _ in range(count)])
         features.append({'id':key,'operation':'structural_member','profile':profile['id'],'profile_source':profile['source'],
                          'start_mm':start,'end_mm':end,'quantity':count,'confirmed':False})
@@ -48,7 +57,8 @@ def plan_frame(request):
         if not row.get('source') or not row.get('weld_spec'): pending.append('weld_procedure_missing:'+row['id'])
         connections.append(row)
     if not connections: pending.append('weld_connections_not_declared')
-    return result({'cut_list':cutlist,'material_mass_kg':totals,'stock_plan':stock_plan,'connections':connections,
+    return result({'cut_list':cutlist,'grouped_square_cuts':list(repeated_square_cuts.values()),
+                   'material_mass_kg':totals,'stock_plan':stock_plan,'connections':connections,
                    'native_feature_plan':{'operations':features,'execution':'pending_windows_validation','host':'existing_owned_host_required'},
                    'assumptions':['straight members only; first-fit decreasing, not optimal nesting',
                                   'kerf charged per cut conservatively; no weld strength/distortion or end-trim solver']},issues=pending,failed=failures)

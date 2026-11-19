@@ -1389,6 +1389,19 @@ class Workbench:
         if self.state['busy'] or self.placeholder_visible:return 'break'
         text=self.composer.get('1.0','end').strip()
         if not text:return 'break'
+        from design_instruction import parse_existing_part_resize
+        delta = parse_existing_part_resize(text)
+        if delta is not None:
+            window = self.open_existing_part_resize()
+            if not window.set_length_change(delta):
+                self.status.set('原件改型正在运行，请完成后重发。')
+                return 'break'
+            self.add_message('你',text)
+            self.add_message('原件改型草案','请在原件改型窗口选择模型并读取总长。预览后会按本次指令填入目标长度，供你确认。')
+            self.journal.record('existing_part_resize_draft', delta_mm=delta)
+            self.composer.delete('1.0','end')
+            self._composer_blur()
+            return 'break'
         if self.ai_session is not None or not self.ai_local_review:
             self._start_ai(text);return 'break'
         from design_instruction import instruction_request

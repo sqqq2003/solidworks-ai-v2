@@ -87,6 +87,15 @@ class DesktopUITests(unittest.TestCase):
         self.assertEqual(self.view.ai_status.get(),'Magpie · synthetic')
         self.assertFalse(self.view.ai_busy)
 
+    def test_relative_resize_chat_opens_review_without_cad_write(self):
+        self.view._composer_focus()
+        self.view.composer.insert('1.0', '把这根滚筒加长 20 mm')
+        with patch.object(self.view, '_start_ai') as remote:
+            self.view.send_instruction()
+        self.assertEqual(self.view.existing_part_resize_window.title(), '原件改型')
+        self.assertEqual(self.view.state['jobs'], [])
+        remote.assert_not_called()
+
     def test_instruction_creates_review_only(self):
         self.view.ai_local_review=True
         self.view.quick_task('sheet');self.view.values['source'].set('pending-plate.dxf')

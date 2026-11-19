@@ -150,6 +150,8 @@ class EngineeringTests(unittest.TestCase):
         r=run_module('weldments',request('weldments'))
         self.assertEqual(r['cut_list'][0]['cut_length_mm'],1002)
         self.assertEqual(r['stock_plan'][0]['stock_count'],1)
+        self.assertEqual(sum(row['quantity'] for row in r['grouped_square_cuts']),
+                         sum(row['quantity'] for row in r['cut_list'] if row['cut_type'] == 'square'))
         self.assertAlmostEqual(r['material_mass_kg']['steel'],300*3008*1e-9*7850)
 
     def test_member_exceeds_stock(self):

@@ -26,7 +26,7 @@ def open_existing_part_resize(parent, sw_exe, journal):
     policy = tk.StringVar(value='保持两端局部位置')
     status = tk.StringVar(value='选择滚筒或打孔方管的 .SLDPRT 原件。请先在 SolidWorks 中保存并关闭其他文档。')
     messages = Queue()
-    state = {'preview': None, 'output': None, 'busy': False}
+    state = {'preview': None, 'output': None, 'busy': False, 'delta': None}
     ttk.Label(body, text='SolidWorks 原件').grid(row=0, column=0, sticky='w', pady=6)
     ttk.Entry(body, textvariable=source, state='readonly').grid(row=0, column=1, sticky='ew', padx=8)
     ttk.Label(body, text='SolidWorks 程序').grid(row=1, column=0, sticky='w', pady=6)
@@ -49,6 +49,20 @@ def open_existing_part_resize(parent, sw_exe, journal):
         preview_button.configure(state='disabled' if busy or not source.get() else 'normal')
         generate.configure(state='disabled' if busy or state['preview'] is None else 'normal')
         folder.configure(state='disabled' if busy or state['output'] is None else 'normal')
+
+    def set_length_change(delta):
+        if state['busy']:
+            return False
+        state['delta'] = delta
+        reviewed = state['preview']
+        if reviewed:
+            target.set(f"{reviewed['span_mm'][reviewed['axis']] + delta:g}")
+        else:
+            target.set('')
+            status.set(f'已记录长度变化 {delta:+g} mm，请选择并预览原件。')
+        return True
+
+    window.set_length_change = set_length_change
 
     def choose():
         selected = filedialog.askopenfilename(parent=window, filetypes=[('SolidWorks 零件', '*.sldprt')])
@@ -94,6 +108,8 @@ def open_existing_part_resize(parent, sw_exe, journal):
                 choices.configure(values=names)
                 dimension.set(names[0] if len(names) == 1 else '')
                 length = result['span_mm'][result['axis']]
+                if state['delta'] is not None:
+                    target.set(f"{length + state['delta']:g}")
                 status.set(f"当前配置 {result['configuration']}，实体总长 {length:g} mm。请选择驱动尺寸和核对方式。")
             else:
                 state['output'] = str(Path(result['copy']).parent)
