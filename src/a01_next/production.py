@@ -106,7 +106,8 @@ def _execute_isolated(plan,driver,root,copied,copies):
         receipt={'documents':{'A01':{'path':copied,'configuration':plan['configuration']}}}
         drawings=driver.export_manufacturing(plan['drawing_plan'],receipt,root/'drawings')
     return dict(status='native_workflow_executed_pending_review',cad_executed=True,
-                document=copied,dimension_readback=edits,mates=mate_evidence,checks=checks,
+                document=copied,configuration=plan['configuration'],dimension_readback=edits,
+                mates=mate_evidence,checks=checks,
                 drawings=drawings,engineering_acceptance='unverified',
                 cad_release_approved=False,pdf_layout_review='pending' if drawings else 'not_requested',
                 acceptance_state='reviewing',delivery_accepted=False,manufacturing_approved=False)

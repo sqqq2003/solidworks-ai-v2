@@ -24,7 +24,9 @@ def summary(report):
     lines=[PHASES.get(report.get('phase'),{'passed':'文件完整性检查通过','failed':'处理未完成',
            'review_required':'已生成结果，仍需复核'}.get(report.get('status'),'处理完成'))]
     for issue in report.get('issues',[])[:6]:
-        lines.append(ISSUES.get(issue.get('code'),issue.get('code','待复核')) if isinstance(issue,dict) else str(issue))
+        lines.append(ISSUES.get(issue.get('code'),issue.get('code') or issue.get('missing','待复核')) if isinstance(issue,dict) else str(issue))
+    for line in report.get('preview_lines', []):
+        lines.append(line)
     if report.get('source_revision'):lines.append('源码版本：'+report['source_revision'][:12])
     if report.get('source_files'):lines.append('源码文件：'+str(report['source_files']))
     if report.get('app_directory'):lines.append('新源码目录：'+report['app_directory'])
@@ -48,10 +50,11 @@ def open_delivery(parent):
     ttk.Label(win,text='规划、审核和证据在同一工作区保存',font=('',14,'bold')).grid(row=0,column=0,sticky='w',padx=18,pady=14)
     book=ttk.Notebook(win,name='pages',style='Delivery.TNotebook');book.grid(row=1,column=0,sticky='nsew',padx=16)
     tabs={}
-    for name,label in [('design','改型工作区'),('evidence','验收回传'),('candidate','候选包'),('workshop','车间交付')]:
+    for name,label in [('design','改型工作区'),('evidence','验收回传'),('candidate','候选包'),('impact','整机改型预览'),('workshop','车间交付')]:
         frame=ttk.Frame(book,name=name,padding=8);frame.columnconfigure(1,weight=1);book.add(frame,text=label);tabs[name]=frame
     values={name:tk.StringVar() for name in ('request','workspace','revision_dir','reason','reviewer','review_sha256',
-        'approval_sha256','sw_exe','matrix','submission','evidence_root','output','previous_report','kit','kit_sha256','install_dir','shop_manifest','shop_source','shop_destination')}
+        'approval_sha256','sw_exe','matrix','submission','evidence_root','output','previous_report','kit','kit_sha256','install_dir','shop_manifest','shop_source','shop_destination',
+        'shop_order','shop_revision','shop_reports','shop_cut_lists','impact_input')}
     state={'busy':False,'detail':False};events=queue.Queue();buttons=[]
     def choose(name,kind):
         call={'directory':filedialog.askdirectory,'new':filedialog.asksaveasfilename,'file':filedialog.askopenfilename}[kind]
@@ -106,21 +109,68 @@ def open_delivery(parent):
             report=compare_audits(read_json(v['previous_report']),read_json(v['submission']));write_new(v['output'],report);return report
         return run
     action(inbox,'比较两轮 audit.json',compare)
+    from assembly_change_preview import preview_assembly_change
+    impact=tabs['impact']
+    row(impact,0,'impact_input','改型请求 / 计划 / 实机报告 JSON','file')
+    ttk.Label(impact,text='查看影响零件、配置、驱动尺寸和配合基准。选择保存重开的实机报告可查看读回值。',
+              wraplength=710).grid(row=1,column=0,columnspan=3,sticky='w',padx=4,pady=8)
+    impact_actions=ttk.Frame(impact)
+    impact_actions.grid(row=2,column=0,columnspan=3,sticky='ew')
+    action(impact_actions,'查看改型影响',lambda v:lambda:preview_assembly_change(read_json(v['impact_input'])))
+
+    from workshop_manifest import collect_workshop_manifest
+    from workshop_delivery import build_workshop_package
     workshop=tabs['workshop']
-    row(workshop,0,'shop_manifest','车间交付清单 JSON','file')
-    row(workshop,1,'shop_source','来源文件目录','directory')
-    row(workshop,2,'shop_destination','新交付目录','new')
-    ttk.Label(workshop,text='按清单内指定的工序打包。交付前校验来源文件哈希，材料、图号和公差缺项列入待复核。',
-              wraplength=710).grid(row=3,column=0,columnspan=3,sticky='w',padx=4,pady=8)
+    row(workshop,0,'shop_order','订单编号')
+    row(workshop,1,'shop_revision','交付版次')
+    row(workshop,2,'shop_source','本订单来源目录','directory')
+    row(workshop,3,'shop_destination','新交付目录','new')
+    shop_selection={'shop_reports': (), 'shop_cut_lists': ()}
+
+    def choose_many(name, label, types):
+        paths = filedialog.askopenfilenames(parent=win, title=label, filetypes=types)
+        if paths:
+            shop_selection[name] = paths
+            values[name].set(f'已选 {len(paths)} 件')
+
+    def clear_selection(name):
+        shop_selection[name] = ()
+        values[name].set('')
+
+    for index, name, label, types in [
+        (4,'shop_reports','出图与展开结果',[('结果清单','*.json')]),
+        (5,'shop_cut_lists','下料表（可选）',[('下料表','*.csv *.xlsx *.pdf')]),
+    ]:
+        ttk.Label(workshop,text=label).grid(row=index,column=0,sticky='w',padx=4,pady=3)
+        ttk.Label(workshop,textvariable=values[name]).grid(row=index,column=1,sticky='w')
+        picker=ttk.Frame(workshop)
+        picker.grid(row=index,column=2)
+        ttk.Button(picker,text='多选',command=lambda n=name,l=label,t=types:choose_many(n,l,t)).pack(side='left')
+        ttk.Button(picker,text='清空',command=lambda n=name:clear_selection(n)).pack(side='left')
     shop_actions=ttk.Frame(workshop)
-    shop_actions.grid(row=4,column=0,columnspan=3,sticky='ew')
+    shop_actions.grid(row=6,column=0,columnspan=3,sticky='ew')
 
-    def workshop_action(values):
-        from workshop_delivery import build_workshop_package
-        return lambda:build_workshop_package(read_json(values['shop_manifest']),
-                                             values['shop_source'], values['shop_destination'])
+    def collect_action(v, package=False):
+        selected = dict(shop_selection)
 
-    action(shop_actions,'生成车间交付目录',workshop_action)
+        def run():
+            manifest = collect_workshop_manifest(v['shop_source'], order=v['shop_order'], revision=v['shop_revision'],
+                                                 reports=selected['shop_reports'], cut_lists=selected['shop_cut_lists'])
+            if package:
+                return build_workshop_package(manifest,v['shop_source'],v['shop_destination'])
+            return manifest
+        return run
+
+    action(shop_actions,'核对交付文件',collect_action)
+    action(shop_actions,'生成待复核交付目录',lambda v:collect_action(v,package=True))
+    manual=ttk.LabelFrame(workshop,text='已有交付清单',padding=6)
+    manual.grid(row=7,column=0,columnspan=3,sticky='ew',pady=5)
+    manual.columnconfigure(1,weight=1)
+    row(manual,0,'shop_manifest','已核对的清单 JSON','file')
+    manual_actions=ttk.Frame(manual)
+    manual_actions.grid(row=1,column=0,columnspan=3,sticky='ew')
+    action(manual_actions,'使用已有清单打包',lambda v:lambda:build_workshop_package(
+        read_json(v['shop_manifest']),v['shop_source'],v['shop_destination']))
     candidate=tabs['candidate']
     row(candidate,0,'kit','源码交测包 ZIP','file');row(candidate,1,'kit_sha256','发布回执中的 ZIP SHA256')
     row(candidate,2,'install_dir','独立新目录','new')

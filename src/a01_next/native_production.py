@@ -145,7 +145,9 @@ class A01ProductionDriver(ManufacturingDriver):
                                parameter=edit['parameter'],reopened_value_si=readback,
                                geometry_verified=False,production_approved=False)
                 evidence.append(dict(parameter=edit['parameter'],value_si=value,reopened=True,
-                                     reopened_value_si=readback,**observation,
+                                     reopened_value_si=readback,document=edit['document'],dimension=edit['dimension'],
+                                     configuration=edit['configuration'],work_copy=copies[edit['document']],
+                                     unit=edit['unit'],**observation,
                                      geometry_verified=False,production_approved=False))
             except Exception as error:
                 journal.exception('dimension_change_reopen_failed',error,step_id=observation['step_id'],
@@ -200,11 +202,23 @@ class A01ProductionDriver(ManufacturingDriver):
                 feature.Name=mate['id']
                 code=feature_error(feature)
                 if code!=0:raise RuntimeError('native mate feature has rebuild errors')
-                evidence.append(dict(request_id=mate['id'],feature_error=code))
+                evidence.append(dict(request_id=mate['id'],feature_error=code,
+                                     references=mate['references'],configuration=configuration,
+                                     work_copy=str(path)))
             self._save(model)
         finally:
             model.ClearSelection2(True)
             self.close_document(model)
+        reopened=self.open_document(path,configuration)
+        try:
+            activate_configuration(reopened,configuration)
+            for record in evidence:
+                found=find_named_feature(reopened,record['request_id'])
+                if found is None or feature_error(found)!=0:
+                    raise RuntimeError('saved mate missing or has rebuild errors: '+record['request_id'])
+                record['found_after_reopen']=True
+        finally:
+            self.close_document(reopened)
         return evidence
 
     def inspect_native(self,document,motion_samples=()):

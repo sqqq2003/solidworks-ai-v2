@@ -289,6 +289,7 @@ class NativeMachineDriver:
             model = self.open_document(copies[source],component['configuration'])
             if not model.ShowConfiguration2(component['configuration']): raise RuntimeError('drive configuration switch failed')
             self.activate(model)
+            pending_readbacks = []
             for edit in component['edits']:
                 target = edit['target']
                 if isinstance(target,dict) and target.get('kind')=='component_translation':
@@ -298,6 +299,9 @@ class NativeMachineDriver:
                     array = list(part.Transform2.ArrayData)
                     axis = target['axis']
                     if type(axis) is not int or axis not in (0,1,2): raise ValueError('translation axis must be 0/1/2')
+                    before = finite(array[9+axis])
+                    if edit['before'] is not None:
+                        verify_dimension_value(before,edit['before'],edit['unit'])
                     array[9+axis] = edit['after']/1000
                     part.Transform2 = math_transform(self.app.GetMathUtility(), array)
                     if abs(list(part.Transform2.ArrayData)[9+axis]-array[9+axis])>1e-8:
@@ -308,21 +312,40 @@ class NativeMachineDriver:
                     value = edit['after']/1000 if edit['unit']=='mm' else radians(edit['after'])
                     dimension = model.Parameter(target)
                     if dimension is None: raise RuntimeError('mapped native dimension missing')
-                    verify_dimension_value(dimension.SystemValue,edit['before'],edit['unit'])
+                    before = float(dimension.SystemValue)
+                    verify_dimension_value(before,edit['before'],edit['unit'])
                     if int(dimension.SetSystemValue3(value,3,[component['configuration']]))!=0:
                         raise RuntimeError('configuration-specific dimension write rejected')
                     verify_dimension_value(dimension.SystemValue,edit['after'],edit['unit'])
-                changes.append({'component':component['component'],**edit})
+                pending_readbacks.append((edit,before))
             if not read_member(model,'EditRebuild3'): raise RuntimeError('drive part rebuild failed')
             saved = model.Save3(1,0,0)
             if not saved or (isinstance(saved,tuple) and (not saved[0] or (len(saved)>1 and saved[1]))):
                 raise RuntimeError('work-copy Save3 failed')
             self.close_document(model)
             reopened = self.open_document(copies[source],component['configuration'])
-            for edit in component['edits']:
-                if isinstance(edit['target'],str):
-                    verify_dimension_value(reopened.Parameter(edit['target']).SystemValue,edit['after'],edit['unit'])
-            self.close_document(reopened)
+            try:
+                if not reopened.ShowConfiguration2(component['configuration']):
+                    raise RuntimeError('saved drive configuration unavailable')
+                for edit,before in pending_readbacks:
+                    target = edit['target']
+                    if isinstance(target,dict):
+                        part = reopened.GetComponentByName(target['occurrence'])
+                        if part is None: raise RuntimeError('saved positioned component missing')
+                        observed = float(part.Transform2.ArrayData[9+target['axis']])
+                    else:
+                        dimension = reopened.Parameter(target)
+                        if dimension is None: raise RuntimeError('saved native dimension missing')
+                        observed = float(dimension.SystemValue)
+                    expected = verify_dimension_value(observed,edit['after'],edit['unit'])
+                    changes.append({'component':component['component'],**edit,
+                                    'document':source,'work_copy':copies[source],
+                                    'configuration':component['configuration'],
+                                    'before_value_si':before,'reopened_value_si':observed,
+                                    'target_value_si':expected,'unit_si':'m' if edit['unit']=='mm' else 'rad'})
+            finally:
+                self.close_document(reopened)
+        mate_readback = []
         for mate in plan['affected_mates']:
             copied = copies.get(str(Path(mate['document']).resolve()))
             if not copied: raise RuntimeError('mate assembly not in isolated copy set')
@@ -332,9 +355,20 @@ class NativeMachineDriver:
             if not read_member(model,'EditRebuild3') or not model.Save3(1,0,0):
                 raise RuntimeError('mate update rebuild/save failed')
             self.close_document(model)
+            reopened = self.open_document(copied,mate['configuration'])
+            try:
+                if not reopened.ShowConfiguration2(mate['configuration']):
+                    raise RuntimeError('saved mate configuration unavailable')
+                feature = reopened.FeatureByName(mate['native_mate']['id'])
+                if feature is None:
+                    raise RuntimeError('saved mate feature missing')
+                mate_readback.append({**mate,'work_copy':copied,'found_after_reopen':True})
+            finally:
+                self.close_document(reopened)
         model = self.open_document(root_copy,plan['assembly_configuration'])
         receipt = self.save_reopen(model,folder/'variant.SLDASM',plan['assembly_configuration'])
         return {'document':receipt,'changes':changes,'status':'native_changes_readback',
+                'isolated_documents':copies,'mate_readback':mate_readback,
                 'native_checks':plan['native_checks'],'mechanical_acceptance':'unverified'}
 
     def inspect_native(self,document,motion_samples=()):

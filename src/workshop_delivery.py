@@ -1,4 +1,5 @@
 """Build a reviewable workshop package from explicitly selected deliverables."""
+from hashlib import sha256
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -12,6 +13,7 @@ FOLDERS = {
     'turned': '03-车件加工',
     'weldment': '04-焊接',
     'assembly': '05-总装',
+    'unclassified': '06-待分类',
 }
 ROLES = {
     'cutting': {'.dxf'}, 'bend_reference': {'.dxf'},
@@ -39,7 +41,12 @@ def build_workshop_package(manifest, source_root, destination):
     if not root.is_dir() or output.exists() or not output.parent.is_dir():
         raise ValueError('请选择已有来源目录和一个新的交付目录')
 
-    entries, issues, targets, cutting_roles = [], [], set(), {}
+    provenance = manifest.get('provenance', [])
+    for record in provenance:
+        file = (root / record['path']).resolve(strict=True)
+        if not file.is_relative_to(root) or not file.is_file() or digest_file(file) != record['sha256']:
+            raise ValueError(f"来源回执已变化：{record['path']}")
+    entries, issues, targets, cutting_roles = [], list(manifest.get('issues', [])), set(), {}
     for item in items:
         if not isinstance(item, dict):
             raise ValueError('交付文件条目必须是对象')
@@ -64,7 +71,16 @@ def build_workshop_package(manifest, source_root, destination):
         if sha256 != item.get('sha256'):
             raise ValueError(f'交付文件已变化：{relative}')
         filename = source.name if source.suffix.casefold() in {'.sldprt', '.sldasm', '.slddrw'} else f'{role}-{source.name}'
-        target = Path(FOLDERS[category]) / filename
+        target_dir = Path(FOLDERS[category])
+        if provenance:
+            # Sheet exports and drawing batches commonly reuse fixed filenames.
+            group = item.get('model_identity') or item['path']
+            group_key = sha256(group.encode('utf-8')).hexdigest()[:16]
+            target_dir /= group_key
+            if role in {'drawing', 'bom'} and item.get('configuration'):
+                cfg_key = sha256(item['configuration'].encode('utf-8')).hexdigest()[:16]
+                target_dir /= cfg_key
+        target = target_dir / filename
         if filename == source.name and source.suffix.casefold() in {'.sldasm', '.slddrw'}:
             issue = {'part_id': part_id, 'missing': 'native_reference_check'}
             if issue not in issues:
@@ -87,13 +103,15 @@ def build_workshop_package(manifest, source_root, destination):
 
     report = {'schema_version': 1, 'order': order.strip(), 'revision': revision.strip(),
               'status': 'review_required', 'production_approved': False, 'issues': issues,
-              'items': [row for _, _, row in entries]}
+              'items': [row for _, _, row in entries], 'provenance': provenance,
+              'bom_check': manifest.get('bom_check', []),
+              'counts': {**manifest.get('counts', {}), 'files': len(entries), 'issues': len(issues)}}
     with TemporaryDirectory(prefix='.workshop-', dir=output.parent) as staging_dir:
         staging = Path(staging_dir) / 'package'
         staging.mkdir()
         for source, target, record in entries:
             copied = staging / target
-            copied.parent.mkdir(exist_ok=True)
+            copied.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, copied)
             if digest_file(copied) != record['sha256'] or digest_file(source) != record['sha256']:
                 raise RuntimeError(f'交付文件复制期间发生变化：{source.name}')
@@ -103,7 +121,8 @@ def build_workshop_package(manifest, source_root, destination):
             lines.append(f"{record['part_id']}  {record['package_path']}")
         if issues:
             lines.extend(['', '待补充'])
-            lines.extend(f"{row['part_id']}  {row['missing']}" for row in issues)
+            lines.extend(f"{row.get('part_id') or row.get('path') or ''}  {row.get('missing') or row.get('code')}"
+                         for row in issues)
         (staging / '车间交付说明.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8-sig')
         # Reserve the operator-selected name so a concurrent job cannot replace it.
         output.mkdir(exist_ok=False)
