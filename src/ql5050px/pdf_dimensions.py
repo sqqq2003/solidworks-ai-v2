@@ -227,3 +227,75 @@ def pdf_dimension_correlation_verified(data,*,reextract=False):
             return current['status']=='verified' and current['pdf_sha256']==proof['pdf_sha256'] and current['associations']==links
         return True
     except (KeyError,TypeError,ValueError,OSError):return False
+
+
+def title_fields_requested(data):
+    requested = data.get('requested') or {}
+    details = requested.get('drawing_details') or {}
+    return details.get('title_block') if details else requested.get('title_block')
+
+
+def check_pdf_title_block(data):
+    """Read title text in the final single-sheet PDF at the reopened note anchor."""
+    from .drawing_details import title_block_verified
+
+    result = {'status': 'pending', 'matches': [], 'issues': []}
+    artifact = data.get('artifacts', {}).get('pdf') or {}
+    path = Path(artifact['path']) if artifact.get('path') else None
+    if not title_block_verified(data):
+        result['issues'].append('native_title_block_unverified')
+        return result
+    if path is None or not path.is_file():
+        result['issues'].append('final_pdf_missing')
+        return result
+
+    factor = 25.4 / 72
+    try:
+        if path.stat().st_size > 64 * 1024 * 1024:
+            raise ValueError('PDF exceeds the review limit')
+        import pdfplumber
+        size = data['layout_readback']['sheet_size_mm']
+        rows = [item for item in data['annotations'] if item.get('requested', {}).get('title_field')]
+        used = set()
+        with pdfplumber.open(path) as pdf:
+            if len(pdf.pages) != 1:
+                raise ValueError('single-sheet title verification required')
+            page = pdf.pages[0]
+            if (page.rotation or any(abs(float(v)) > .1 for v in page.bbox[:2])
+                    or any(abs(a-b) > .2 for a,b in zip(size, (page.width*factor, page.height*factor)))):
+                raise ValueError('PDF page geometry differs from the reopened drawing')
+            if len(page.chars) > 200000:
+                raise ValueError('PDF text exceeds the glyph limit')
+            for row in rows:
+                field = row['requested']['title_field']
+                text = row['text']
+                x, y, *_ = row['position_mm']
+                anchor = [x, size[1] - y]
+                # PDF text extraction can insert whitespace between CJK glyphs.
+                regex = r'(?<!\w)' + r'\s*'.join(map(re.escape, ''.join(text.split()))) + r'(?!\w)'
+                candidates = set()
+                for flow in (False, True):
+                    for match in page.search(regex, use_text_flow=flow, return_chars=True, return_groups=False):
+                        if flow and not all(
+                            char['matrix'][0] < 0 and abs(char['matrix'][1]) < 1e-6
+                            for char in match['chars'] if char['text'].strip()
+                        ):
+                            continue
+                        box = tuple(float(match[k])*factor for k in ('x0', 'top', 'x1', 'bottom'))
+                        if box not in used and _distance(anchor, box) <= 3:
+                            candidates.add(box)
+                if len(candidates) != 1:
+                    result['issues'].append({'field': field, 'issue': 'title_pdf_text_missing_or_ambiguous',
+                                             'anchor_mm': anchor, 'candidate_count': len(candidates)})
+                    continue
+                box = next(iter(candidates))
+                used.add(box)
+                result['matches'].append({'field': field, 'text': text, 'page': 1, 'bbox_mm': list(box)})
+        result['pdf_sha256'] = digest_file(path)
+        if result['pdf_sha256'] != artifact.get('sha256'):
+            result['issues'].append('pdf_changed_after_export')
+    except Exception as error:
+        result['issues'].append({'issue': 'pdf_title_readback_failed', 'error': str(error)})
+    if result['matches'] and not result['issues']:
+        result['status'] = 'verified'
+    return result

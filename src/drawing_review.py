@@ -136,6 +136,10 @@ class DrawingEvidence:
         if d['requested'].get('pdf_dimension_correlation_required'):
             from ql5050px.pdf_dimensions import pdf_dimension_correlation_verified
             d['complete']=d['complete'] and pdf_dimension_correlation_verified(d)
+        from ql5050px.pdf_dimensions import check_pdf_title_block, title_fields_requested
+        if 'pdf' in d['required_artifacts'] and title_fields_requested(d):
+            d['pdf_title_block'] = check_pdf_title_block(d)
+            d['complete'] = d['complete'] and d['pdf_title_block']['status'] == 'verified'
         d['technical_status'] = 'saved_reopened' if d['complete'] else 'incomplete_evidence'
         d['state'] = 'reviewing' if d['complete'] else 'generating'
         d['delivery_accepted'] = False
@@ -180,6 +184,11 @@ def _verified_evidence(path):
     if requested.get('pdf_dimension_correlation_required'):
         from ql5050px.pdf_dimensions import pdf_dimension_correlation_verified
         if not pdf_dimension_correlation_verified(data,reextract=True):issues.append('pdf_model_dimension_binding_unverified')
+    from ql5050px.pdf_dimensions import check_pdf_title_block, title_fields_requested
+    if 'pdf' in data.get('required_artifacts', ()) and title_fields_requested(data):
+        saved = data.get('pdf_title_block', {})
+        if saved.get('status') != 'verified' or check_pdf_title_block(data) != saved:
+            issues.append('pdf_title_block_unverified')
     for row in [data.get('source', {}), *artifacts.values()]:
         try:
             if not row or digest_file(row['path']) != row['sha256']: issues.append('source_or_artifact_changed')

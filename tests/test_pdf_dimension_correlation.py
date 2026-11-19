@@ -88,6 +88,28 @@ class PDFGeometryBackendTests(unittest.TestCase):
         self.assertTrue(pdf_dimension_correlation_verified(data,reextract=True))
         data['pdf_dimension_correlation']['associations'][0]['text']='999'
         self.assertFalse(pdf_dimension_correlation_verified(data,reextract=True))
+    def test_title_text_must_appear_near_reopened_note(self):
+        for matrix in ((1, 0, 0, 1), (-1, 0, 0, -1)):
+            with self.subTest(matrix=matrix):
+                self.assert_title_text_position(matrix)
+
+    def assert_title_text_position(self, matrix):
+        from ql5050px.pdf_dimensions import check_pdf_title_block
+        data = self.create_pdf(text_matrix=matrix)
+        field = {'value': '514', 'confirmed': True, 'source': 'fixture'}
+        data['requested'] = {'title_block': {'number': field}}
+        data['title_block'] = {'fields': {'number': field}, 'pending_template_fields': []}
+        note = {'kind': 'note', 'text': '514', 'reopened': True,
+                'requested': {'title_field': 'number', **field}, 'position_mm': [100, 200, 0]}
+        data['annotations'].append(note)
+        proof = check_pdf_title_block(data)
+        self.assertEqual(proof['status'], 'verified', proof)
+        self.assertEqual(proof['matches'][0]['field'], 'number')
+        note['position_mm'][0] += 20
+        failed = check_pdf_title_block(data)
+        self.assertEqual(failed['status'], 'pending')
+        self.assertEqual(failed['issues'][0]['issue'], 'title_pdf_text_missing_or_ambiguous')
+
     def test_native_position_change_invalidates_stored_binding(self):
         data=self.create_pdf();data['pdf_dimension_correlation']=correlate_pdf_dimensions(self.path,data)
         data['annotations'][0]['position_mm'][0]+=20
