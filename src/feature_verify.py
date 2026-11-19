@@ -737,13 +737,22 @@ def verify_part_features(
     }
 
 
+def _typed_if_com(obj: Any, interface: str) -> Any:
+    if obj is not None and hasattr(obj, "_oleobj_"):
+        import solidworks_generator as sw
+
+        return sw._as_interface(sw.ensure_solidworks_typelib(), obj, interface)
+    return obj
+
+
 def _read_active_cfg(model: Any) -> str | None:
     from ql5050px.native_machine import read_member
 
-    mgr = read_member(model, "ConfigurationManager")
+    model2 = _typed_if_com(model, "IModelDoc2")
+    mgr = _typed_if_com(read_member(model2, "ConfigurationManager"), "IConfigurationManager")
     if mgr is None:
         return None
-    cfg = read_member(mgr, "ActiveConfiguration")
+    cfg = _typed_if_com(read_member(mgr, "ActiveConfiguration"), "IConfiguration")
     if cfg is None:
         return None
     val = read_member(cfg, "Name")
@@ -766,7 +775,8 @@ def capture_part_features_native(
     if not isinstance(part_id, str) or not part_id.strip():
         raise ValueError("part_id 必须是非空字符串")
 
-    active_cfg = _read_active_cfg(model)
+    model2 = _typed_if_com(model, "IModelDoc2")
+    active_cfg = _read_active_cfg(model2)
     if expected_configuration is not None and active_cfg != expected_configuration:
         raise RuntimeError(
             f"当前激活配置 {active_cfg!r} 与预期配置 {expected_configuration!r} 不一致"
@@ -775,32 +785,43 @@ def capture_part_features_native(
     features: list[dict[str, Any]] = []
     bends: list[dict[str, Any]] = []
     bend_tokens = ("bend", "fold", "sketchedbend", "edgeflange", "miterflange", "sweptflange")
+    seen_keys: set[tuple[str, str]] = set()
 
-    feat = read_member(model, "FirstFeature")
-    steps = 0
-    while feat is not None and steps < 1024:
-        steps += 1
-        fname = str(read_member(feat, "Name") or "")
-        ftype = str(read_member(feat, "GetTypeName2") or "")
+    def _collect_feature(raw_feat: Any, *, parent_name: str | None = None) -> Any:
+        nonlocal features, bends
+        f_obj = _typed_if_com(raw_feat, "IFeature")
+        fname = str(read_member(f_obj, "Name") or "")
+        ftype = str(read_member(f_obj, "GetTypeName2") or "")
+        dedup_key = (fname, ftype)
+        if dedup_key in seen_keys:
+            return f_obj
+        seen_keys.add(dedup_key)
+
         suppressed = False
-        if hasattr(feat, "IsSuppressed2"):
+        if hasattr(f_obj, "IsSuppressed2"):
             try:
-                raw_sup = feat.IsSuppressed2(1, None)
-                suppressed = bool(raw_sup[0] if isinstance(raw_sup, tuple) else raw_sup)
+                raw_sup = f_obj.IsSuppressed2(1, None)
+                suppressed = bool(raw_sup[0] if isinstance(raw_sup, (tuple, list)) and raw_sup else raw_sup)
             except Exception:
-                suppressed = False
-        elif hasattr(feat, "IsSuppressed"):
-            suppressed = bool(read_member(feat, "IsSuppressed"))
+                try:
+                    suppressed = bool(read_member(f_obj, "IsSuppressed")) if hasattr(f_obj, "IsSuppressed") else False
+                except Exception:
+                    suppressed = False
+        elif hasattr(f_obj, "IsSuppressed"):
+            suppressed = bool(read_member(f_obj, "IsSuppressed"))
 
-        code = _read_feature_error_code(feat)
+        code = _read_feature_error_code(f_obj)
 
         dims: dict[str, float] = {}
-        disp = read_member(feat, "GetFirstDisplayDimension") if hasattr(feat, "GetFirstDisplayDimension") else None
+        dim_units: dict[str, str] = {}
+        disp = read_member(f_obj, "GetFirstDisplayDimension") if hasattr(f_obj, "GetFirstDisplayDimension") else None
         d_steps = 0
         while disp is not None and d_steps < 128:
             d_steps += 1
+            disp = _typed_if_com(disp, "IDisplayDimension")
             try:
-                dim_obj = disp.GetDimension2(0) if hasattr(disp, "GetDimension2") else None
+                raw_dim = disp.GetDimension2(0) if hasattr(disp, "GetDimension2") else None
+                dim_obj = _typed_if_com(raw_dim, "IDimension")
                 if dim_obj is not None:
                     full_name = str(read_member(dim_obj, "FullName") or "")
                     dim_type = int(read_member(dim_obj, "GetType"))
@@ -809,29 +830,36 @@ def capture_part_features_native(
                         key = "@".join(full_name.split("@")[:2]) if "@" in full_name else full_name
                         if dim_type == 0:
                             dims[key] = round(sys_val * 1000.0, 6)
+                            dim_units[key] = "mm"
                         elif dim_type == 1:
                             dims[key] = round(math.degrees(sys_val), 6)
+                            dim_units[key] = "deg"
                         else:
                             dims[key] = round(sys_val, 6)
+                            dim_units[key] = "raw"
             except Exception:
                 pass
             try:
-                disp = feat.GetNextDisplayDimension(disp)
+                disp = f_obj.GetNextDisplayDimension(disp)
             except TypeError:
-                disp = read_member(feat, "GetNextDisplayDimension")
+                disp = read_member(f_obj, "GetNextDisplayDimension")
             except Exception:
                 disp = None
 
-        features.append(
-            {
-                "name": fname,
-                "type": ftype,
-                "suppressed": suppressed,
-                "error_code": code,
-                "dimensions": dims,
-            }
-        )
-        if any(tok in ftype.casefold() for tok in bend_tokens):
+        row: dict[str, Any] = {
+            "name": fname,
+            "type": ftype,
+            "suppressed": suppressed,
+            "error_code": code,
+            "dimensions": dims,
+            "dimension_units": dim_units,
+        }
+        if parent_name:
+            row["parent_feature"] = parent_name
+        features.append(row)
+
+        ft_low = ftype.casefold()
+        if "folder" not in ft_low and any(tok in ft_low for tok in bend_tokens):
             bends.append(
                 {
                     "id": fname,
@@ -840,15 +868,43 @@ def capture_part_features_native(
                     "error_code": code,
                 }
             )
-        feat = read_member(feat, "GetNextFeature")
+        return f_obj
+
+    feat = read_member(model2, "FirstFeature")
+    steps = 0
+    while feat is not None and steps < 1024:
+        steps += 1
+        feat_typed = _collect_feature(feat)
+        parent_nm = str(read_member(feat_typed, "Name") or "")
+        if hasattr(feat_typed, "GetFirstSubFeature"):
+            try:
+                sub = read_member(feat_typed, "GetFirstSubFeature")
+                sub_steps = 0
+                while sub is not None and sub_steps < 128:
+                    sub_steps += 1
+                    sub_typed = _collect_feature(sub, parent_name=parent_nm)
+                    sub = read_member(sub_typed, "GetNextSubFeature")
+            except Exception:
+                pass
+        feat = read_member(feat_typed, "GetNextFeature")
 
     holes: list[dict[str, Any]] = []
-    if hasattr(model, "GetBodies2"):
-        bodies = model.GetBodies2(0, False) or ()
-        for b_idx, body in enumerate(bodies):
+    part_obj = model2
+    if hasattr(model, "_oleobj_"):
+        doc_type = 1
+        try:
+            doc_type = int(read_member(model2, "GetType") or 0)
+        except Exception:
+            doc_type = 0
+        part_obj = _typed_if_com(model, "IPartDoc") if doc_type == 1 else None
+    if part_obj is not None and hasattr(part_obj, "GetBodies2"):
+        bodies = part_obj.GetBodies2(0, False) or ()
+        for b_idx, raw_body in enumerate(bodies):
+            body = _typed_if_com(raw_body, "IBody2")
             faces = read_member(body, "GetFaces") or ()
-            for f_idx, face in enumerate(faces):
-                surf = read_member(face, "GetSurface")
+            for f_idx, raw_face in enumerate(faces):
+                face = _typed_if_com(raw_face, "IFace2")
+                surf = _typed_if_com(read_member(face, "GetSurface"), "ISurface")
                 if surf is None or not bool(read_member(surf, "IsCylinder")):
                     continue
                 params = list(read_member(surf, "CylinderParams") or ())

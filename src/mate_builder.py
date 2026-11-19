@@ -434,6 +434,68 @@ class MockMateBuilderPort:
         self._rebuild_succeeds = True
 
 
+_NATIVE_MATE_TYPE_MAP: dict[str, str] = {
+    "matecoincident": "coincident",
+    "coincident": "coincident",
+    "mateconcentric": "concentric",
+    "concentric": "concentric",
+    "matedistancedim": "distance",
+    "matedistance": "distance",
+    "distance": "distance",
+    "mateangledim": "angle",
+    "mateplanarangledim": "angle",
+    "planarangledim": "angle",
+    "mateangle": "angle",
+    "angle": "angle",
+    "mateparallel": "parallel",
+    "parallel": "parallel",
+    "mateperpendicular": "perpendicular",
+    "perpendicular": "perpendicular",
+    "matetangent": "tangent",
+    "tangent": "tangent",
+    "matelock": "lock",
+    "lock": "lock",
+}
+
+_MATE_REF_TYPE_MAP: dict[int, str] = {
+    1: "EDGE",
+    2: "FACE",
+    3: "VERTEX",
+    4: "PLANE",
+    5: "AXIS",
+    6: "POINT",
+    62: "LINE",
+}
+
+
+def _normalize_native_mate_type(kind: str) -> str:
+    folded = str(kind or "").strip().casefold()
+    if folded in _NATIVE_MATE_TYPE_MAP:
+        return _NATIVE_MATE_TYPE_MAP[folded]
+    stripped = str(kind or "").strip()
+    if stripped.lower().startswith("mate") and len(stripped) > 4:
+        return stripped[4:].lower()
+    return folded or "coincident"
+
+
+def _is_feat_suppressed(feat: Any) -> bool:
+    from ql5050px.native_machine import read_member
+
+    if hasattr(feat, "IsSuppressed2"):
+        try:
+            raw_sup = feat.IsSuppressed2(1, None)
+            val = raw_sup[0] if isinstance(raw_sup, (tuple, list)) and raw_sup else raw_sup
+            return bool(val)
+        except Exception:
+            pass
+    if hasattr(feat, "IsSuppressed"):
+        try:
+            return bool(read_member(feat, "IsSuppressed"))
+        except Exception:
+            return False
+    return False
+
+
 class SolidWorksMateBuilderPort:
     """SolidWorks 原生装配组件替换与配合修改端口（延迟导入 COM）。
 
@@ -448,10 +510,16 @@ class SolidWorksMateBuilderPort:
         self.app = app
         self.driver = driver
         self._asm = None
+        self._model_doc2 = None
 
     def _guard(self) -> None:
         if self.driver is not None and hasattr(self.driver, "guard"):
             self.driver.guard()
+
+    def _model2(self) -> Any:
+        if self._model_doc2 is None:
+            self._model_doc2 = _typed_if_com(self.model, "IModelDoc2")
+        return self._model_doc2
 
     def _assembly(self) -> Any:
         if self._asm is None:
@@ -463,6 +531,7 @@ class SolidWorksMateBuilderPort:
 
         self._guard()
         asm = self._assembly()
+        model2 = self._model2()
         path = str(op.get("path") or "")
         cfg = str(op.get("configuration") or "")
         transform = op.get("transform_mm")
@@ -480,19 +549,20 @@ class SolidWorksMateBuilderPort:
             arr[9:12] = [float(v) / 1000.0 for v in arr[9:12]]
             comp.Transform2 = math_transform(self.app.GetMathUtility(), arr)
         if op.get("fixed"):
-            self.model.ClearSelection2(True)
+            model2.ClearSelection2(True)
             comp.Select4(False, None, False)
             asm.FixComponent()
-            self.model.ClearSelection2(True)
+            model2.ClearSelection2(True)
 
     def replace_component(self, op: dict[str, Any]) -> None:
         self._guard()
         asm = self._assembly()
+        model2 = self._model2()
         comp = asm.GetComponentByName(op["component"])
         if comp is None:
             raise RuntimeError(f"装配体中找不到组件 {op['component']!r}")
         comp_typed = _typed_if_com(comp, "IComponent2")
-        self.model.ClearSelection2(True)
+        model2.ClearSelection2(True)
         if not comp_typed.Select4(False, None, False):
             raise RuntimeError(f"无法选中组件 {op['component']!r} 进行替换")
         ok = asm.ReplaceComponents2(
@@ -502,16 +572,21 @@ class SolidWorksMateBuilderPort:
             0,
             bool(op.get("reattach", True)),
         )
-        self.model.ClearSelection2(True)
+        model2.ClearSelection2(True)
         if not ok:
             raise RuntimeError(f"ReplaceComponents2 替换组件 {op['component']!r} 失败")
 
     def _select_mate_references(self, references: list[dict[str, Any]]) -> None:
         from ql5050px.native_machine import read_member
 
-        self.model.ClearSelection2(True)
-        asm_title = str(read_member(self.model, "GetTitle") or "").rsplit(".", 1)[0]
-        ext = self.model.Extension
+        model2 = self._model2()
+        model2.ClearSelection2(True)
+        asm_title_raw = str(read_member(model2, "GetTitle") or "")
+        if asm_title_raw.casefold().endswith(".sldasm"):
+            asm_title = asm_title_raw[:-7]
+        else:
+            asm_title = asm_title_raw.rsplit(".", 1)[0]
+        ext = _typed_if_com(read_member(model2, "Extension"), "IModelDocExtension")
         for ref in references:
             ent = str(ref["entity"])
             comp = str(ref["component"])
@@ -520,11 +595,82 @@ class SolidWorksMateBuilderPort:
             if not ext.SelectByID2(sel_id, etype, 0.0, 0.0, 0.0, True, 1, None, 0):
                 raise RuntimeError(f"配合参考实体选择失败：{sel_id} ({etype})")
 
+    def _list_mate_features(self) -> list[tuple[str, Any]]:
+        from ql5050px.native_machine import read_member
+
+        model2 = self._model2()
+        result: list[tuple[str, Any]] = []
+        if not hasattr(model2, "FirstFeature"):
+            return result
+        top = read_member(model2, "FirstFeature")
+        steps = 0
+        while top is not None and steps < 512:
+            steps += 1
+            t_feat = _typed_if_com(top, "IFeature")
+            if str(read_member(t_feat, "GetTypeName2") or "") == "MateGroup":
+                sub = read_member(t_feat, "GetFirstSubFeature")
+                sub_steps = 0
+                while sub is not None and sub_steps < 512:
+                    sub_steps += 1
+                    s_feat = _typed_if_com(sub, "IFeature")
+                    kind = str(read_member(s_feat, "GetTypeName2") or "")
+                    if kind.startswith("Mate"):
+                        result.append((str(read_member(s_feat, "Name") or ""), s_feat))
+                    sub = read_member(s_feat, "GetNextSubFeature")
+            top = read_member(t_feat, "GetNextFeature")
+        return result
+
+    def _find_mate_feature(self, mate_id: str) -> Any:
+        asm = self._assembly()
+        found = asm.FeatureByName(mate_id) if hasattr(asm, "FeatureByName") else None
+        if found is not None:
+            return _typed_if_com(found, "IFeature")
+        for name, s_feat in self._list_mate_features():
+            if name == mate_id:
+                return s_feat
+        return None
+
+    def _delete_mate_feature(self, feat: Any) -> bool:
+        from ql5050px.native_machine import read_member
+
+        model2 = self._model2()
+        model2.ClearSelection2(True)
+        ext = _typed_if_com(read_member(model2, "Extension"), "IModelDocExtension")
+        selected = False
+        if hasattr(feat, "_oleobj_"):
+            try:
+                selected = bool(_typed_if_com(feat, "IEntity").Select4(False, None))
+            except Exception:
+                selected = False
+        if not selected and hasattr(feat, "Select2"):
+            try:
+                selected = bool(feat.Select2(False, 0))
+            except Exception:
+                selected = False
+        if not selected and hasattr(ext, "SelectByID2"):
+            try:
+                fname = str(read_member(feat, "Name") or "")
+                if fname:
+                    selected = bool(ext.SelectByID2(fname, "MATE", 0.0, 0.0, 0.0, False, 0, None, 0))
+            except Exception:
+                selected = False
+        deleted = False
+        if selected and hasattr(ext, "DeleteSelection2"):
+            try:
+                deleted = bool(ext.DeleteSelection2(0))
+            except Exception:
+                deleted = False
+        model2.ClearSelection2(True)
+        read_member(model2, "EditRebuild3")
+        return deleted
+
     def _add_mate_native(self, mate: dict[str, Any]) -> None:
         from feature_modify import _read_feature_error_code
         from ql5050px.native_machine import read_member
 
         asm = self._assembly()
+        model2 = self._model2()
+        before_names = {name for name, _ in self._list_mate_features()}
         self._select_mate_references(mate["references"])
         mtype_code = SUPPORTED_MATE_TYPES[str(mate["type"]).lower()]
         alignment = int(mate.get("alignment", 0))
@@ -551,25 +697,34 @@ class SolidWorksMateBuilderPort:
         mate_obj = res[0] if isinstance(res, tuple) else res
         # SW2025 swAddMateError_e: 1 == swAddMateError_NoError; 0 == ErrorUnknown; 5 == OverDefinedAssembly
         err_code = int(res[1]) if isinstance(res, tuple) and len(res) > 1 else (1 if mate_obj is not None else 0)
-        self.model.ClearSelection2(True)
-        read_member(self.model, "EditRebuild3")
+        model2.ClearSelection2(True)
+        read_member(model2, "EditRebuild3")
+
+        added = [f for name, f in self._list_mate_features() if name not in before_names]
+        feat = added[-1] if added else (_typed_if_com(mate_obj, "IFeature") if mate_obj is not None else None)
 
         feat_err = 0
-        if mate_obj is not None:
-            feat = _typed_if_com(mate_obj, "IFeature")
-            try:
-                feat.Name = mate["id"]
-            except Exception:
-                pass
+        if feat is not None:
             try:
                 feat_err = _read_feature_error_code(feat)
             except Exception:
                 feat_err = 0
 
         if mate_obj is None or err_code != 1 or feat_err != 0:
+            if feat is not None:
+                try:
+                    self._delete_mate_feature(feat)
+                except Exception:
+                    pass
             raise RuntimeError(
                 f"原生配合 {mate['id']!r} 求解失败：AddMate5 status={err_code} (1=NoError), feature_err={feat_err}"
             )
+
+        if feat is not None:
+            try:
+                feat.Name = mate["id"]
+            except Exception:
+                pass
 
     def create_mate(self, mate: dict[str, Any]) -> None:
         self._guard()
@@ -577,36 +732,118 @@ class SolidWorksMateBuilderPort:
 
     def repair_mate(self, mate: dict[str, Any]) -> None:
         self._guard()
-        asm = self._assembly()
-        existing = asm.FeatureByName(mate["id"]) if hasattr(asm, "FeatureByName") else None
+        existing = self._find_mate_feature(mate["id"])
         if existing is not None:
-            self.model.ClearSelection2(True)
-            if not existing.Select2(False, 0) or not self.model.Extension.DeleteSelection2(0):
+            if not self._delete_mate_feature(existing):
                 raise RuntimeError(f"无法替换孤立副本中旧的断裂配合 {mate['id']!r}")
         self._add_mate_native(mate)
 
     def suppress_mate(self, mate_id: str) -> None:
         self._guard()
-        asm = self._assembly()
-        feat = asm.FeatureByName(mate_id) if hasattr(asm, "FeatureByName") else None
-        if feat is None:
+        model2 = self._model2()
+        feat_typed = self._find_mate_feature(mate_id)
+        if feat_typed is None:
             raise RuntimeError(f"找不到待压缩配合：{mate_id!r}")
-        feat_typed = _typed_if_com(feat, "IFeature")
+        suppressed_ok = False
         if hasattr(feat_typed, "SetSuppression2"):
-            ok = feat_typed.SetSuppression2(0, 2, None)
-            if not ok:
-                raise RuntimeError(f"压缩配合 {mate_id!r} 失败")
-        else:
-            self.model.ClearSelection2(True)
-            feat_typed.Select2(False, 0)
-            self.model.EditSuppress2()
-            self.model.ClearSelection2(True)
+            try:
+                raw_ok = feat_typed.SetSuppression2(0, 2, None)
+                suppressed_ok = bool(
+                    raw_ok[0] if isinstance(raw_ok, (tuple, list)) and raw_ok else raw_ok
+                )
+            except Exception:
+                suppressed_ok = False
+        if not suppressed_ok and hasattr(model2, "EditSuppress2"):
+            model2.ClearSelection2(True)
+            if hasattr(feat_typed, "Select2"):
+                feat_typed.Select2(False, 0)
+            res = model2.EditSuppress2()
+            model2.ClearSelection2(True)
+            suppressed_ok = bool(res) if res is not None else True
+        if not suppressed_ok:
+            raise RuntimeError(f"压缩配合 {mate_id!r} 失败")
 
     def rebuild(self) -> bool:
         from ql5050px.native_machine import read_member
 
         self._guard()
-        return bool(read_member(self.model, "EditRebuild3"))
+        return bool(read_member(self._model2(), "EditRebuild3"))
+
+    def _extract_mate_references(self, feat: Any) -> list[dict[str, Any]]:
+        from ql5050px.native_machine import read_member
+
+        refs: list[dict[str, Any]] = []
+        raw_spec = None
+        if hasattr(feat, "GetSpecificFeature2"):
+            try:
+                raw_spec = read_member(feat, "GetSpecificFeature2")
+            except Exception:
+                raw_spec = None
+        if raw_spec is None:
+            return refs
+        mate = _typed_if_com(raw_spec, "IMate2")
+        if not hasattr(mate, "GetMateEntityCount") or not hasattr(mate, "MateEntity"):
+            return refs
+        try:
+            count = int(read_member(mate, "GetMateEntityCount") or 0)
+        except Exception:
+            return refs
+        for idx in range(max(0, count)):
+            try:
+                me = _typed_if_com(mate.MateEntity(idx), "IMateEntity2")
+                if me is None:
+                    refs.append(
+                        {
+                            "component": "",
+                            "entity": f"entity_{idx}",
+                            "entity_type": "UNKNOWN",
+                            "missing": True,
+                        }
+                    )
+                    continue
+                raw_rc = read_member(me, "ReferenceComponent") if hasattr(me, "ReferenceComponent") else None
+                rc = _typed_if_com(raw_rc, "IComponent2")
+                comp_name = str(read_member(rc, "Name2") or "") if rc is not None else ""
+
+                raw_rt = None
+                for attr in ("ReferenceType2", "ReferenceType"):
+                    if hasattr(me, attr):
+                        try:
+                            raw_rt = read_member(me, attr)
+                            break
+                        except Exception:
+                            raw_rt = None
+                if isinstance(raw_rt, int):
+                    etype = _MATE_REF_TYPE_MAP.get(raw_rt, f"REF_{raw_rt}")
+                elif raw_rt is not None:
+                    etype = str(raw_rt)
+                else:
+                    etype = "UNKNOWN"
+
+                raw_ent = read_member(me, "Reference") if hasattr(me, "Reference") else None
+                ent_name = f"entity_{idx}"
+                if raw_ent is not None:
+                    for name_attr in ("Name", "ModelName"):
+                        try:
+                            val = getattr(raw_ent, name_attr, None)
+                            if callable(val):
+                                val = val()
+                            if isinstance(val, str) and val.strip():
+                                ent_name = val.strip()
+                                break
+                        except Exception:
+                            continue
+                row: dict[str, Any] = {
+                    "component": comp_name,
+                    "entity": ent_name,
+                    "entity_type": etype,
+                }
+                if raw_ent is None:
+                    row["missing"] = True
+                refs.append(row)
+            except Exception:
+                continue
+        return refs
 
     def get_assembly_state(self) -> dict[str, Any]:
         from feature_modify import _read_feature_error_code
@@ -614,19 +851,20 @@ class SolidWorksMateBuilderPort:
 
         self._guard()
         asm = self._assembly()
+        model2 = self._model2()
         comps: list[dict[str, Any]] = []
         for raw_c in list(asm.GetComponents(True) or ()):
             c = _typed_if_com(raw_c, "IComponent2")
             comps.append(
                 {
                     "id": str(read_member(c, "Name2") or ""),
-                    "suppressed": bool(c.IsSuppressed()) if hasattr(c, "IsSuppressed") else False,
-                    "fixed": bool(c.IsFixed()) if hasattr(c, "IsFixed") else False,
+                    "suppressed": bool(read_member(c, "IsSuppressed")) if hasattr(c, "IsSuppressed") else False,
+                    "fixed": bool(read_member(c, "IsFixed")) if hasattr(c, "IsFixed") else False,
                 }
             )
 
         mates: list[dict[str, Any]] = []
-        top = read_member(self.model, "FirstFeature")
+        top = read_member(model2, "FirstFeature")
         steps = 0
         while top is not None and steps < 512:
             steps += 1
@@ -639,12 +877,15 @@ class SolidWorksMateBuilderPort:
                     s_feat = _typed_if_com(sub, "IFeature")
                     kind = str(read_member(s_feat, "GetTypeName2") or "")
                     if kind.startswith("Mate"):
+                        suppressed = _is_feat_suppressed(s_feat)
                         code = _read_feature_error_code(s_feat)
+                        refs = self._extract_mate_references(s_feat)
                         mates.append(
                             {
                                 "id": str(read_member(s_feat, "Name") or ""),
-                                "type": kind.removeprefix("Mate").lower() or "coincident",
-                                "references": [],
+                                "type": _normalize_native_mate_type(kind),
+                                "references": refs,
+                                "suppressed": suppressed,
                                 "error_code": code,
                             }
                         )
@@ -652,7 +893,7 @@ class SolidWorksMateBuilderPort:
             top = read_member(t_feat, "GetNextFeature")
 
         return {
-            "assembly_id": str(read_member(self.model, "GetTitle") or ""),
+            "assembly_id": str(read_member(model2, "GetTitle") or ""),
             "components": comps,
             "mates": mates,
         }

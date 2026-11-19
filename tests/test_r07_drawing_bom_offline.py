@@ -713,6 +713,72 @@ class R07DrawingAndBomOfflineTests(unittest.TestCase):
         self.assertEqual(descs["滚筒A"], "SUS304")
         self.assertEqual(descs["横梁B"], "Q235B 矩形管")
 
+        # 4. 验证 _read_custom_prop 过滤 "材质 <未指定>" 及 "SW-Material@..." 表达式并保留 PartCategory 真实值
+        mgr_unassigned = SimpleNamespace(
+            Get6=lambda name, _use: (2, '"SW-Material@机架纵梁.SLDPRT"', "材质 <未指定>", True, False)
+            if name in ("Material", "材料")
+            else ((2, "方管", "方管", True, False) if name == "PartCategory" else (1, "", "", True, False))
+        )
+        asm_unassigned = SimpleNamespace(
+            GetType=lambda: 2,
+            GetComponents=lambda _top: [_mk_comp("机架纵梁", mgr_unassigned)],
+        )
+        self.assertEqual(collect_component_descriptions(asm_unassigned), {"机架纵梁": "方管"})
+
+        # 5. 验证 populate_bom_table_descriptions 对 204 属性绑定列切换为 UserDefined(0)、保留表头及已有说明
+        class _SwitchableBomTable:
+            def __init__(self):
+                self.col_types = {0: 202, 1: 201, 2: 204, 3: 203}
+                self.col_titles = {0: "项目号", 1: "零件号", 2: "说明", 3: "数量"}
+                self.cells = {
+                    (0, 0): "项目号", (0, 1): "零件号", (0, 2): "说明", (0, 3): "数量",
+                    (1, 0): "1", (1, 1): "已有件", (1, 2): "原说明", (1, 3): "1",
+                    (2, 0): "2", (2, 1): "机架纵梁", (2, 2): "", (2, 3): "2",
+                }
+
+            def GetColumnType3(self, idx, _hid):
+                return (self.col_types[idx], '$PRP:"Description"' if self.col_types[idx] == 204 else "", 0)
+
+            def GetColumnTitle2(self, idx, _hid):
+                return self.col_titles[idx]
+
+            def SetColumnType3(self, idx, ctype, _hid, _prop):
+                self.col_types[idx] = ctype
+                # 模拟切换列类型时清空绑定列历史内容
+                for r in (1, 2):
+                    self.cells[(r, idx)] = ""
+                return 0
+
+            def SetColumnTitle2(self, idx, title, _hid):
+                self.col_titles[idx] = title
+                self.cells[(0, idx)] = title
+                return True
+
+            def SetText(self, r, c, txt):
+                self.cells[(r, c)] = str(txt)
+
+            def DisplayedText(self, r, c):
+                return self.cells.get((r, c), "")
+
+            def Text(self, r, c):
+                return self.cells.get((r, c), "")
+
+        sw_tbl = _SwitchableBomTable()
+        raw_bom = [
+            ["项目号", "零件号", "说明", "数量"],
+            ["1", "已有件", "原说明", "1"],
+            ["2", "机架纵梁", "", "2"],
+        ]
+        updated_bom, desc_rep = populate_bom_table_descriptions(
+            sw_tbl, raw_bom, model_descriptions={"机架纵梁": "方管"}
+        )
+        self.assertEqual(sw_tbl.col_types[2], 0)
+        self.assertEqual(sw_tbl.col_titles[2], "说明")
+        self.assertEqual(sw_tbl.cells[(1, 2)], "原说明")
+        self.assertEqual(sw_tbl.cells[(2, 2)], "方管")
+        self.assertEqual(updated_bom[2][2], "方管")
+        self.assertEqual(desc_rep["missing_descriptions"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

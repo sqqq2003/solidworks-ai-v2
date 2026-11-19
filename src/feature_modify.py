@@ -595,6 +595,14 @@ def _read_feature_error_code(feature: Any) -> int:
     return 0
 
 
+def _typed_if_com(obj: Any, interface: str) -> Any:
+    if obj is not None and hasattr(obj, "_oleobj_"):
+        import solidworks_generator as sw
+
+        return sw._as_interface(sw.ensure_solidworks_typelib(), obj, interface)
+    return obj
+
+
 class SolidWorksFeaturePort:
     """SolidWorks 原生特征参数修改端口（延迟导入 COM，仅作用于已打开的受管工作副本）。"""
 
@@ -604,17 +612,24 @@ class SolidWorksFeaturePort:
         self.model = model
         self.driver = driver
         self._tracked_parameters = list(tracked_parameters or ())
+        self._model_doc2 = None
 
     def _guard(self) -> None:
         if self.driver is not None and hasattr(self.driver, "guard"):
             self.driver.guard()
 
+    def _model2(self) -> Any:
+        if self._model_doc2 is None:
+            self._model_doc2 = _typed_if_com(self.model, "IModelDoc2")
+        return self._model_doc2
+
     def active_configuration(self) -> str:
         from ql5050px.native_machine import read_member
 
         self._guard()
-        mgr = read_member(self.model, "ConfigurationManager")
-        cfg = read_member(mgr, "ActiveConfiguration")
+        model2 = self._model2()
+        mgr = _typed_if_com(read_member(model2, "ConfigurationManager"), "IConfigurationManager")
+        cfg = _typed_if_com(read_member(mgr, "ActiveConfiguration"), "IConfiguration")
         name = str(read_member(cfg, "Name") or "").strip()
         if not name:
             raise RuntimeError("未能读取当前激活配置名称")
@@ -640,7 +655,7 @@ class SolidWorksFeaturePort:
         from ql5050px.native_machine import read_member
 
         self._guard()
-        dim = self.model.Parameter(parameter)
+        dim = _typed_if_com(self._model2().Parameter(parameter), "IDimension")
         if dim is None:
             raise RuntimeError(f"无法定位原生尺寸参数：{parameter!r}")
         raw_val = float(read_member(dim, "SystemValue"))
@@ -654,11 +669,12 @@ class SolidWorksFeaturePort:
         self._guard()
         if self.active_configuration() != configuration:
             raise RuntimeError(f"激活配置与目标配置 {configuration!r} 不一致，拒绝写入")
-        dim = self.model.Parameter(parameter)
+        model2 = self._model2()
+        dim = _typed_if_com(model2.Parameter(parameter), "IDimension")
         if dim is None:
             raise RuntimeError(f"无法定位原生尺寸参数：{parameter!r}")
         val_si = self._to_si(value, unit)
-        configs = tuple(read_member(self.model, "GetConfigurationNames") or ())
+        configs = tuple(read_member(model2, "GetConfigurationNames") or ())
         if configs == (configuration,):
             dim.SystemValue = val_si
         else:
@@ -672,31 +688,43 @@ class SolidWorksFeaturePort:
         from ql5050px.native_machine import read_member
 
         self._guard()
-        if force and hasattr(self.model, "ForceRebuild3"):
-            return bool(self.model.ForceRebuild3(False))
-        return bool(read_member(self.model, "EditRebuild3"))
+        model2 = self._model2()
+        if force and hasattr(model2, "ForceRebuild3"):
+            return bool(model2.ForceRebuild3(False))
+        return bool(read_member(model2, "EditRebuild3"))
 
     def list_feature_states(self) -> list[dict[str, Any]]:
         from ql5050px.native_machine import read_member
 
         self._guard()
         states: list[dict[str, Any]] = []
-        feat = read_member(self.model, "FirstFeature")
-        steps = 0
-        while feat is not None and steps < 1024:
-            steps += 1
-            name = str(read_member(feat, "Name") or "")
-            feat_type = str(read_member(feat, "GetTypeName2") or "")
+        seen_keys: set[tuple[str, str]] = set()
+
+        def _collect_state(raw_feat: Any) -> Any:
+            f_obj = _typed_if_com(raw_feat, "IFeature")
+            name = str(read_member(f_obj, "Name") or "")
+            feat_type = str(read_member(f_obj, "GetTypeName2") or "")
+            dedup_key = (name, feat_type)
+            if dedup_key in seen_keys:
+                return f_obj
+            seen_keys.add(dedup_key)
+
             suppressed = False
-            if hasattr(feat, "IsSuppressed2"):
+            if hasattr(f_obj, "IsSuppressed2"):
                 try:
-                    raw_sup = feat.IsSuppressed2(1, None)
-                    suppressed = bool(raw_sup[0] if isinstance(raw_sup, tuple) else raw_sup)
+                    raw_sup = f_obj.IsSuppressed2(1, None)
+                    suppressed = bool(
+                        raw_sup[0] if isinstance(raw_sup, (tuple, list)) and raw_sup else raw_sup
+                    )
                 except Exception:
-                    suppressed = False
-            elif hasattr(feat, "IsSuppressed"):
-                suppressed = bool(read_member(feat, "IsSuppressed"))
-            code = _read_feature_error_code(feat)
+                    try:
+                        suppressed = bool(read_member(f_obj, "IsSuppressed")) if hasattr(f_obj, "IsSuppressed") else False
+                    except Exception:
+                        suppressed = False
+            elif hasattr(f_obj, "IsSuppressed"):
+                suppressed = bool(read_member(f_obj, "IsSuppressed"))
+
+            code = _read_feature_error_code(f_obj)
             states.append(
                 {
                     "name": name,
@@ -706,7 +734,24 @@ class SolidWorksFeaturePort:
                     "suppressed": suppressed,
                 }
             )
-            feat = read_member(feat, "GetNextFeature")
+            return f_obj
+
+        feat = read_member(self._model2(), "FirstFeature")
+        steps = 0
+        while feat is not None and steps < 1024:
+            steps += 1
+            feat_typed = _collect_state(feat)
+            if hasattr(feat_typed, "GetFirstSubFeature"):
+                try:
+                    sub = read_member(feat_typed, "GetFirstSubFeature")
+                    sub_steps = 0
+                    while sub is not None and sub_steps < 128:
+                        sub_steps += 1
+                        sub_typed = _collect_state(sub)
+                        sub = read_member(sub_typed, "GetNextSubFeature")
+                except Exception:
+                    pass
+            feat = read_member(feat_typed, "GetNextFeature")
         return states
 
     def checkpoint(self) -> dict[str, Any]:
@@ -714,9 +759,10 @@ class SolidWorksFeaturePort:
 
         self._guard()
         cfg = self.active_configuration()
+        model2 = self._model2()
         saved_si: dict[str, float] = {}
         for name in self._tracked_parameters:
-            dim = self.model.Parameter(name)
+            dim = _typed_if_com(model2.Parameter(name), "IDimension")
             if dim is not None:
                 saved_si[name] = float(read_member(dim, "SystemValue"))
         return {"configuration": cfg, "parameters_si": saved_si}
@@ -726,9 +772,10 @@ class SolidWorksFeaturePort:
 
         self._guard()
         cfg = checkpoint["configuration"]
-        configs = tuple(read_member(self.model, "GetConfigurationNames") or ())
+        model2 = self._model2()
+        configs = tuple(read_member(model2, "GetConfigurationNames") or ())
         for name, val_si in checkpoint["parameters_si"].items():
-            dim = self.model.Parameter(name)
+            dim = _typed_if_com(model2.Parameter(name), "IDimension")
             if dim is None:
                 raise RuntimeError(f"回滚时无法定位尺寸参数：{name!r}")
             if configs == (cfg,):

@@ -291,12 +291,14 @@ def test_capture_part_features_native_readonly():
         def GetFaces(self):
             return [SimpleNamespace(GetSurface=lambda: FakeSurf())]
 
+    f0 = FakeFeat("历史记录", "HistoryFolder")
     f1 = FakeFeat("基体法兰1", "BaseFlange", [FakeDim("D1@基体法兰1@part", 0, 0.0025)])
     f2 = FakeFeat("折弯1", "SketchedBend", [FakeDim("D1@折弯1@part", 1, 1.5707963267948966)])
+    f0._next = f1
     f1._next = f2
     model = SimpleNamespace(
         ConfigurationManager=SimpleNamespace(ActiveConfiguration=SimpleNamespace(Name="默认")),
-        FirstFeature=lambda: f1,
+        FirstFeature=lambda: f0,
         GetBodies2=lambda kind, include: [FakeBody()],
     )
 
@@ -307,9 +309,14 @@ def test_capture_part_features_native_readonly():
     assert snap["capture_mode"] == "readonly_native"
     assert snap["cad_executed"] is False
     assert snap["production_approved"] is False
-    assert snap["features"][0]["dimensions"]["D1@基体法兰1"] == pytest.approx(2.5)
-    assert snap["features"][1]["dimensions"]["D1@折弯1"] == pytest.approx(90.0)
-    assert len(snap["bends"]) == 1
+    base_f = next(f for f in snap["features"] if f["name"] == "基体法兰1")
+    bend_f = next(f for f in snap["features"] if f["name"] == "折弯1")
+    assert base_f["dimensions"]["D1@基体法兰1"] == pytest.approx(2.5)
+    assert base_f["dimension_units"]["D1@基体法兰1"] == "mm"
+    assert bend_f["dimensions"]["D1@折弯1"] == pytest.approx(90.0)
+    assert bend_f["dimension_units"]["D1@折弯1"] == "deg"
+    # HistoryFolder 等文件夹绝不能误判为折弯特征
+    assert [b["id"] for b in snap["bends"]] == ["折弯1"]
     assert snap["holes"][0]["diameter_mm"] == pytest.approx(10.0)
 
 

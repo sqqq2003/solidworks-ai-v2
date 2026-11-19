@@ -67,6 +67,17 @@ def _read_table_cells(native_table, rows, cols):
     return cells
 
 
+def _is_placeholder_desc(val):
+    s = sanitize_bom_text(val)
+    if not s or s == '-':
+        return True
+    folded = s.casefold()
+    stripped_u = s.lstrip('"').upper()
+    if stripped_u.startswith(('$PRP', 'SW-')):
+        return True
+    return ('<未指定>' in s) or ('not specified' in folded)
+
+
 def _read_custom_prop(ext, config_name, prop_name, module=None):
     try:
         mgr = ext.CustomPropertyManager(config_name)
@@ -83,15 +94,24 @@ def _read_custom_prop(ext, config_name, prop_name, module=None):
             res = fn(prop_name, False)
             if isinstance(res, tuple):
                 str_vals = [sanitize_bom_text(item) for item in res if isinstance(item, str)]
-                # 优先取 ResolvedValOut（第二个字符串），再回退 ValOut
-                candidates = [str_vals[1], str_vals[0]] if len(str_vals) >= 2 else str_vals
+                # Get6/Get5/Get4 返回 [ValOut, ResolvedValOut]：仅当 ResolvedValOut 为空时才可看 ValOut；
+                # 若 ResolvedValOut 已明确为未指定占位符，禁止回退到原始表达式 ValOut（如 "SW-Material@..."）
+                if len(str_vals) >= 2:
+                    raw_val, resolved_val = str_vals[0], str_vals[1]
+                    if resolved_val:
+                        candidates = [resolved_val]
+                    else:
+                        candidates = [raw_val]
+                else:
+                    candidates = str_vals
             elif isinstance(res, str):
                 candidates = [sanitize_bom_text(res)]
             else:
                 candidates = []
             for val in candidates:
-                if val and val not in {'<未指定>', '-'}:
+                if not _is_placeholder_desc(val):
                     return val
+            return ''
         except Exception:
             continue
     return ''
@@ -185,12 +205,15 @@ def populate_bom_table_descriptions(
     if desc_col is None:
         return cells, {'filled': filled, 'missing_descriptions': [], 'reason': 'bom_has_no_description_column'}
     updated = [list(r) for r in cells]
+    existing_values = {}
+    planned_writes = []
     for r_idx in range(1, len(updated)):
         row = updated[r_idx]
         part_key = sanitize_bom_text(row[part_col]) if part_col < len(row) else ''
         item_no = sanitize_bom_text(row[item_col]) if item_col < len(row) else str(r_idx)
         cur_desc = sanitize_bom_text(row[desc_col]) if desc_col < len(row) else ''
-        if cur_desc and cur_desc not in {'<未指定>', '-'}:
+        if not _is_placeholder_desc(cur_desc):
+            existing_values[r_idx] = cur_desc
             continue
         chosen = None
         source = None
@@ -200,12 +223,68 @@ def populate_bom_table_descriptions(
         elif part_key in model_map:
             chosen = sanitize_bom_text(model_map[part_key])
             source = 'model_custom_properties'
-        if chosen:
-            _set_bom_cell(native_table, r_idx, desc_col, chosen)
-            row[desc_col] = chosen
-            filled.append({'row': r_idx, 'item_no': item_no, 'part_key': part_key, 'description': chosen, 'source': source})
+        if chosen and not _is_placeholder_desc(chosen):
+            planned_writes.append((r_idx, item_no, part_key, chosen, source))
         elif part_key:
             still_missing.append({'item_no': item_no, 'part_key': part_key})
+
+    if planned_writes:
+        col_type = None
+        if hasattr(native_table, 'GetColumnType3'):
+            try:
+                col_info = native_table.GetColumnType3(desc_col, False)
+                raw_ct = col_info[0] if isinstance(col_info, tuple) else col_info
+                if raw_ct is not None:
+                    col_type = int(raw_ct)
+            except Exception:
+                col_type = None
+        if col_type == 204:
+            header_title = updated[0][desc_col] if desc_col < len(updated[0]) else '说明'
+            if hasattr(native_table, 'GetColumnTitle2'):
+                try:
+                    t_val = sanitize_bom_text(native_table.GetColumnTitle2(desc_col, False))
+                    if t_val:
+                        header_title = t_val
+                except Exception:
+                    pass
+            switched = False
+            if hasattr(native_table, 'SetColumnType3'):
+                try:
+                    native_table.SetColumnType3(desc_col, 0, False, '')
+                    switched = True
+                except Exception:
+                    switched = False
+            if not switched and hasattr(native_table, 'SetColumnType2'):
+                try:
+                    switched = bool(native_table.SetColumnType2(desc_col, 0, False))
+                except Exception:
+                    switched = False
+            if switched and hasattr(native_table, 'SetColumnTitle2') and header_title:
+                try:
+                    native_table.SetColumnTitle2(desc_col, header_title, False)
+                except Exception:
+                    pass
+            if switched:
+                for r_idx, existing_text in existing_values.items():
+                    _set_bom_cell(native_table, r_idx, desc_col, existing_text)
+
+        for r_idx, item_no, part_key, chosen, source in planned_writes:
+            _set_bom_cell(native_table, r_idx, desc_col, chosen)
+            readback = chosen
+            if hasattr(native_table, 'DisplayedText') and callable(getattr(native_table, 'DisplayedText')):
+                try:
+                    rb = sanitize_bom_text(native_table.DisplayedText(r_idx, desc_col))
+                    if not rb and hasattr(native_table, 'Text'):
+                        rb = sanitize_bom_text(native_table.Text(r_idx, desc_col))
+                    readback = rb
+                except Exception:
+                    readback = chosen
+            updated[r_idx][desc_col] = readback
+            if not _is_placeholder_desc(readback):
+                filled.append({'row': r_idx, 'item_no': item_no, 'part_key': part_key, 'description': readback, 'source': source})
+            elif part_key:
+                still_missing.append({'item_no': item_no, 'part_key': part_key})
+
     return updated, {'filled': filled, 'missing_descriptions': still_missing}
 
 
@@ -900,8 +979,8 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
                         )
                         bom_evidence['description_population']=desc_report
                     bom_evidence['cells']=raw_cells
-                except Exception:
-                    pass
+                except Exception as err:
+                    bom_evidence['description_error']=str(err)
                 if task.get('bom_position_mm'):
                     from .drawing_verification import default_title_block_mm
                     position=read_annotation_position(native_table)
@@ -963,6 +1042,38 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
                     for name,view in actual_views.items()]
                 _evidence.data['annotations']=verify_annotation_evidence(reopened,_evidence.data['annotations'])
                 _evidence.data['annotation_reopen_verified']=True
+                if bom_evidence:
+                    try:
+                        from solidworks_generator import _as_interface as _sw_iface, ensure_solidworks_typelib as _sw_tl
+                        from batch_drawing_export import parse_bom_quantities
+                        _tl = _sw_tl()
+                        reopen_v = read_member(reopened, 'GetFirstView')
+                        found_tbl = None
+                        while reopen_v is not None:
+                            for _raw_t in (read_member(reopen_v, 'GetTableAnnotations') or ()):
+                                _itbl = _sw_iface(_tl, _raw_t, 'ITableAnnotation')
+                                _rc = int(read_member(_itbl, 'RowCount') or 0)
+                                _cc = int(read_member(_itbl, 'ColumnCount') or 0)
+                                if _rc > 1 and _cc >= 3:
+                                    found_tbl = (_itbl, _rc, _cc)
+                                    break
+                            if found_tbl is not None:
+                                break
+                            reopen_v = read_member(reopen_v, 'GetNextView')
+                        if found_tbl is not None:
+                            _itbl, _rc, _cc = found_tbl
+                            _reopened_cells = _read_table_cells(_itbl, _rc, _cc)
+                            bom_evidence['rows'] = _rc
+                            bom_evidence['columns'] = _cc
+                            bom_evidence['cells'] = _reopened_cells
+                            bom_evidence['reopen_verified'] = True
+                            _reparsed = parse_bom_quantities(_reopened_cells)
+                            _desc_pop = dict(bom_evidence.get('description_population') or {})
+                            _desc_pop['missing_descriptions'] = list(_reparsed.get('missing_descriptions') or ())
+                            bom_evidence['description_population'] = _desc_pop
+                    except Exception as _bom_rb_err:
+                        bom_evidence['reopen_verified'] = False
+                        bom_evidence['reopen_error'] = str(_bom_rb_err)
                 if dimension_source is not None:
                     _evidence.data['model_dimension_import']['reopened_verified']=True
                     if task.get('deduplicate_model_dimensions'):

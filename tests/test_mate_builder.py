@@ -732,3 +732,172 @@ def test_end_to_end_ql5050px_widening_pipeline():
     assert sync_ok["status"] == "synced"
     assert sync_ok["cad_executed"] is False
     assert sync_ok["production_approved"] is False
+
+
+def test_solidworks_port_get_assembly_state_extracts_references_and_diagnoses_cleanly():
+    from mate_repair import diagnose_assembly_mates
+
+    class FakeMateEntity:
+        def __init__(self, comp_name, ref_type, ref_obj):
+            self.ReferenceComponent = SimpleNamespace(Name2=lambda: comp_name)
+            self.ReferenceType2 = ref_type
+            self.Reference = ref_obj
+
+    class FakeMateSpec:
+        def __init__(self, entities):
+            self._entities = entities
+
+        def GetMateEntityCount(self):
+            return len(self._entities)
+
+        def MateEntity(self, idx):
+            return self._entities[idx]
+
+    class FakeFeat:
+        def __init__(self, name, ftype, *, suppressed=False, err=0, spec=None, sub=None, nxt=None):
+            self.Name = name
+            self._ftype = ftype
+            self._suppressed = suppressed
+            self._err = err
+            self._spec = spec
+            self._sub = sub
+            self._next = nxt
+
+        def GetTypeName2(self):
+            return self._ftype
+
+        def IsSuppressed2(self, opt, cfgs):
+            return (self._suppressed,)
+
+        def GetErrorCode2(self, warn):
+            return (self._err, False)
+
+        def GetSpecificFeature2(self):
+            return self._spec
+
+        def GetFirstSubFeature(self):
+            return self._sub
+
+        def GetNextSubFeature(self):
+            return self._next
+
+        def GetNextFeature(self):
+            return self._next
+
+    m1 = FakeFeat(
+        "左右纵梁中心距",
+        "MateDistanceDim",
+        spec=FakeMateSpec([
+            FakeMateEntity("rail-1", 4, SimpleNamespace(Name="右视基准面")),
+            FakeMateEntity("rail-2", 4, SimpleNamespace(Name="右视基准面")),
+        ]),
+    )
+    m2 = FakeFeat(
+        "备用配合_已压缩",
+        "MatePlanarAngleDim",
+        suppressed=True,
+        spec=FakeMateSpec([
+            FakeMateEntity("rail-1", 4, None),
+            FakeMateEntity("arm-1", 4, None),
+        ]),
+    )
+    m1._next = m2
+    mate_group = FakeFeat("配合", "MateGroup", sub=m1)
+
+    c1 = SimpleNamespace(Name2="rail-1", IsSuppressed=lambda: False, IsFixed=lambda: True)
+    c2 = SimpleNamespace(Name2="rail-2", IsSuppressed=lambda: False, IsFixed=lambda: False)
+    c3 = SimpleNamespace(Name2="arm-1", IsSuppressed=lambda: False, IsFixed=lambda: False)
+
+    fake_asm = SimpleNamespace(
+        GetTitle=lambda: "TEST_ASM.SLDASM",
+        GetComponents=lambda top_only: [c1, c2, c3],
+        FirstFeature=lambda: mate_group,
+    )
+
+    port = SolidWorksMateBuilderPort(fake_asm)
+    state = port.get_assembly_state()
+    assert state["assembly_id"] == "TEST_ASM.SLDASM"
+    assert len(state["mates"]) == 2
+    assert state["mates"][0]["type"] == "distance"
+    assert state["mates"][1]["type"] == "angle"
+    assert state["mates"][0]["suppressed"] is False
+    assert [r["entity_type"] for r in state["mates"][0]["references"]] == ["PLANE", "PLANE"]
+    assert state["mates"][1]["suppressed"] is True
+
+    diag = diagnose_assembly_mates(state)
+    assert diag["broken_mates"] == []
+    assert diag["over_constrained"] is False
+
+
+def test_solidworks_port_create_mate_deletes_leftover_on_overdefined_error():
+    deleted = []
+    select_by_id_calls = []
+
+    class _FakeFeat:
+        def __init__(self, name, ftype, *, err=0, select2_ok=True, nxt=None, sub=None):
+            self.Name = name
+            self._ftype = ftype
+            self._err = err
+            self._select2_ok = select2_ok
+            self._next = nxt
+            self._sub = sub
+
+        def GetTypeName2(self):
+            return self._ftype
+
+        def Select2(self, _append, _mark):
+            return self._select2_ok
+
+        def GetErrorCode2(self, _warn):
+            return (self._err, False)
+
+        def GetFirstSubFeature(self):
+            return self._sub
+
+        def GetNextSubFeature(self):
+            return self._next
+
+        def GetNextFeature(self):
+            return self._next
+
+    existing_mate = _FakeFeat("角度2", "MatePlanarAngleDim", err=0)
+    bad_group_feat = _FakeFeat("重合6", "MateCoincident", err=1, select2_ok=False)
+    mate_group = _FakeFeat("配合", "MateGroup", sub=existing_mate)
+
+    class _FakeExt:
+        def SelectByID2(self, name, etype, *args):
+            select_by_id_calls.append((name, etype))
+            return True
+
+        def DeleteSelection2(self, opt):
+            deleted.append(opt)
+            return True
+
+    def _fake_add_mate5(*_args):
+        # 模拟 SW2025 AddMate5 返回不带 Name/Select2 的裸 IMate2，并在 MateGroup 插入 '重合6'
+        existing_mate._next = bad_group_feat
+        return (SimpleNamespace(), 5)
+
+    asm = SimpleNamespace(
+        Extension=_FakeExt(),
+        GetTitle=lambda: "ASM.SLDASM",
+        ClearSelection2=lambda _all: None,
+        EditRebuild3=lambda: True,
+        FirstFeature=lambda: mate_group,
+        AddMate5=_fake_add_mate5,
+    )
+    port = SolidWorksMateBuilderPort(asm)
+    with pytest.raises(RuntimeError, match="status=5"):
+        port.create_mate(
+            {
+                "id": "M_OVER",
+                "type": "coincident",
+                "references": [
+                    {"component": "a", "entity": "上视基准面", "entity_type": "PLANE"},
+                    {"component": "b", "entity": "上视基准面", "entity_type": "PLANE"},
+                ],
+            }
+        )
+    assert deleted == [0]
+    assert ("重合6", "MATE") in select_by_id_calls
+

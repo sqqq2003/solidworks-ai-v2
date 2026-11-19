@@ -528,3 +528,39 @@ def test_classify_rebuild_errors_all_feature_families():
     assert any("过定义、欠定义" in d for d in diags)
     assert any("参考面丢失" in d for d in diags)
 
+
+def test_solidworks_feature_port_list_feature_states_includes_subfeatures():
+    class _SubFeat:
+        def __init__(self, name, ftype, code=0, sub=None, nxt=None):
+            self.Name = name
+            self._ftype = ftype
+            self._code = code
+            self._sub = sub
+            self._next = nxt
+
+        def GetTypeName2(self):
+            return self._ftype
+
+        def IsSuppressed(self):
+            return False
+
+        def GetErrorCode2(self, _warn):
+            return (self._code, False)
+
+        def GetFirstSubFeature(self):
+            return self._sub
+
+        def GetNextSubFeature(self):
+            return self._next
+
+        def GetNextFeature(self):
+            return self._next
+
+    sk1 = _SubFeat("草图1", "ProfileFeature", code=0)
+    boss = _SubFeat("基体法兰1", "BaseFlange", code=0, sub=sk1)
+    model = SimpleNamespace(FirstFeature=lambda: boss)
+    port = SolidWorksFeaturePort(model)
+    states = port.list_feature_states()
+    assert [s["name"] for s in states] == ["基体法兰1", "草图1"]
+    assert classify_rebuild_errors(states, preserve_features=["基体法兰1", "草图1"])["rebuild_ok"] is True
+
