@@ -694,7 +694,7 @@ class Workbench:
         resize_button.pack(fill='x',padx=15,pady=1)
         self.nav_buttons['existing_part_resize']=resize_button
         self.label(nav,'检查与输出',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(17,7))
-        for title,command in (('DXF 图纸概览',self.open_dxf_overview),('钣金批量预检',self.open_sheet_batch_review),
+        for title,command in (('整单预检',self.open_order_preflight),('DXF 图纸概览',self.open_dxf_overview),('钣金批量预检',self.open_sheet_batch_review),
                               ('尺寸试改预检',self.native_review),('三视图 / BOM',self.open_drawing)):
             button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=6)
             button.pack(fill='x',padx=15,pady=1)
@@ -1974,6 +1974,15 @@ class Workbench:
         from drawing_setup import open_drawing_setup
         open_drawing_setup(self.root,ROOT,self.add_message,context={
             'assembly':self.values['source'].get(),'sw_exe':self.values['sw_exe'].get()})
+
+    def open_order_preflight(self):
+        from ui.order_preflight import open_order_preflight
+        previous = getattr(self, 'order_preflight_window', None)
+        if previous is not None and previous.winfo_exists():
+            previous.lift()
+            return previous
+        self.order_preflight_window = open_order_preflight(self.root, self.open_dxf_overview, self.journal)
+        return self.order_preflight_window
 
     def open_sheet_batch_review(self):
         if self.state['busy']:return
