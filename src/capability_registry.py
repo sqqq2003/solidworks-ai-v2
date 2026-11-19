@@ -26,6 +26,9 @@ CATALOG = (
     ('geometry_change', '尺寸与几何变化记录', 'SolidWorks COM / 离线比较',
      ('src/geometry_evidence.py', 'src/native_geometry_snapshot.py', 'src/a01_next/native_production.py', 'src/part_verification.py')),
     ('drawing_bom', '三视图与 BOM', 'SolidWorks COM', ('src/ql5050px/native_drawings.py', 'src/ql5050px/drawing_verification.py', 'src/batch_drawing_export.py')),
+    ('design_rules', '设计规则引擎', '离线约束求解', ('src/design_rules.py',)),
+    ('impact_analysis', '改型影响分析', '离线依赖传播', ('src/impact_analysis.py',)),
+    ('drawing_bom_sync', '图纸 BOM 同步检查', '离线比对', ('src/drawing_bom_sync.py',)),
 )
 
 
