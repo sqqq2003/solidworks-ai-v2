@@ -143,6 +143,38 @@ def analyze_special_note_spatial_scope(analysis) -> dict[str, Any]:
             if (has_local or has_global_only)
             else "no_local_special_note_confirm_needed"
         )
+        competing_bends = [bi for bi, _, _ in pr["bends"]]
+        line_ambiguities: list[dict[str, Any]] = []
+        for note in local_notes:
+            line_ambiguities.append(
+                {
+                    "note_text": note["text"],
+                    "instruction_hint": note["instruction_hint"],
+                    "scope": "local_positioned",
+                    "ambiguous_nearest": bool(note.get("ambiguous_nearest")),
+                    "competing_bend_indices": list(competing_bends),
+                    "reason": (
+                        "multi_line_target_ambiguous"
+                        if len(competing_bends) > 1
+                        else ("unlinked_text_requires_operator_confirmation" if competing_bends else "no_candidate_bend_line")
+                    ),
+                }
+            )
+        for gnote in global_unpositioned:
+            line_ambiguities.append(
+                {
+                    "note_text": gnote["text"],
+                    "instruction_hint": gnote["instruction_hint"],
+                    "scope": "global_unpositioned",
+                    "ambiguous_nearest": False,
+                    "competing_bend_indices": list(competing_bends),
+                    "reason": (
+                        "multi_line_target_ambiguous"
+                        if len(competing_bends) > 1
+                        else ("unlinked_text_requires_operator_confirmation" if competing_bends else "no_candidate_bend_line")
+                    ),
+                }
+            )
         profiles_summary[pr["profile_index"]] = {
             "profile_index": pr["profile_index"],
             "profile": pr["profile"],
@@ -150,6 +182,7 @@ def analyze_special_note_spatial_scope(analysis) -> dict[str, Any]:
             "local_special_notes": local_notes,
             "has_local_special_note": has_local,
             "has_global_unpositioned_note": has_global_only,
+            "line_ambiguities": line_ambiguities,
             "suggested_attention": attention,
         }
 
@@ -162,6 +195,58 @@ def analyze_special_note_spatial_scope(analysis) -> dict[str, Any]:
         "global_unpositioned_special_notes": global_unpositioned,
         "profiles": profiles_summary,
         "production_approved": False,
+    }
+
+
+def audit_profile_line_text_evidence(analysis, profile_index: int, *, callout_analysis: dict[str, Any] | None = None) -> dict[str, Any]:
+    """汇总单个轮廓内每条候选折弯线的文字依据与未解歧义（只读，不替操作员确认）。"""
+    from line_note_context import build_line_note_context
+    from line_role_review import make_line_role_review
+
+    snapshot = make_line_role_review(analysis, profile_index)
+    scope = analyze_special_note_spatial_scope(analysis)
+    prof_scope = (scope.get("profiles") or {}).get(profile_index, {})
+    callout_audit = callout_analysis or {}
+    text_entries = list(callout_audit.get("entries") or [])
+
+    line_reports: list[dict[str, Any]] = []
+    for row in snapshot["lines"]:
+        bi = int(row["bend_index"])
+        ctx = build_line_note_context(analysis, snapshot, bi)
+        special_near = [n for n in ctx["nearest_notes"] if n.get("instruction_hint")]
+        line_reports.append(
+            {
+                "bend_index": bi,
+                "start_mm": row["start"],
+                "end_mm": row["end"],
+                "nearby_special_notes": special_near,
+                "has_local_profile_special_note": bool(prof_scope.get("has_local_special_note")),
+                "has_global_unpositioned_note": bool(prof_scope.get("has_global_unpositioned_note")),
+                "has_any_text_evidence": bool(special_near or ctx.get("special_notes") or prof_scope.get("local_special_notes")),
+            }
+        )
+
+    explicit_ambiguities = list(prof_scope.get("line_ambiguities") or [])
+    for entry in text_entries:
+        if entry.get("status") != "linked_candidate":
+            explicit_ambiguities.append(
+                {
+                    "kind": "callout_" + str(entry.get("status", "unresolved")),
+                    "source_texts": list(entry.get("source_texts") or ()),
+                    "intent": entry.get("intent"),
+                    "reasons": list(entry.get("ambiguity_reasons") or entry.get("pending") or ()),
+                }
+            )
+
+    return {
+        "schema_version": 1,
+        "profile_index": profile_index,
+        "profile": profile_index + 1,
+        "lines": line_reports,
+        "explicit_ambiguities": explicit_ambiguities,
+        "has_unresolved_ambiguity": bool(explicit_ambiguities),
+        "confirmed": False,
+        "native_write_allowed": False,
     }
 
 

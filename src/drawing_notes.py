@@ -88,12 +88,14 @@ def _iter_texts(path: Path) -> list[str]:
 
 
 def _strip_formatting(text: str) -> str:
-    """MTEXT 里带 \\A1; \\P 之类的控制码，去掉再匹配。"""
+    """MTEXT 里带 \\A1; \\P 之类的控制码，去掉再匹配（避免 \\P 吞掉后续中文工艺文字）。"""
 
     # 先处理堆叠分数 \S2.5^ ;：里面的数字是要保留的板厚。
     cleaned = re.sub(r"\\S([^;^]*)\^([^;]*);", r"\1 \2 ", text)
-    # 再清掉其余控制码（\A1; \H0.7x; \P ...）。
-    cleaned = re.sub(r"\\[A-Za-z][^;\\]*;?", " ", cleaned)
+    # 去掉无分号换行/开关控制码（\P, \L, \l, \O, \o, \K, \k, \~）
+    cleaned = re.sub(r"\\[PLOlKkOo]|\\~", " ", cleaned)
+    # 再清掉以分号结尾的参数控制码（\A1; \H0.7x; \f...; 等）。
+    cleaned = re.sub(r"\\[A-Za-z][^;\\]*;", " ", cleaned)
     return cleaned.replace("{", " ").replace("}", " ")
 
 
@@ -549,23 +551,39 @@ def _quantity_only(
 
 def is_non_bend_mark_note(text: str) -> bool:
     """Existing stamping convention; both marking and no-bend wording required."""
-    stripped = text.replace(' ', '').replace('\u3000', '')
-    has_mark = '打码' in stripped or '焊接' in stripped
+    stripped = _strip_formatting(decode_solidworks_text(text)).replace(' ', '').replace('\u3000', '')
+    has_mark = '打码' in stripped or '焊接' in stripped or '焊缝' in stripped or '点焊' in stripped or '满焊' in stripped
     no_bend = '不用折' in stripped or '不折弯' in stripped or '不折' in stripped
     return has_mark and no_bend
 
 
 def line_instruction_intent(text: str):
     """Text labels take precedence over color; scope still needs geometric evidence."""
-    compact=''.join(decode_solidworks_text(text).split())
-    if any(x in compact for x in ('不是焊接','非焊接','不是打码','非打码','非反刀','不是反刀')):
+    cleaned = _strip_formatting(decode_solidworks_text(text))
+    compact = ''.join(cleaned.split())
+    if not compact:
+        return None
+    conflict_or_negation = (
+        '不是焊接', '非焊接', '不要焊接', '勿焊', '禁止焊接',
+        '不是打码', '非打码',
+        '非反刀', '不是反刀', '不是反折', '非反折', '不用反刀', '不要反刀',
+        '正反折', '正刀反刀', '正刀/反刀', '反刀或正刀', '折弯或焊接', '焊接或折弯',
+    )
+    if any(x in compact for x in conflict_or_negation):
         return 'ambiguous_mark_note'
-    reverse=any(x in compact for x in ('反刀','反向折弯','反折弯'))
-    mark=is_non_bend_mark_note(compact) or any(x in compact for x in ('焊接线','打码线','焊缝线'))
-    if reverse and mark:return 'ambiguous_mark_note'
-    if reverse:return 'reverse_bend'
-    if mark:return 'non_bend_mark'
-    if any(x in compact for x in ('焊接','点焊','满焊')):return 'weld_instruction'
+    reverse = any(x in compact for x in ('反刀', '反向折弯', '反折弯', '反折', '折反刀', '反面折弯', '反方向折弯', '反弯'))
+    mark = is_non_bend_mark_note(compact) or any(
+        x in compact for x in ('焊接线', '打码线', '焊缝线', '焊位线', '焊接定位线', '焊缝定位线', '定位焊线', '焊接标线', '刻线不折', '定位线不折', '喷码线')
+    )
+    weld = any(x in compact for x in ('焊接', '点焊', '满焊', '断续焊', '角焊', '焊缝'))
+    if reverse and (mark or weld):
+        return 'ambiguous_mark_note'
+    if reverse:
+        return 'reverse_bend'
+    if mark:
+        return 'non_bend_mark'
+    if weld:
+        return 'weld_instruction'
     return None
 
 

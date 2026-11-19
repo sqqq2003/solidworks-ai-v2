@@ -117,10 +117,14 @@ class NativeMachineDriver:
         close_owned_document(self.lease,self.app,str(read_member(model,'GetTitle')))
 
     def activate(self,model):
+        from sw_compat.com_access import read_propget
         self.guard()
         title = str(read_member(model,'GetTitle'))
         self.app.ActivateDoc3(title,False,0,0)
-        active = read_member(self.app,'ActiveDoc')
+        try:
+            active = read_propget(self.app,'ActiveDoc')
+        except AttributeError:
+            active = read_member(self.app,'ActiveDoc')
         if active is None or str(read_member(active,'GetTitle'))!=title:
             raise RuntimeError('could not activate task document')
 

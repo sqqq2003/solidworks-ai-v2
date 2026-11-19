@@ -101,3 +101,93 @@ def save_line_role_record(analysis,snapshot,roles,destination,*,confirmed=False,
     destination.parent.mkdir(parents=True,exist_ok=True)
     with destination.open('xb') as stream:stream.write(data)
     return review
+
+
+def audit_line_role_review_text_evidence(analysis, profile_index, review, *, callout_analysis=None):
+    """核验逐线审核中标定的焊接/打码线与反刀折弯是否具备图纸文字依据，并保留未解歧义。"""
+    from batch_line_scope import analyze_special_note_spatial_scope
+    from drawing_notes import line_instruction_intent
+
+    resolved = resolve_line_role_review(analysis, profile_index, review, require_confirmed=False)
+    scope = analyze_special_note_spatial_scope(analysis)
+    prof_scope = (scope.get('profiles') or {}).get(profile_index, {})
+    local_notes = list(prof_scope.get('local_special_notes') or ())
+    global_notes = list(scope.get('global_unpositioned_special_notes') or ())
+
+    # 收集全图与当前轮廓作用域可验证的特殊工艺文字
+    available_texts = []
+    for raw in list(getattr(analysis, 'texts', ()) or ()):
+        s = str(raw or '').strip()
+        if s and s not in available_texts:
+            available_texts.append(s)
+    for te in list(getattr(analysis, 'text_entities', ()) or ()):
+        s = str(getattr(te, 'text', '') or '').strip()
+        if s and s not in available_texts:
+            available_texts.append(s)
+
+    scoped_intents = {n.get('instruction_hint') for n in local_notes + global_notes}
+    all_intents = {line_instruction_intent(t) for t in available_texts} - {None}
+
+    linked_entries = [
+        e for e in (callout_analysis or {}).get('entries', ())
+        if e.get('status') == 'linked_candidate'
+    ]
+    unresolved_callouts = [
+        e for e in (callout_analysis or {}).get('entries', ())
+        if e.get('status') != 'linked_candidate'
+    ]
+
+    mark_indices = [
+        int(row['bend_index']) for row in review['lines']
+        if row['role'] == 'mark'
+    ]
+    reverse_indices = [
+        int(row['bend_index']) for row in review['lines']
+        if row['role'] == 'reverse_bend'
+    ]
+
+    missing_evidence_items = []
+    has_mark_text = bool({'non_bend_mark', 'weld_instruction'} & (scoped_intents | all_intents))
+    if mark_indices and not has_mark_text:
+        missing_evidence_items.append({
+            'role': 'mark',
+            'bend_indices': mark_indices,
+            'reason': 'mark_role_missing_text_evidence',
+        })
+
+    has_reverse_text = bool('reverse_bend' in (scoped_intents | all_intents))
+    if reverse_indices and not has_reverse_text:
+        missing_evidence_items.append({
+            'role': 'reverse_bend',
+            'bend_indices': reverse_indices,
+            'reason': 'reverse_bend_missing_text_evidence',
+        })
+
+    explicit_ambiguities = list(prof_scope.get('line_ambiguities') or ())
+    if 'ambiguous_mark_note' in all_intents:
+        explicit_ambiguities.append({
+            'reason': 'ambiguous_mark_note_present_in_drawing',
+            'texts': [t for t in available_texts if line_instruction_intent(t) == 'ambiguous_mark_note'],
+        })
+    for entry in unresolved_callouts:
+        explicit_ambiguities.append({
+            'reason': 'unresolved_callout_' + str(entry.get('status', 'unresolved')),
+            'intent': entry.get('intent'),
+            'source_texts': list(entry.get('source_texts') or ()),
+            'reasons': list(entry.get('ambiguity_reasons') or entry.get('pending') or ()),
+        })
+
+    return {
+        'schema_version': 1,
+        'profile_index': profile_index,
+        'review_sha256': resolved['review_sha256'],
+        'mark_indices': mark_indices,
+        'reverse_bend_indices': reverse_indices,
+        'linked_callout_count': len(linked_entries),
+        'has_mark_text_evidence': has_mark_text,
+        'has_reverse_bend_text_evidence': has_reverse_text,
+        'missing_evidence_items': missing_evidence_items,
+        'has_missing_text_evidence': bool(missing_evidence_items),
+        'explicit_ambiguities': explicit_ambiguities,
+        'production_approved': False,
+    }

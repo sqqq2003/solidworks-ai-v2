@@ -8,8 +8,18 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import sys
 from typing import Any
+
+_SW_RICH_TEXT_TAG_RE = re.compile(r"</?(?:FONT|STYLE|STACK|PAR)(?:\s+[^>]*)?>", re.IGNORECASE)
+
+
+def sanitize_bom_cell_text(value: Any) -> str:
+    """清除 SolidWorks BOM 表单元格泄漏的富文本格式标签（如 <FONT size=3.5>），保留业务字符与 <未指定>。"""
+    raw = "" if value is None else str(value)
+    cleaned = _SW_RICH_TEXT_TAG_RE.sub("", raw)
+    return " ".join(cleaned.split()).strip()
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
@@ -101,13 +111,49 @@ def classify_batch_drawing_failure(error: BaseException, *, sheet: str, denomina
 
 
 def parse_bom_quantities(cells: list[list[str]]) -> dict[str, Any]:
-    """解析 SolidWorks ITableAnnotation 读回的 BOM 二维单元格表，提取表头与逐行零件号/数量映射。"""
-    if not cells or len(cells) < 2:
-        return {"headers": cells[0] if cells else [], "rows": [], "by_part": {}}
-    headers = [str(h).strip() for h in cells[0]]
+    """解析 SolidWorks ITableAnnotation 读回的 BOM 二维单元格表，清洗标签并提取零件号/说明/数量审计信息。"""
+    if not cells:
+        return {
+            "headers": [],
+            "rows": [],
+            "by_part": {},
+            "descriptions_by_part": {},
+            "missing_descriptions": [],
+            "sanitized_tag_count": 0,
+            "cleaned_cells": [],
+        }
+    sanitized_tag_count = 0
+
+    def _clean(raw_cell: Any) -> str:
+        nonlocal sanitized_tag_count
+        raw_str = "" if raw_cell is None else str(raw_cell)
+        cleaned = sanitize_bom_cell_text(raw_str)
+        if _SW_RICH_TEXT_TAG_RE.search(raw_str):
+            sanitized_tag_count += 1
+        return cleaned
+
+    headers = [_clean(h) for h in cells[0]]
+    if len(cells) < 2:
+        return {
+            "headers": headers,
+            "rows": [],
+            "by_part": {},
+            "descriptions_by_part": {},
+            "missing_descriptions": [],
+            "sanitized_tag_count": sanitized_tag_count,
+            "cleaned_cells": [headers],
+        }
+    item_col = next(
+        (i for i, h in enumerate(headers) if any(k in h.upper() for k in ("项目号", "序号", "ITEM"))),
+        0,
+    )
     part_col = next(
-        (i for i, h in enumerate(headers) if any(k in h.upper() for k in ("零件号", "代号", "PART", "ITEM NO", "名称"))),
+        (i for i, h in enumerate(headers) if any(k in h.upper() for k in ("零件号", "代号", "PART", "名称"))),
         1 if len(headers) > 1 else 0,
+    )
+    desc_col = next(
+        (i for i, h in enumerate(headers) if any(k in h.upper() for k in ("说明", "描述", "DESCRIPTION", "规格"))),
+        None,
     )
     qty_col = next(
         (i for i, h in enumerate(headers) if any(k in h.upper() for k in ("数量", "QTY", "QUANTITY"))),
@@ -115,21 +161,52 @@ def parse_bom_quantities(cells: list[list[str]]) -> dict[str, Any]:
     )
     parsed_rows = []
     by_part: dict[str, int] = {}
+    descriptions_by_part: dict[str, str] = {}
+    missing_descriptions: list[dict[str, str]] = []
+    cleaned_rows: list[list[str]] = [headers]
     for raw_row in cells[1:]:
-        clean_row = [str(c).strip() for c in raw_row]
+        clean_row = [_clean(c) for c in raw_row]
         if not any(clean_row):
             continue
+        cleaned_rows.append(clean_row)
+        item_no = clean_row[item_col] if item_col < len(clean_row) else ""
         part_name = clean_row[part_col] if part_col < len(clean_row) else ""
+        desc_val = clean_row[desc_col] if (desc_col is not None and desc_col < len(clean_row)) else ""
         qty_raw = clean_row[qty_col] if qty_col < len(clean_row) else ""
         qty_val: int | None = None
         try:
             qty_val = int(float(qty_raw))
         except (TypeError, ValueError):
             qty_val = None
-        parsed_rows.append({"cells": clean_row, "part_key": part_name, "quantity": qty_val})
+        parsed_rows.append(
+            {
+                "item_no": item_no,
+                "cells": clean_row,
+                "part_key": part_name,
+                "description": desc_val,
+                "quantity": qty_val,
+            }
+        )
         if part_name and qty_val is not None:
             by_part[part_name] = by_part.get(part_name, 0) + qty_val
-    return {"headers": headers, "part_col": part_col, "qty_col": qty_col, "rows": parsed_rows, "by_part": by_part}
+        if part_name:
+            if desc_val and desc_val not in {"<未指定>", "-"}:
+                descriptions_by_part[part_name] = desc_val
+            else:
+                missing_descriptions.append({"item_no": item_no, "part_key": part_name})
+    return {
+        "headers": headers,
+        "item_col": item_col,
+        "part_col": part_col,
+        "desc_col": desc_col,
+        "qty_col": qty_col,
+        "rows": parsed_rows,
+        "by_part": by_part,
+        "descriptions_by_part": descriptions_by_part,
+        "missing_descriptions": missing_descriptions,
+        "sanitized_tag_count": sanitized_tag_count,
+        "cleaned_cells": cleaned_rows,
+    }
 
 
 def write_bom_csv(cells: list[list[str]], csv_path: str | Path) -> Path:
@@ -138,7 +215,8 @@ def write_bom_csv(cells: list[list[str]], csv_path: str | Path) -> Path:
     with target.open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)
         for row in cells:
-            writer.writerow([f"'{cell}" if str(cell).startswith(("=", "+", "-", "@")) else str(cell) for cell in row])
+            sanitized = [sanitize_bom_cell_text(cell) for cell in row]
+            writer.writerow([f"'{val}" if val.startswith(("=", "+", "-", "@")) else val for val in sanitized])
     return target
 
 
@@ -213,6 +291,7 @@ def inspect_pdf_reopen(
 
 
 def validate_batch_drawing_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from src.ql5050px.drawing_details import validate_title_block_fields
     from src.ql5050px.drawing_trial import validate_trial_case
 
     if not isinstance(items, list) or not items:
@@ -235,6 +314,23 @@ def validate_batch_drawing_items(items: list[dict[str, Any]]) -> list[dict[str, 
         cfg = raw.get("configuration")
         if cfg is not None and (not isinstance(cfg, str) or not cfg.strip()):
             raise ValueError(f"条目 {item_id} 的 configuration 不能为空字符串")
+        title_block = raw.get("title_block")
+        if title_block is not None:
+            validate_title_block_fields(title_block)
+        balloon_view = str(raw.get("balloon_view", "top") or "top").strip()
+        if balloon_view not in {"front", "top", "right"}:
+            raise ValueError(f"条目 {item_id} 的 balloon_view 必须是 front/top/right")
+        bom_descriptions = raw.get("bom_descriptions")
+        if bom_descriptions is not None:
+            if not isinstance(bom_descriptions, dict):
+                raise ValueError(f"条目 {item_id} 的 bom_descriptions 必须是字典")
+            for part_key, desc in bom_descriptions.items():
+                if not isinstance(part_key, str) or not part_key.strip() or not isinstance(desc, str) or not desc.strip() or any(c in desc for c in "\r\n$"):
+                    raise ValueError(f"条目 {item_id} 的 bom_descriptions 条目无效：{part_key!r}")
+        review_banner = raw.get("review_banner")
+        if review_banner is not None:
+            if not isinstance(review_banner, str) or not review_banner.strip() or any(c in review_banner for c in "\r\n"):
+                raise ValueError(f"条目 {item_id} 的 review_banner 必须是单行非空字符串")
         normalized.append(
             {
                 "id": item_id,
@@ -244,6 +340,14 @@ def validate_batch_drawing_items(items: list[dict[str, Any]]) -> list[dict[str, 
                 "configuration": cfg,
                 "drawing_details": raw.get("drawing_details"),
                 "correlate_model_dimensions_pdf": bool(raw.get("correlate_model_dimensions_pdf", False)),
+                "title_block": title_block,
+                "place_unmatched_title_fields": bool(raw.get("place_unmatched_title_fields", False)),
+                "auto_overall_dimensions": bool(raw.get("auto_overall_dimensions", False)),
+                "auto_balloons": bool(raw.get("auto_balloons", False)),
+                "balloon_view": balloon_view,
+                "bom_descriptions": bom_descriptions,
+                "populate_bom_descriptions_from_models": bool(raw.get("populate_bom_descriptions_from_models", False)),
+                "review_banner": review_banner,
             }
         )
     return normalized
@@ -389,6 +493,7 @@ def export_batch_drawings(
                         chosen_cfg,
                         str(bom_tpl),
                         model_kind=model_kind,
+                        review_banner=entry.get("review_banner"),
                     )
                     task["id"] = item_id
                     task["filename"] = f"{item_id}.SLDDRW"
@@ -398,6 +503,20 @@ def export_batch_drawings(
                             correlate_model_dimensions_pdf=entry["correlate_model_dimensions_pdf"],
                             view_gap_mm=30,
                         )
+                    elif entry.get("title_block") is not None:
+                        task["title_block"] = entry["title_block"]
+                    if entry.get("place_unmatched_title_fields"):
+                        task["place_unmatched_title_fields"] = True
+                    if entry.get("auto_overall_dimensions"):
+                        task["auto_overall_dimensions"] = True
+                        task["view_gap_mm"] = max(int(task.get("view_gap_mm", 10)), 22)
+                    if entry.get("auto_balloons"):
+                        task["auto_balloons"] = True
+                        task["balloon_view"] = entry.get("balloon_view", "top")
+                    if entry.get("bom_descriptions") is not None:
+                        task["bom_descriptions"] = entry["bom_descriptions"]
+                    if entry.get("populate_bom_descriptions_from_models"):
+                        task["populate_bom_descriptions_from_models"] = True
 
                     exported = driver.export_manufacturing(
                         {"status": "ready_for_native", "tasks": [task]},
@@ -415,15 +534,18 @@ def export_batch_drawings(
                     bom_summary = None
                     if model_kind == 2 and res0.get("bom_readback"):
                         bom_rb = res0["bom_readback"]
-                        cells = bom_rb.get("cells") or []
-                        csv_file = write_bom_csv(cells, item_folder / f"{item_id}-BOM.csv") if cells else None
-                        parsed_bom = parse_bom_quantities(cells)
+                        raw_cells = bom_rb.get("cells") or []
+                        parsed_bom = parse_bom_quantities(raw_cells)
+                        clean_cells = parsed_bom.get("cleaned_cells") or raw_cells
+                        csv_file = write_bom_csv(clean_cells, item_folder / f"{item_id}-BOM.csv") if clean_cells else None
                         bom_summary = {
                             "configuration": bom_rb["configuration"],
                             "rows": bom_rb["rows"],
                             "columns": bom_rb["columns"],
                             "bom_csv": str(csv_file) if csv_file else None,
                             "parsed": parsed_bom,
+                            "sanitized_tag_count": parsed_bom.get("sanitized_tag_count", 0),
+                            "missing_descriptions": parsed_bom.get("missing_descriptions", []),
                         }
 
                     # 清理中间自动打开的被引用零件，确保下一条目不残留旧配置句柄
@@ -444,6 +566,9 @@ def export_batch_drawings(
                         drawing_evidence=res0["drawing_evidence"],
                         layout_readback=res0.get("layout_readback"),
                         bom=bom_summary,
+                        title_block=res0.get("title_block"),
+                        overall_dimensions=res0.get("overall_dimensions"),
+                        bom_balloon_sync=res0.get("bom_balloon_sync"),
                         pdf_reopen=pdf_check,
                         pdf_dimension_correlation=res0.get("pdf_dimension_correlation"),
                     )

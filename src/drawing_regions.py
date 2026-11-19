@@ -160,21 +160,87 @@ def propose_regions(rows, plan, *, units_confirmed, layout_name='Model', callout
                 rgb=row.get('effective_rgb')
                 if rgb and looks_red(*rgb) and row.get('style_visible',True):
                     candidates.append({'role':'manufacturing_mark','basis':'red_color_hint_only'})
-        linked_targets=[]
-        for entry in (callouts or {}).get('entries',[]):
-            if entry['status']=='linked_candidate' and entry['intent'] in {'non_bend_mark','reverse_bend'}:
-                linked_targets.extend({**target,'intent':entry['intent']} for target in entry['targets'] if target['entity_id']==row['id'])
+        linked_targets = []
+        ambiguous_hits = []
+        for entry in (callouts or {}).get('entries', []):
+            if entry.get('status') == 'linked_candidate' and entry.get('intent') in {'non_bend_mark', 'reverse_bend', 'weld_instruction'}:
+                for target in entry.get('targets', []):
+                    if target['entity_id'] == row['id']:
+                        linked_targets.append({
+                            **target,
+                            'intent': entry['intent'],
+                            'leader_id': entry.get('leader_id'),
+                            'note_ids': list(entry.get('note_ids', ())),
+                            'source_texts': list(entry.get('source_texts', ())),
+                        })
+            elif entry.get('status') == 'ambiguous':
+                for target in entry.get('targets', []):
+                    if target['entity_id'] == row['id']:
+                        ambiguous_hits.append({
+                            'leader_id': entry.get('leader_id'),
+                            'intent': entry.get('intent'),
+                            'note_ids': list(entry.get('note_ids', ())),
+                            'source_texts': list(entry.get('source_texts', ())),
+                            'reasons': list(entry.get('pending', ())),
+                        })
         for target in linked_targets:
-            candidates.append({'role':'reverse_bend' if target['intent']=='reverse_bend' else 'weld_or_stamp_mark','basis':'leader_annotation',
-                               'segment_index':target['segment_index']})
-        hinted = {('weld_mark' if c['role']=='weld_or_stamp_mark' else c['role'])
-                  for c in candidates if c['basis'] in {'style_hint_only','leader_annotation'}}
-        if 'reverse_bend' in hinted:hinted.discard('bend')
-        roles.append({'entity_id': row['id'], 'candidates': candidates,
-                      'pending': ['role_conflict'] if len(hinted) > 1 else ['operator_role_confirmation'],
-                      'confirmed': False})
-        if any(t['intent']=='non_bend_mark' for t in linked_targets):roles[-1]['pending'].append('non_bend_callout_evidence_requires_review')
-        if any(t['intent']=='reverse_bend' for t in linked_targets):roles[-1]['pending'].append('reverse_bend_direction_reference_required')
+            role_name = (
+                'reverse_bend' if target['intent'] == 'reverse_bend'
+                else 'weld_instruction_target' if target['intent'] == 'weld_instruction'
+                else 'weld_or_stamp_mark'
+            )
+            candidates.append({
+                'role': role_name,
+                'basis': 'leader_annotation',
+                'segment_index': target['segment_index'],
+                'intent': target['intent'],
+                'leader_id': target['leader_id'],
+                'note_ids': target['note_ids'],
+                'source_texts': target['source_texts'],
+            })
+        hinted = {
+            ('weld_mark' if c['role'] in {'weld_or_stamp_mark', 'weld_instruction_target'} else c['role'])
+            for c in candidates if c['basis'] in {'style_hint_only', 'leader_annotation'}
+        }
+        if 'reverse_bend' in hinted:
+            hinted.discard('bend')
+        pending_reasons = ['role_conflict'] if len(hinted) > 1 else ['operator_role_confirmation']
+        linked_intents = {t['intent'] for t in linked_targets}
+        if len(linked_intents) > 1:
+            pending_reasons.append('conflicting_text_callouts')
+            if 'role_conflict' not in pending_reasons:
+                pending_reasons.append('role_conflict')
+        if any(t['intent'] == 'non_bend_mark' for t in linked_targets):
+            pending_reasons.append('non_bend_callout_evidence_requires_review')
+        if any(t['intent'] == 'weld_instruction' for t in linked_targets):
+            pending_reasons.append('weld_callout_evidence_requires_review')
+        if any(t['intent'] == 'reverse_bend' for t in linked_targets):
+            pending_reasons.append('reverse_bend_direction_reference_required')
+        if ambiguous_hits:
+            pending_reasons.append('ambiguous_callout_intersection')
+        has_style_mark_hint = any(
+            (c.get('basis') == 'style_hint_only' and c.get('role') == 'weld_mark')
+            or c.get('basis') == 'red_color_hint_only'
+            for c in candidates
+        )
+        if linked_targets:
+            text_evidence_status = 'leader_linked_text'
+        elif ambiguous_hits:
+            text_evidence_status = 'ambiguous_callout_hit'
+        elif has_style_mark_hint:
+            text_evidence_status = 'style_only_no_text_evidence'
+        else:
+            text_evidence_status = 'none'
+        role_row = {
+            'entity_id': row['id'],
+            'candidates': candidates,
+            'pending': pending_reasons,
+            'text_evidence_status': text_evidence_status,
+            'confirmed': False,
+        }
+        if ambiguous_hits:
+            role_row['ambiguous_callout_hits'] = ambiguous_hits
+        roles.append(role_row)
 
     links = []
     for index, first in enumerate(regions):

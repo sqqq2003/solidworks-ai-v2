@@ -7,7 +7,500 @@ from .drawing_layout import DrawingAnnotationsMixin
 from .assembly_builder import finite
 from .drawing_verification import (lock_view_layout,verify_view_layout,
                                   annotation_evidence,verify_annotation_evidence)
+import re
 from sw_compat.annotation import read_annotation_position,set_annotation_position
+
+_DESCRIPTION_PROP_NAMES = ('说明', 'Description', '规格', 'Specification', '材料', 'Material', 'PartCategory')
+
+
+def sanitize_bom_text(value):
+    from batch_drawing_export import sanitize_bom_cell_text
+    return sanitize_bom_cell_text(value)
+
+
+def _any_oleobj(*objs):
+    return any(obj is not None and '_oleobj_' in getattr(obj, '__dict__', {}) for obj in objs)
+
+
+def _optional_typelib(*objs):
+    if _any_oleobj(*objs):
+        import solidworks_generator as sw
+        return sw.ensure_solidworks_typelib()
+    return None
+
+
+def _as_iface(module, obj, interface_name):
+    if module is not None and obj is not None and '_oleobj_' in getattr(obj, '__dict__', {}):
+        import solidworks_generator as sw
+        return sw._as_interface(module, obj, interface_name)
+    return obj
+
+
+def _set_bom_cell(native_table, row_idx, col_idx, text):
+    if hasattr(native_table, 'SetText') and callable(getattr(native_table, 'SetText')):
+        native_table.SetText(row_idx, col_idx, str(text))
+        return
+    ole = getattr(native_table, '_oleobj_', None)
+    if ole is not None:
+        import pythoncom
+        dispid = ole.GetIDsOfNames('Text')
+        ole.Invoke(dispid, 0, pythoncom.DISPATCH_PROPERTYPUT, 0, row_idx, col_idx, str(text))
+        return
+    raise RuntimeError('BOM table cell setter unavailable')
+
+
+def _read_table_cells(native_table, rows, cols):
+    cells = []
+    for r in range(rows):
+        row_vals = []
+        for c in range(cols):
+            raw = None
+            if hasattr(native_table, 'DisplayedText') and callable(getattr(native_table, 'DisplayedText')):
+                try:
+                    raw = native_table.DisplayedText(r, c)
+                except Exception:
+                    raw = None
+            if raw is None or not str(raw).strip():
+                raw = native_table.Text(r, c)
+            row_vals.append(sanitize_bom_text(raw))
+        cells.append(row_vals)
+    return cells
+
+
+def _read_custom_prop(ext, config_name, prop_name):
+    try:
+        mgr = ext.CustomPropertyManager(config_name)
+    except Exception:
+        return ''
+    if mgr is None:
+        return ''
+    for meth in ('Get5', 'Get4'):
+        fn = getattr(mgr, meth, None)
+        if fn is None:
+            continue
+        try:
+            res = fn(prop_name, False)
+            if isinstance(res, tuple) and len(res) >= 3:
+                val = str(res[2] or res[1] or '').strip()
+            elif isinstance(res, tuple) and len(res) >= 2:
+                val = str(res[1] or '').strip()
+            else:
+                val = ''
+            if val and val not in {'<未指定>', '-'}:
+                return val
+        except Exception:
+            continue
+    return ''
+
+
+def collect_component_descriptions(source_model, module=None):
+    """只读读取装配体活跃组件文档的真实自定义属性说明，无属性则返回空，绝不伪造。"""
+    descriptions = {}
+    if source_model is None:
+        return descriptions
+    asm_target = _as_iface(module, source_model, 'IAssemblyDoc') if (module is not None and int(read_member(source_model, 'GetType')) == 2) else source_model
+    get_comps = getattr(asm_target, 'GetComponents', None)
+    if not callable(get_comps):
+        ext = getattr(source_model, 'Extension', None)
+        if ext is not None:
+            for prop in _DESCRIPTION_PROP_NAMES:
+                val = _read_custom_prop(ext, '', prop)
+                if val:
+                    path_str = str(read_member(source_model, 'GetPathName') or '')
+                    if path_str:
+                        descriptions[Path(path_str).stem] = val
+                    break
+        return descriptions
+    comps = get_comps(False) or ()
+    for raw_c in comps:
+        try:
+            comp = _as_iface(module, raw_c, 'IComponent2')
+            if bool(read_member(comp, 'IsSuppressed')):
+                continue
+            c_doc = read_member(comp, 'GetModelDoc2')
+            if c_doc is None:
+                continue
+            c_path = str(read_member(comp, 'GetPathName') or '')
+            stem = Path(c_path).stem if c_path else str(read_member(comp, 'Name2') or '').rsplit('-', 1)[0]
+            if not stem or stem in descriptions:
+                continue
+            cfg = ''
+            try:
+                cfg = str(read_member(comp, 'ReferencedConfiguration') or '')
+            except Exception:
+                cfg = ''
+            ext = getattr(c_doc, 'Extension', None)
+            if ext is None:
+                continue
+            parts = []
+            for prop in _DESCRIPTION_PROP_NAMES:
+                val = (_read_custom_prop(ext, cfg, prop) if cfg else '') or _read_custom_prop(ext, '', prop)
+                if val and val not in parts:
+                    parts.append(val)
+                if len(parts) >= 2:
+                    break
+            if parts:
+                descriptions[stem] = ' | '.join(parts)
+        except Exception:
+            continue
+    return descriptions
+
+
+def populate_bom_table_descriptions(
+    native_table,
+    cells,
+    *,
+    explicit_descriptions=None,
+    model_descriptions=None,
+):
+    from batch_drawing_export import parse_bom_quantities
+    parsed = parse_bom_quantities(cells)
+    desc_col = parsed.get('desc_col')
+    part_col = parsed.get('part_col')
+    item_col = parsed.get('item_col', 0)
+    explicit = dict(explicit_descriptions or {})
+    model_map = dict(model_descriptions or {})
+    filled = []
+    still_missing = []
+    if desc_col is None:
+        return cells, {'filled': filled, 'missing_descriptions': [], 'reason': 'bom_has_no_description_column'}
+    updated = [list(r) for r in cells]
+    for r_idx in range(1, len(updated)):
+        row = updated[r_idx]
+        part_key = sanitize_bom_text(row[part_col]) if part_col < len(row) else ''
+        item_no = sanitize_bom_text(row[item_col]) if item_col < len(row) else str(r_idx)
+        cur_desc = sanitize_bom_text(row[desc_col]) if desc_col < len(row) else ''
+        if cur_desc and cur_desc not in {'<未指定>', '-'}:
+            continue
+        chosen = None
+        source = None
+        if part_key in explicit:
+            chosen = sanitize_bom_text(explicit[part_key])
+            source = 'explicit_bom_descriptions'
+        elif part_key in model_map:
+            chosen = sanitize_bom_text(model_map[part_key])
+            source = 'model_custom_properties'
+        if chosen:
+            _set_bom_cell(native_table, r_idx, desc_col, chosen)
+            row[desc_col] = chosen
+            filled.append({'row': r_idx, 'item_no': item_no, 'part_key': part_key, 'description': chosen, 'source': source})
+        elif part_key:
+            still_missing.append({'item_no': item_no, 'part_key': part_key})
+    return updated, {'filled': filled, 'missing_descriptions': still_missing}
+
+
+def evaluate_bom_balloon_sync(bom_cells, balloon_texts):
+    """核对工程图球标序号与 BOM 项目号覆盖同步关系，不编造缺失项。"""
+    from batch_drawing_export import parse_bom_quantities
+    parsed = parse_bom_quantities(bom_cells or [])
+    bom_items = {str(r.get('item_no', '')).strip(): r.get('part_key', '') for r in parsed.get('rows', []) if str(r.get('item_no', '')).strip()}
+    clean_balloons = []
+    for text in balloon_texts or ():
+        s = sanitize_bom_text(text)
+        m = re.match(r'^(\d+)', s)
+        if m:
+            clean_balloons.append(m.group(1))
+        elif s:
+            clean_balloons.append(s)
+    balloon_set = set(clean_balloons)
+    matched = sorted([k for k in bom_items if k in balloon_set], key=lambda x: (len(x), x))
+    missing = [{'item_no': k, 'part_key': bom_items[k]} for k in bom_items if k not in balloon_set]
+    extra = sorted([b for b in balloon_set if b not in bom_items])
+    return {
+        'bom_item_count': len(bom_items),
+        'balloon_count': len(balloon_texts or ()),
+        'matched_items': matched,
+        'missing_items': missing,
+        'extra_balloons': extra,
+        'in_sync': bool(bom_items) and len(missing) == 0,
+    }
+
+
+def _transform_point_m(pt_m, xform, math_util=None):
+    if xform is None:
+        return (float(pt_m[0]), float(pt_m[1]), float(pt_m[2]))
+    if math_util is not None and hasattr(pt_m, '__len__'):
+        try:
+            from sw_math_arrays import double_array
+            mpt = math_util.CreatePoint(double_array(pt_m, 3))
+            out = mpt.MultiplyTransform(xform)
+            arr = list(out.ArrayData)
+            return (float(arr[0]), float(arr[1]), float(arr[2]))
+        except Exception:
+            pass
+    a = list(getattr(xform, 'ArrayData', ()) or ())
+    if len(a) >= 13:
+        s = float(a[12]) if a[12] else 1.0
+        x, y, z = float(pt_m[0]), float(pt_m[1]), float(pt_m[2])
+        return (
+            s * (x * float(a[0]) + y * float(a[3]) + z * float(a[6])) + float(a[9]),
+            s * (x * float(a[1]) + y * float(a[4]) + z * float(a[7])) + float(a[10]),
+            s * (x * float(a[2]) + y * float(a[5]) + z * float(a[8])) + float(a[11]),
+        )
+    return (float(pt_m[0]), float(pt_m[1]), float(pt_m[2]))
+
+
+def _collect_view_linear_edges(view, module, math_util):
+    """提取视图中带模型变换后的可见直线实体边，用于总体外形尺寸极值配对。"""
+    v_xform = None
+    try:
+        v_xform = read_member(view, 'ModelToViewTransform')
+    except Exception:
+        v_xform = None
+    comps = []
+    try:
+        comps = list(read_member(view, 'GetVisibleComponents') or ())
+    except Exception:
+        comps = []
+    targets = [(c, getattr(c, 'Transform2', None)) for c in comps] if comps else [(None, None)]
+    linear_edges = []
+    for comp, c_xform in targets:
+        try:
+            ents = view.GetVisibleEntities2(comp, 1) or ()
+        except Exception:
+            continue
+        for ent in ents:
+            try:
+                edge = _as_iface(module, ent, 'IEdge')
+                curve = _as_iface(module, read_member(edge, 'GetCurve'), 'ICurve')
+                if not bool(read_member(curve, 'IsLine')):
+                    continue
+                params = list(read_member(edge, 'GetCurveParams2') or ())
+                if len(params) < 6:
+                    continue
+                p0 = _transform_point_m(params[:3], c_xform, math_util)
+                p1 = _transform_point_m(params[3:6], c_xform, math_util)
+                s0 = _transform_point_m(p0, v_xform, math_util)
+                s1 = _transform_point_m(p1, v_xform, math_util)
+                linear_edges.append({'entity': ent, 's0': s0[:2], 's1': s1[:2]})
+            except Exception:
+                continue
+    if not linear_edges and comps:
+        try:
+            for ent in view.GetVisibleEntities2(None, 1) or ():
+                try:
+                    edge = _as_iface(module, ent, 'IEdge')
+                    curve = _as_iface(module, read_member(edge, 'GetCurve'), 'ICurve')
+                    if not bool(read_member(curve, 'IsLine')):
+                        continue
+                    params = list(read_member(edge, 'GetCurveParams2') or ())
+                    if len(params) < 6:
+                        continue
+                    s0 = _transform_point_m(params[:3], v_xform, math_util)
+                    s1 = _transform_point_m(params[3:6], v_xform, math_util)
+                    linear_edges.append({'entity': ent, 's0': s0[:2], 's1': s1[:2]})
+                except Exception:
+                    continue
+        except Exception:
+            pass
+    return linear_edges
+
+
+def insert_overall_envelope_dimensions(driver, drawing, source_model, views, evidence):
+    """为工程图三视图自动标注真实几何极值总体外形尺寸，不伪造覆盖数值。"""
+    from .model_dimensions import display_dimension_value
+    module = _optional_typelib(drawing, source_model, *views.values())
+    math_util = None
+    if hasattr(driver.app, 'GetMathUtility') and callable(getattr(driver.app, 'GetMathUtility')):
+        try:
+            math_util = driver.app.GetMathUtility()
+        except Exception:
+            math_util = None
+
+    plan_axes = [
+        ('overall_width', 'front', 'horizontal', (0.0, 0.014)),
+        ('overall_height', 'front', 'vertical', (0.014, 0.0)),
+        ('overall_depth', 'top', 'vertical', (0.014, 0.0)),
+    ]
+    inserted = []
+    pending = []
+    cached_edges = {}
+    for axis_id, view_id, kind, text_offset in plan_axes:
+        if view_id not in views:
+            pending.append({'id': axis_id, 'view': view_id, 'reason': 'view_missing'})
+            continue
+        view = views[view_id]
+        if view_id not in cached_edges:
+            cached_edges[view_id] = _collect_view_linear_edges(view, module, math_util)
+        edges = cached_edges[view_id]
+        bounds = [float(v) for v in read_member(view, 'GetOutline')]
+        view_w = max(bounds[2] - bounds[0], 1e-6)
+        view_h = max(bounds[3] - bounds[1], 1e-6)
+        pair = None
+        if kind == 'horizontal':
+            vert_lines = [
+                e for e in edges
+                if abs(e['s0'][0] - e['s1'][0]) < 5e-4 and abs(e['s0'][1] - e['s1'][1]) > 2e-3
+            ]
+            if len(vert_lines) >= 2:
+                left = min(vert_lines, key=lambda e: (round((e['s0'][0] + e['s1'][0]) / 2.0, 4), -abs(e['s0'][1] - e['s1'][1])))
+                right = max(vert_lines, key=lambda e: (round((e['s0'][0] + e['s1'][0]) / 2.0, 4), abs(e['s0'][1] - e['s1'][1])))
+                span = abs((right['s0'][0] + right['s1'][0]) / 2.0 - (left['s0'][0] + left['s1'][0]) / 2.0)
+                if span >= 0.4 * view_w:
+                    pair = (left['entity'], right['entity'])
+                    pos_x = (bounds[0] + bounds[2]) / 2.0
+                    pos_y = bounds[3] + text_offset[1]
+        else:
+            horiz_lines = [
+                e for e in edges
+                if abs(e['s0'][1] - e['s1'][1]) < 5e-4 and abs(e['s0'][0] - e['s1'][0]) > 2e-3
+            ]
+            if len(horiz_lines) >= 2:
+                bottom = min(horiz_lines, key=lambda e: (round((e['s0'][1] + e['s1'][1]) / 2.0, 4), -abs(e['s0'][0] - e['s1'][0])))
+                top = max(horiz_lines, key=lambda e: (round((e['s0'][1] + e['s1'][1]) / 2.0, 4), abs(e['s0'][0] - e['s1'][0])))
+                span = abs((top['s0'][1] + top['s1'][1]) / 2.0 - (bottom['s0'][1] + bottom['s1'][1]) / 2.0)
+                if span >= 0.4 * view_h:
+                    pair = (bottom['entity'], top['entity'])
+                    pos_x = bounds[2] + text_offset[0]
+                    pos_y = (bounds[1] + bounds[3]) / 2.0
+        if pair is None:
+            pending.append({'id': axis_id, 'view': view_id, 'reason': 'no_extreme_straight_edge_pair'})
+            continue
+        drawing.ClearSelection2(True)
+        try:
+            ok1 = bool(view.SelectEntity(pair[0], False))
+            ok2 = bool(view.SelectEntity(pair[1], True))
+            if not (ok1 and ok2):
+                pending.append({'id': axis_id, 'view': view_id, 'reason': 'edge_selection_failed'})
+                continue
+            method = 'AddHorizontalDimension2' if kind == 'horizontal' else 'AddVerticalDimension2'
+            display = getattr(drawing, method)(pos_x, pos_y, 0)
+            drawing.ClearSelection2(True)
+            if display is None:
+                pending.append({'id': axis_id, 'view': view_id, 'reason': 'native_add_dimension_returned_none'})
+                continue
+            actual = display_dimension_value(display)
+            if actual.get('overridden') or not actual.get('uses_document_units') or actual.get('value_si', 0.0) <= 0:
+                pending.append({'id': axis_id, 'view': view_id, 'reason': 'invalid_display_dimension_state'})
+                continue
+            inserted.append((display, actual, {'id': axis_id, 'view': view_id, 'kind': kind, 'auto_overall_dimension': True}))
+        except Exception as exc:
+            drawing.ClearSelection2(True)
+            pending.append({'id': axis_id, 'view': view_id, 'reason': str(exc)})
+    recorded = []
+    if inserted:
+        read_member(drawing, 'EditRebuild3')
+        for display, actual, meta in inserted:
+            row = annotation_evidence(display, 'model_dimension', meta)
+            row['model_dimension'] = actual
+            row['drawing_reference_dimension'] = True
+            recorded.append(row)
+        evidence['annotations'].extend(recorded)
+        evidence['requested']['annotation_count'] += len(recorded)
+    evidence['overall_dimensions'] = {
+        'inserted_count': len(recorded),
+        'inserted_ids': [r['requested']['id'] for r in recorded],
+        'pending': pending,
+    }
+    return evidence['overall_dimensions']
+
+
+def insert_auto_bom_balloons(driver, drawing, view, view_id, bom_evidence, evidence):
+    """在工程图视图自动生成 BOM 关联球标并核验与 BOM 行同步。"""
+    module = _optional_typelib(drawing, view)
+    drawing.ClearSelection2(True)
+    view_name = str(read_member(view, 'GetName2'))
+    existing_names = set()
+    for ann in read_member(view, 'GetAnnotations') or ():
+        try:
+            existing_names.add(str(read_member(ann, 'GetName')))
+        except Exception:
+            pass
+
+    created_notes = []
+    if drawing.Extension.SelectByID2(view_name, 'DRAWINGVIEW', 0, 0, 0, False, 0, None, 0):
+        try:
+            auto_opt = drawing.Extension.CreateAutoBalloonOptions()
+            if auto_opt is not None:
+                for attr, val in (
+                    ('Layout', 1),
+                    ('Style', 1),
+                    ('UpperTextContent', 1),
+                    ('IgnoreMultiple', True),
+                    ('InsertMagneticLine', False),
+                    ('LeaderAttachmentToFaces', True),
+                ):
+                    try:
+                        setattr(auto_opt, attr, val)
+                    except Exception:
+                        pass
+                view.AutoBalloon5(auto_opt)
+        except Exception:
+            pass
+    drawing.ClearSelection2(True)
+    read_member(drawing, 'EditRebuild3')
+
+    for ann in read_member(view, 'GetAnnotations') or ():
+        try:
+            a_obj = _as_iface(module, ann, 'IAnnotation')
+            a_name = str(read_member(a_obj, 'GetName'))
+            if a_name in existing_names:
+                continue
+            if int(read_member(a_obj, 'GetType')) == 6:
+                spec_note = _as_iface(module, read_member(a_obj, 'GetSpecificAnnotation'), 'INote')
+                created_notes.append(spec_note)
+        except Exception:
+            continue
+
+    if not created_notes and hasattr(view, 'GetVisibleComponents'):
+        bounds = [float(v) for v in read_member(view, 'GetOutline')]
+        seen_paths = set()
+        comps = list(read_member(view, 'GetVisibleComponents') or ())
+        idx = 0
+        for comp in comps:
+            try:
+                c_path = str(read_member(comp, 'GetPathName') or '')
+                key = Path(c_path).stem if c_path else str(read_member(comp, 'Name2') or '')
+                if not key or key in seen_paths:
+                    continue
+                seen_paths.add(key)
+                target_ent = None
+                for etype in (1, 3, 0):
+                    ents = list(view.GetVisibleEntities2(comp, etype) or ())
+                    if ents:
+                        target_ent = ents[0]
+                        break
+                if target_ent is None:
+                    continue
+                drawing.ClearSelection2(True)
+                if not view.SelectEntity(target_ent, False):
+                    continue
+                opt = drawing.Extension.CreateBalloonOptions()
+                if opt is None:
+                    continue
+                opt.Style = 1
+                opt.UpperTextContent = 1
+                note = drawing.Extension.InsertBOMBalloon2(opt)
+                if note is not None:
+                    set_annotation_position(
+                        note,
+                        bounds[0] + (idx + 0.5) * max(bounds[2] - bounds[0], 0.02) / max(len(comps), 1),
+                        bounds[1] - 0.012,
+                        0,
+                    )
+                    created_notes.append(note)
+                    idx += 1
+            except Exception:
+                continue
+        drawing.ClearSelection2(True)
+        read_member(drawing, 'EditRebuild3')
+
+    balloon_texts = []
+    for note in created_notes:
+        text_val = ''
+        try:
+            text_val = sanitize_bom_text(read_member(note, 'GetText'))
+        except Exception:
+            text_val = ''
+        balloon_texts.append(text_val)
+        row = annotation_evidence(note, 'balloon', {'view': view_id, 'text': text_val, 'auto_balloon': True})
+        row['text'] = text_val
+        evidence['annotations'].append(row)
+        evidence['requested']['annotation_count'] += 1
+
+    sync = evaluate_bom_balloon_sync((bom_evidence or {}).get('cells'), balloon_texts)
+    evidence['bom_balloon_sync'] = sync
+    return sync
 
 
 def model_view_name(requested,available):
@@ -184,10 +677,16 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
                 from .drawing_details import insert_dimensions,fill_title_block
                 details=task['drawing_details']
                 insert_dimensions(self,drawing,source_model,views,details.get('dimensions',[]),_evidence.data)
-                title=fill_title_block(drawing,details.get('title_block',{}))
+                title=fill_title_block(drawing,details.get('title_block',{}),place_unmatched_title_fields=bool(task.get('place_unmatched_title_fields',False)),sheet_width_mm=task['width_mm'])
                 _evidence.data['title_block']=title
                 _evidence.data['annotations'].extend(title['annotations'])
                 _evidence.data['requested']['annotation_count']+=len(details.get('dimensions',[]))+len(title['annotations'])
+            elif task.get('title_block'):
+                from .drawing_details import fill_title_block
+                title=fill_title_block(drawing,task['title_block'],place_unmatched_title_fields=bool(task.get('place_unmatched_title_fields',False)),sheet_width_mm=task['width_mm'])
+                _evidence.data['title_block']=title
+                _evidence.data['annotations'].extend(title['annotations'])
+                _evidence.data['requested']['annotation_count']+=len(title['annotations'])
             if dimension_source is not None:
                 from .model_dimensions import collect_model_dimensions,dimension_coverage
                 imported=collect_model_dimensions(views)
@@ -237,8 +736,17 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
                 if bom_evidence['rows']<=1:
                     raise RuntimeError('native BOM has no component data rows')
                 try:
-                    bom_evidence['cells']=[[str(native_table.Text(r,c)).strip() for c in range(bom_evidence['columns'])]
-                                           for r in range(bom_evidence['rows'])]
+                    raw_cells=_read_table_cells(native_table,bom_evidence['rows'],bom_evidence['columns'])
+                    if task.get('bom_descriptions') or task.get('populate_bom_descriptions_from_models'):
+                        model_desc=(collect_component_descriptions(source_model,ensure_solidworks_typelib())
+                                    if task.get('populate_bom_descriptions_from_models') else {})
+                        raw_cells,desc_report=populate_bom_table_descriptions(
+                            native_table,raw_cells,
+                            explicit_descriptions=task.get('bom_descriptions'),
+                            model_descriptions=model_desc,
+                        )
+                        bom_evidence['description_population']=desc_report
+                    bom_evidence['cells']=raw_cells
                 except Exception:
                     pass
                 if task.get('bom_position_mm'):
@@ -260,6 +768,12 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
                         verify_view_layout(drawing,{**task,'reserved_rectangles_mm':reserved_with_bom},views)
                     bom_evidence['bounds_mm']=bounds
                 _evidence.data['annotations'].append(annotation_evidence(native_table,'bom',{'linked':True}))
+                if task.get('auto_balloons'):
+                    b_view_id=task.get('balloon_view','top')
+                    target_b_view=views.get(b_view_id) or model_views[0]
+                    insert_auto_bom_balloons(self,drawing,target_b_view,b_view_id,bom_evidence,_evidence.data)
+            if task.get('auto_overall_dimensions'):
+                insert_overall_envelope_dimensions(self,drawing,source_model,views,_evidence.data)
             for balloon in task['balloons']:
                 drawing.ClearSelection2(True)
                 self.select_drawing_entity(drawing,balloon['reference'])
@@ -305,6 +819,9 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
             if bom_evidence:
                 receipt['bom_readback']=bom_evidence
                 _evidence.data['bom_readback']=bom_evidence
+            for summary_key in ('title_block','overall_dimensions','bom_balloon_sync'):
+                if summary_key in _evidence.data:
+                    receipt[summary_key]=_evidence.data[summary_key]
             if 'flat_DXF' in task['exports']:
                 part = self.open_document(model_path,assembly_receipt['documents'][task['node']]['configuration'])
                 dxf = folder/(Path(task['filename']).stem+'-flat.dxf')

@@ -26,6 +26,33 @@ def expected_dimension(item):
     return (1,'rad',math.radians(value)) if angular else (0,'m',value/1000)
 
 
+EXTENDED_TITLE_BLOCK_FIELDS = frozenset({
+    'name',
+    'number',
+    'material',
+    'stage',
+    'revision',
+    'designer',
+    'checker',
+    'approver',
+    'date',
+    'part_code',
+    'company',
+})
+
+
+def validate_title_block_fields(title, *, allowed_fields=EXTENDED_TITLE_BLOCK_FIELDS):
+    if not isinstance(title, dict) or set(title) - set(allowed_fields):
+        raise ValueError('unsupported title block fields')
+    for field in title.values():
+        if (not isinstance(field, dict) or set(field) != {'value', 'source', 'confirmed'} or
+                type(field['confirmed']) is not bool or not isinstance(field['source'], str) or not field['source'] or
+                not isinstance(field['value'], str) or not field['value'].strip() or len(field['value']) > 80 or
+                any(c in field['value'] for c in '\r\n$')):
+            raise ValueError('literal title value, source and explicit confirmation status required')
+    return title
+
+
 def validate_details(details, source_sha256):
     if (not isinstance(source_sha256,str) or not re.fullmatch('[0-9a-f]{64}',source_sha256) or
             not isinstance(details, dict) or details.get('source_sha256') != source_sha256):
@@ -57,15 +84,7 @@ def validate_details(details, source_sha256):
             if not isinstance(ref,dict) or set(ref) != {'model_point_mm'}:
                 raise ValueError('only model-space edge pick points are supported')
             vector(ref['model_point_mm'], 3)
-    title = details.get('title_block', {})
-    if not isinstance(title, dict) or set(title) - {'name', 'number', 'material'}:
-        raise ValueError('unsupported title block fields')
-    for field in title.values():
-        if (not isinstance(field, dict) or set(field) != {'value', 'source', 'confirmed'} or
-                type(field['confirmed']) is not bool or not isinstance(field['source'], str) or not field['source'] or
-                not isinstance(field['value'], str) or not field['value'].strip() or len(field['value']) > 80 or
-                any(c in field['value'] for c in '\r\n$')):
-            raise ValueError('literal title value, source and explicit confirmation status required')
+    validate_title_block_fields(details.get('title_block', {}), allowed_fields={'name', 'number', 'material'})
     return details
 
 
@@ -170,12 +189,61 @@ def insert_dimensions(driver, drawing, source, views, dimensions, evidence):
     drawing.ClearSelection2(True)
 
 
-def fill_title_block(drawing, fields):
+_TITLE_PATTERNS = {
+    'name': {'“图样名称”', '图样名称'},
+    'number': {'“图样代号”', '图样代号'},
+    'material': {'材质 <未指定>', '<未指定>', '材料 <未指定>'},
+    'stage': {'“阶段标记”', '阶段标记占位'},
+    'revision': {'“版本”', '<版本>'},
+    'designer': {'“设计”', '<设计>'},
+    'checker': {'“校核”', '<校核>'},
+    'approver': {'“批准”', '<批准>'},
+    'date': {'“日期”', '<日期>'},
+    'part_code': {'“零件代号”', '<零件代号>'},
+    'company': {'“单位名称”', '<单位名称>'},
+}
+
+
+def _title_cell_position_mm(field_key, width_mm):
+    """GB A2/A3 title-block value cell offsets measured from right edge (mm)."""
+    offsets = {
+        'material': (width_mm - 90.0, 56.0),
+        'stage': (width_mm - 107.0, 32.0),
+        'revision': (width_mm - 66.0, 13.5),
+        'designer': (width_mm - 172.0, 34.5),
+        'checker': (width_mm - 172.0, 27.5),
+        'approver': (width_mm - 132.0, 13.5),
+        'date': (width_mm - 158.0, 34.5),
+        'part_code': (width_mm - 165.0, 56.0),
+        'company': (width_mm - 35.0, 56.0),
+        'name': (width_mm - 44.0, 36.0),
+        'number': (width_mm - 44.0, 22.0),
+    }
+    return offsets.get(field_key)
+
+
+def _read_sheet_width_mm(drawing, fallback=594.0):
+    try:
+        sheet = read_member(drawing, 'GetCurrentSheet')
+        props = read_member(sheet, 'GetProperties2')
+        if props and len(props) >= 6:
+            w = float(props[5]) * 1000.0
+            if math.isfinite(w) and w > 0:
+                return w
+    except Exception:
+        pass
+    return float(fallback)
+
+
+def fill_title_block(drawing, fields, *, place_unmatched_title_fields=False, sheet_width_mm=None):
     """Edit known template placeholders, preserving formatting and position.
 
-    Unrecognised templates remain pending and include a diagnostic inventory.
-    Do not replace arbitrary engineering notes or guess a title location.
+    When place_unmatched_title_fields=True is opted in (e.g. assembly drawings
+    where templates omit single-part material or empty sign-off cells), place a
+    positioned note inside the verified GB title-block cell. Never overwrite
+    unrelated engineering notes.
     """
+    from sw_compat.annotation import set_annotation_position
     from .drawing_verification import annotation_evidence
     sheet_view = read_member(drawing, 'GetFirstView')
     notes = []
@@ -184,24 +252,45 @@ def fill_title_block(drawing, fields):
         if int(read_member(annotation, 'GetType')) == 6:
             note = _typed(read_member(annotation, 'GetSpecificAnnotation'), 'INote')
             notes.append((note, str(read_member(note, 'GetText'))))
-    patterns = {'name': {'“图样名称”', '图样名称'}, 'number': {'“图样代号”', '图样代号'},
-                'material': {'材质 <未指定>', '<未指定>'}}
+    width_mm = float(sheet_width_mm) if sheet_width_mm is not None else _read_sheet_width_mm(drawing)
     rows = []; pending = []
     for key, field in fields.items():
-        matches = [(note, text) for note, text in notes if text.strip() in patterns[key]]
-        # The GB A3 template repeats its drawing number in the top border.
+        allowed_texts = _TITLE_PATTERNS.get(key, set())
+        matches = [(note, text) for note, text in notes if text.strip() in allowed_texts]
+        # The GB A2/A3 template repeats its drawing number in the top border.
         allowed_counts = {1, 2} if key == 'number' else {1}
-        if len(matches) not in allowed_counts:
-            pending.append(key)
+        value = field['value'] if field['confirmed'] else field['value'] + '（待确认）'
+        if len(matches) in allowed_counts:
+            for note, old in matches:
+                text_to_set = value
+                if key == 'material' and (old.startswith('材质 ') or old.startswith('材料 ')):
+                    text_to_set = old[:3] + value
+                ok = bool(note.SetText(text_to_set))
+                if not ok and hasattr(drawing, 'EditTemplate') and hasattr(drawing, 'EditSheet'):
+                    drawing.EditTemplate()
+                    try:
+                        ok = bool(note.SetText(text_to_set))
+                    finally:
+                        drawing.EditSheet()
+                if not ok:
+                    raise RuntimeError('native title block update failed: ' + key)
+                row = annotation_evidence(note, 'note', {'text': text_to_set, 'title_field': key, **field})
+                rows.append(row)
             continue
-        for note, old in matches:
-            value = field['value'] if field['confirmed'] else field['value'] + '（待确认）'
-            if key == 'material' and old.startswith('材质 '):
-                value = '材质 ' + value
-            if not note.SetText(value):
-                raise RuntimeError('native title block update failed: ' + key)
-            row = annotation_evidence(note, 'note', {'text': value, 'title_field': key, **field})
-            rows.append(row)
+        if place_unmatched_title_fields and callable(getattr(drawing, 'InsertNote', None)):
+            pos_mm = _title_cell_position_mm(key, width_mm)
+            if pos_mm is not None:
+                text_to_set = ('材质 ' + value) if key == 'material' and not value.startswith(('材质', '材料')) else value
+                if hasattr(drawing, 'ClearSelection2'):
+                    drawing.ClearSelection2(True)
+                note = drawing.InsertNote(text_to_set)
+                if note is None:
+                    raise RuntimeError('native title block note insert failed: ' + key)
+                set_annotation_position(note, pos_mm[0] / 1000.0, pos_mm[1] / 1000.0, 0)
+                row = annotation_evidence(note, 'note', {'text': text_to_set, 'title_field': key, **field})
+                rows.append(row)
+                continue
+        pending.append(key)
     return {'fields': fields, 'pending_template_fields': pending, 'annotations': rows,
             'template_note_inventory': [text for _, text in notes], 'manufacturing_approved': False}
 
@@ -232,7 +321,13 @@ def reference_dimensions_verified(data):
 
 def title_block_verified(data):
     try:
-        fields=data['requested']['drawing_details'].get('title_block',{})
+        req = data.get('requested') or {}
+        if 'drawing_details' in req and isinstance(req['drawing_details'], dict):
+            fields = req['drawing_details'].get('title_block', {})
+        elif 'title_block' in req and isinstance(req['title_block'], dict):
+            fields = req['title_block']
+        else:
+            return False
         title=data['title_block']
         if title['fields']!=fields or title['pending_template_fields']:
             return False
@@ -240,11 +335,12 @@ def title_block_verified(data):
             rows=[r for r in data['annotations'] if r.get('requested',{}).get('title_field')==key]
             if len(rows) not in ({1,2} if key=='number' else {1}):return False
             value=field['value'] if field['confirmed'] else field['value']+'（待确认）'
+            allowed_values = {value, '材质 ' + value, '材料 ' + value} if key == 'material' else {value}
             for row in rows:
                 requested=row['requested']
                 if (row['kind']!='note' or not row.get('reopened') or
                         any(requested[k]!=field[k] for k in ('value','confirmed','source')) or
-                        row['text'] not in ({value,'材质 '+value} if key=='material' else {value})):
+                        row['text'] not in allowed_values):
                     return False
         return True
     except (KeyError,TypeError,ValueError):return False

@@ -79,6 +79,8 @@ class DrawingEvidence:
         self.data['implementation_sha256']=drawing_implementation_hashes()
         if task.get('drawing_details'):
             self.data['requested']['drawing_details']=task['drawing_details']
+        elif task.get('title_block'):
+            self.data['requested']['title_block']=task['title_block']
         if task.get('correlate_model_dimensions_pdf'):
             self.data['pdf_dimension_options']={'decimal_places':task.get('decimal_places',3),
                 **({'reserved_rectangles_mm':task['reserved_rectangles_mm']} if 'reserved_rectangles_mm' in task else {})}
@@ -128,6 +130,9 @@ class DrawingEvidence:
         if d['requested'].get('drawing_details'):
             from ql5050px.drawing_details import reference_dimensions_verified,title_block_verified
             d['complete']=d['complete'] and reference_dimensions_verified(d) and title_block_verified(d)
+        elif d['requested'].get('title_block'):
+            from ql5050px.drawing_details import title_block_verified
+            d['complete']=d['complete'] and title_block_verified(d)
         if d['requested'].get('pdf_dimension_correlation_required'):
             from ql5050px.pdf_dimensions import pdf_dimension_correlation_verified
             d['complete']=d['complete'] and pdf_dimension_correlation_verified(d)
@@ -168,6 +173,9 @@ def _verified_evidence(path):
     if requested.get('drawing_details'):
         from ql5050px.drawing_details import reference_dimensions_verified,title_block_verified
         if not reference_dimensions_verified(data):issues.append('reference_dimensions_unverified')
+        if not title_block_verified(data):issues.append('title_template_fields_unverified')
+    elif requested.get('title_block'):
+        from ql5050px.drawing_details import title_block_verified
         if not title_block_verified(data):issues.append('title_template_fields_unverified')
     if requested.get('pdf_dimension_correlation_required'):
         from ql5050px.pdf_dimensions import pdf_dimension_correlation_verified

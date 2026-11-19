@@ -110,16 +110,18 @@ def verify_reusable_trial_session(row,pids,documents,*,process_probe):
     return identity
 
 
-def trial_task(case,template,configuration,bom_template,*,model_kind):
+def trial_task(case,template,configuration,bom_template,*,model_kind,review_banner=None):
     """Part views never claim an assembly BOM; both routes require PDF proof."""
     if model_kind not in (1,2):raise ValueError('trial requires a part or assembly model')
     case=validate_trial_case(case)
     w,h={'A2':(594,420),'A3':(420,297)}[case['sheet']]
     tag=case['sheet']+'-1-'+str(case['denominator'])
+    banner=(str(review_banner).strip() if isinstance(review_banner,str) and review_banner.strip()
+            else 'TEST ONLY - NOT FOR PRODUCTION')
     return dict(id=tag,node='machine',filename=tag+'-TRIAL.SLDDRW',template=template,
         width_mm=w,height_mm=h,scale=[1,case['denominator']],projection='first_angle',
         configuration=configuration,auto_layout=True,center_views=True,dimensions=[],
-        annotations=[{'text':'TEST ONLY - NOT FOR PRODUCTION','position_mm':[30,h-40]}],
+        annotations=[{'text':banner,'position_mm':[30,h-40]}],
         balloons=[],exports=['SLDDRW','PDF'],bom_type='top_level',bom_template=bom_template,
         drawing_model={'views':[dict(id=k,kind='model',orientation=o,position_mm=[100,100])
             for k,o in [('front','*Front'),('top','*Top'),('right','*Right')]],
@@ -240,8 +242,11 @@ def run_trial(request):
                             cell['explicit_fit_alternatives']=error.alternatives
                         if 'layout_does_not_fit' not in message and 'layout_title_block_conflict' not in message:raise
                         cell['status']='expected_layout_block'
+                        from sw_compat.com_access import read_propget
                         from sw_compat.model_document import model_document
-                        doc=model_document(read_member(driver.app,'ActiveDoc'))
+                        try:raw_active=read_propget(driver.app,'ActiveDoc')
+                        except AttributeError:raw_active=read_member(driver.app,'ActiveDoc')
+                        doc=model_document(raw_active)
                         if int(read_member(doc,'GetType'))!=3:raise RuntimeError('blocked diagnostic is not a drawing')
                         cell['diagnostic']=driver.save_reopen(doc,root/(tag+'-BLOCKED-DIAGNOSTIC.SLDDRW'),'')
                     checkpoint()

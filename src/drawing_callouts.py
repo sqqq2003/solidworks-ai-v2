@@ -45,6 +45,19 @@ def _segments(row):
             yield index, 'ARC' if segment['kind'] == 'arc' else 'LINE', segment
 
 
+_AMBIGUITY_PENDING_REASONS = frozenset({
+    'annotation_ambiguous',
+    'note_semantics_ambiguous',
+    'arrow_hits_multiple_features',
+    'explicit_leader_association_missing',
+    'leader_direction_or_geometry_unconfirmed',
+    'units_unconfirmed',
+    'callout_comparison_budget_exceeded',
+    'arrow_target_not_found',
+    'source_inventory_incomplete',
+})
+
+
 def associate_mark_callouts(rows, *, units_confirmed, max_comparisons=100000, inventory_complete=True):
     """Never substitute nearest whole part for a missing/ambiguous leader.
 
@@ -81,30 +94,37 @@ def associate_mark_callouts(rows, *, units_confirmed, max_comparisons=100000, in
         if not linked:
             continue
         seen.update(note['id'] for note in linked)
+        source_texts = [note['geometry']['text'] for note in linked]
         entry = {'leader_id': leader['id'], 'layout': leader['layout'],
                  'leader_origin':leader.get('leader_origin','native_LEADER'),
                  'leader_sources':geometry.get('exploded_source_entities',[]),
-                 'note_ids': [note['id'] for note in linked], 'annotation_basis': basis,
+                 'note_ids': [note['id'] for note in linked], 'source_texts': source_texts,
+                 'has_text_evidence': bool(source_texts), 'annotation_basis': basis,
                  'intent': _intent(linked[0]['geometry']['text']) if len(linked) == 1 else 'ambiguous_mark_note',
                  'targets': [], 'target_count': 0, 'status': 'unresolved', 'confirmed': False,
-                 'pending': ['operator_role_confirmation']}
+                 'pending': ['operator_role_confirmation'], 'ambiguity_reasons': []}
         output.append(entry)
         if not inventory_complete:
             entry['pending'].append('source_inventory_incomplete')
+            entry['ambiguity_reasons'] = [r for r in entry['pending'] if r in _AMBIGUITY_PENDING_REASONS]
             continue
         if len(linked) != 1:
             entry['pending'].append('annotation_ambiguous')
+            entry['ambiguity_reasons'] = [r for r in entry['pending'] if r in _AMBIGUITY_PENDING_REASONS]
             continue
         if not units_confirmed:
             entry['pending'].append('units_unconfirmed')
+            entry['ambiguity_reasons'] = [r for r in entry['pending'] if r in _AMBIGUITY_PENDING_REASONS]
             continue
         if (not geometry['has_arrowhead'] or geometry['path_type'] != 0
                 or math.dist(geometry['points'][0],geometry['points'][1])<1e-9
                 or any(abs(p[2])>1e-7 for p in geometry['points'])):
             entry['pending'].append('leader_direction_or_geometry_unconfirmed')
+            entry['ambiguity_reasons'] = [r for r in entry['pending'] if r in _AMBIGUITY_PENDING_REASONS]
             continue
         if entry['intent'] == 'ambiguous_mark_note':
             entry['pending'].append('note_semantics_ambiguous')
+            entry['ambiguity_reasons'] = [r for r in entry['pending'] if r in _AMBIGUITY_PENDING_REASONS]
             continue
         arrow = geometry['points'][0]
         budget_exceeded = False
@@ -133,12 +153,17 @@ def associate_mark_callouts(rows, *, units_confirmed, max_comparisons=100000, in
             entry['pending'].append('arrow_hits_multiple_features')
         else:
             entry['pending'].append('arrow_target_not_found')
+        entry['ambiguity_reasons'] = [r for r in entry['pending'] if r in _AMBIGUITY_PENDING_REASONS]
     for note in notes:
         if note['id'] not in seen:
+            pending = ['explicit_leader_association_missing', 'operator_role_confirmation']
             output.append({'leader_id': None, 'layout': note['layout'], 'note_ids': [note['id']],
+                           'source_texts': [note['geometry']['text']], 'has_text_evidence': True,
+                           'note_insert_mm': list(note['geometry'].get('insert', ())),
                            'intent': _intent(note['geometry']['text']), 'targets': [], 'target_count': 0,
                            'status': 'unresolved', 'confirmed': False,
-                           'pending': ['explicit_leader_association_missing', 'operator_role_confirmation']})
+                           'pending': pending,
+                           'ambiguity_reasons': [r for r in pending if r in _AMBIGUITY_PENDING_REASONS]})
     return {'entries': output, 'status_counts': dict(Counter(e['status'] for e in output)),
             'topology_issues':topology_issues,
             'note_count': len(notes), 'comparisons': comparisons, 'confirmed': False,
@@ -148,4 +173,6 @@ def associate_mark_callouts(rows, *, units_confirmed, max_comparisons=100000, in
 def callout_briefs(analysis):
     return [{key: entry[key] for key in ('leader_id','layout','note_ids','intent','target_count','status','pending','confirmed')}
             | {'targets':entry['targets'][:4],'leader_origin':entry.get('leader_origin','unresolved'),
-               'leader_sources':entry.get('leader_sources',[])[:16]} for entry in analysis['entries'][:20]]
+               'leader_sources':entry.get('leader_sources',[])[:16],
+               'source_texts':entry.get('source_texts',[])[:4],
+               'ambiguity_reasons':entry.get('ambiguity_reasons',[])} for entry in analysis['entries'][:20]]

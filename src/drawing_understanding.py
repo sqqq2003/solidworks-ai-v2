@@ -187,8 +187,13 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
     non_bend_targets={target['entity_id'] for entry in callouts['entries']
                       if entry['status']=='linked_candidate' and entry['intent']=='non_bend_mark'
                       for target in entry['targets']}
+    weld_targets={target['entity_id'] for entry in callouts['entries']
+                  if entry['status']=='linked_candidate' and entry['intent']=='weld_instruction'
+                  for target in entry['targets']}
     reverse_targets={target['entity_id'] for entry in callouts['entries']
                      if entry['status']=='linked_candidate' and entry['intent']=='reverse_bend' for target in entry['targets']}
+    ambiguous_hit_targets={target['entity_id'] for entry in callouts['entries']
+                           if entry['status']=='ambiguous' for target in entry['targets']}
     def propose_layout_plan(entities,layout_name):
         arcs=any(e.type=='ARC' or any(s['kind']=='arc' for s in e.geometry.get('segments',[])) for e in entities)
         ir=GeometryDoc(str(path),'mm',factor,entities,list(issues))
@@ -202,7 +207,11 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
             if layout_name.casefold()!='model':feature['pending_reasons'].append('layout_scale_and_view_mapping_unconfirmed')
             if non_bend_targets.intersection(feature['sources']):
                 feature['pending_reasons'].append('non_bend_callout_evidence_requires_review')
+            if weld_targets.intersection(feature['sources']):
+                feature['pending_reasons'].append('weld_callout_evidence_requires_review')
             if reverse_targets.intersection(feature['sources']):feature['pending_reasons'].append('reverse_bend_direction_reference_required')
+            if ambiguous_hit_targets.intersection(feature['sources']):
+                feature['pending_reasons'].append('ambiguous_callout_requires_review')
         proposal['pending']=list(dict.fromkeys([*proposal.get('pending',[]),*issues,'part_classification_and_view_mapping_required','operator_review_required']))
         from hole_patterns import patterns_from_plan
         proposal['hole_patterns']=patterns_from_plan(proposal,entities,layout_name)
@@ -253,6 +262,7 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
     role_counts=Counter()
     for a in analyses:role_counts.update(a['role_counts'])
     region_analysis['role_counts']=dict(role_counts)
+    text_evidence_audit=build_text_evidence_audit(rows,callouts,region_analysis)
     patterns=[pattern for proposal in layout_plans.values() for pattern in proposal['hole_patterns']['patterns']]
     if hashlib.sha256(path.read_bytes()).hexdigest()!=before:raise ValueError('DXF changed during evidence extraction')
     result={'schema_version':1,'status':'review_required','source_name':path.name,'source_sha256':before,
@@ -260,12 +270,88 @@ def inspect_drawing(path, *, max_entities=5000, max_depth=8):
         'entity_count':len(rows),'entity_types':dict(counts),'open_entity_ids':open_lines,'flagged_count':len(flagged),
         'issues':issues,'entities':rows,'hypotheses':hypotheses,'proposed_plan':plan,'proposed_tree':tree,
         'region_analysis':region_analysis,'layout_scopes':layout_scopes,'callout_analysis':callouts,
+        'text_evidence_audit':text_evidence_audit,
         'annotation_analysis':annotations,'hole_pattern_analysis':{'patterns':patterns,
             'issues':list(dict.fromkeys(issue for proposal in layout_plans.values() for issue in proposal['hole_patterns']['issues'])),
             'confirmed':False,'native_write_allowed':False},
         'classification_confirmed':False,'cad_executed':False,'native_write_allowed':False,'manufacturing_approved':False}
     result['evidence_sha256']=hashlib.sha256(json.dumps(result,ensure_ascii=False,sort_keys=True,allow_nan=False).encode()).hexdigest()
     return result
+
+
+def build_text_evidence_audit(rows, callouts, region_analysis):
+    """汇总焊接线与反刀折弯的文字依据状态，并将仅样式提示/冲突/未绑定注记保留为显式歧义。"""
+    welding_candidates = []
+    reverse_bend_candidates = []
+    style_only = []
+    explicit_ambiguities = []
+
+    for role_row in (region_analysis or {}).get('roles', []):
+        entity_id = role_row.get('entity_id')
+        candidates = role_row.get('candidates', [])
+        pending = list(role_row.get('pending', []))
+        leader_cands = [c for c in candidates if c.get('basis') == 'leader_annotation']
+        weld_cands = [c for c in leader_cands if c.get('role') in {'weld_or_stamp_mark', 'weld_instruction_target'}]
+        rev_cands = [c for c in leader_cands if c.get('role') == 'reverse_bend']
+        if weld_cands:
+            welding_candidates.append({
+                'entity_id': entity_id,
+                'roles': [c['role'] for c in weld_cands],
+                'leader_ids': [c.get('leader_id') for c in weld_cands],
+                'source_texts': [t for c in weld_cands for t in c.get('source_texts', ())],
+                'has_text_evidence': True,
+                'pending': pending,
+                'confirmed': False,
+            })
+        if rev_cands:
+            reverse_bend_candidates.append({
+                'entity_id': entity_id,
+                'leader_ids': [c.get('leader_id') for c in rev_cands],
+                'source_texts': [t for c in rev_cands for t in c.get('source_texts', ())],
+                'has_text_evidence': True,
+                'pending': pending,
+                'confirmed': False,
+            })
+        if role_row.get('text_evidence_status') == 'style_only_no_text_evidence':
+            style_only.append({
+                'entity_id': entity_id,
+                'style_roles': [c.get('role') for c in candidates if c.get('basis') in {'style_hint_only', 'red_color_hint_only'}],
+                'has_text_evidence': False,
+                'reason': 'style_hint_without_text_evidence',
+                'confirmed': False,
+            })
+        if 'role_conflict' in pending or 'conflicting_text_callouts' in pending:
+            explicit_ambiguities.append({
+                'kind': 'entity_role_or_callout_conflict',
+                'entity_ids': [entity_id],
+                'note_ids': [nid for c in leader_cands for nid in c.get('note_ids', ())],
+                'source_texts': [t for c in leader_cands for t in c.get('source_texts', ())],
+                'reasons': [r for r in pending if r in {'role_conflict', 'conflicting_text_callouts'}],
+                'resolution_required': True,
+            })
+
+    for entry in (callouts or {}).get('entries', []):
+        if entry.get('status') != 'linked_candidate':
+            explicit_ambiguities.append({
+                'kind': 'callout_' + str(entry.get('status', 'unresolved')),
+                'entity_ids': [t['entity_id'] for t in entry.get('targets', ())],
+                'note_ids': list(entry.get('note_ids', ())),
+                'source_texts': list(entry.get('source_texts', ())),
+                'intent': entry.get('intent'),
+                'reasons': list(entry.get('ambiguity_reasons') or entry.get('pending') or ()),
+                'resolution_required': True,
+            })
+
+    return {
+        'schema_version': 1,
+        'welding_line_candidates': welding_candidates,
+        'reverse_bend_candidates': reverse_bend_candidates,
+        'style_only_without_text_evidence': style_only,
+        'explicit_ambiguities': explicit_ambiguities,
+        'has_unresolved_ambiguity': bool(explicit_ambiguities or style_only),
+        'confirmed': False,
+        'native_write_allowed': False,
+    }
 
 
 def summary(result):
@@ -280,6 +366,15 @@ def summary(result):
         'confirmed':False}
     output['callout_summary']={'note_count':result['callout_analysis']['note_count'],
         'status_counts':result['callout_analysis']['status_counts'],'confirmed':False}
+    text_audit = result.get('text_evidence_audit') or {}
+    output['text_evidence_summary']={
+        'welding_line_candidate_count':len(text_audit.get('welding_line_candidates',[])),
+        'reverse_bend_candidate_count':len(text_audit.get('reverse_bend_candidates',[])),
+        'style_only_without_text_evidence_count':len(text_audit.get('style_only_without_text_evidence',[])),
+        'explicit_ambiguity_count':len(text_audit.get('explicit_ambiguities',[])),
+        'has_unresolved_ambiguity':bool(text_audit.get('has_unresolved_ambiguity',False)),
+        'confirmed':False,
+    }
     output['annotation_summary']={'dimension_component_count':len(result['annotation_analysis']['dimension_component_ids']),
         'numeric_line_candidate_count':len(result['annotation_analysis']['numeric_line_candidates']),
         'budget_exceeded':result['annotation_analysis']['budget_exceeded']}
