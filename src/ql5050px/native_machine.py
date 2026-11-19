@@ -65,6 +65,9 @@ def retarget_saved_title(lease, title_before, model):
 def math_transform(utility, array):
     """CreateTransform argument must be SAFEARRAY(double), not a raw list."""
     from sw_math_arrays import double_array
+    if '_oleobj_' in getattr(utility, '__dict__', {}):
+        import solidworks_generator as sw
+        utility = sw._as_interface(sw.ensure_solidworks_typelib(), utility, 'IMathUtility')
     return utility.CreateTransform(double_array(array, 16))
 
 
