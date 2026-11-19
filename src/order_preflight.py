@@ -116,6 +116,7 @@ def _inspect_assembly_files(root, rows):
         for row in rows:
             row['issues'].append('本机缺少 SolidWorks 接口，未读取装配引用')
         return
+    from cad_checkpoint import digest_file
     from native_assembly_acceptance import audit_assembly_references_native
     from solidworks_generator import _as_interface, ensure_solidworks_typelib
     pythoncom.CoInitialize()
@@ -130,7 +131,11 @@ def _inspect_assembly_files(root, rows):
             return
         for row in rows:
             try:
+                before = digest_file(row['path'])
                 audit = audit_assembly_references_native(app, None, row['path'], expected_root=root)
+                if digest_file(row['path']) != before:
+                    raise ValueError('读取引用期间总装发生变化')
+                row['source_sha256'] = before
                 row['reference_audit'] = audit
                 row['issues'] = ['装配配置尚待核对']
                 if not audit['dependency_count']:

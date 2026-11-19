@@ -5,7 +5,7 @@ from queue import Empty, Queue
 from threading import Thread
 
 
-def open_order_preflight(parent, open_dxf, journal):
+def open_order_preflight(parent, open_dxf, journal, *, open_master=None, sw_exe=""):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
     from order_preflight import inspect_order
@@ -24,6 +24,7 @@ def open_order_preflight(parent, open_dxf, journal):
     status = tk.StringVar(value='选择订单文件夹。若 DWG 已转换，可同时选择 DXF 副本所在文件夹。')
     report = None
     queue = Queue()
+    relink = {'busy': False, 'plan': None, 'result': None}
 
     def select_folder(variable):
         selected = filedialog.askdirectory(parent=window)
@@ -58,6 +59,14 @@ def open_order_preflight(parent, open_dxf, journal):
         row = current()
         view.configure(state='normal' if row and row.get('preview_dxf') else 'disabled')
         folder.configure(state='normal' if row else 'disabled')
+        plan = relink['plan']
+        result = relink['result']
+        selected_source = row and row['path']
+        can_plan = row and row.get('source_sha256') and row.get('reference_audit', {}).get('dependency_count')
+        prepare.configure(state='normal' if can_plan and not relink['busy'] else 'disabled')
+        apply.configure(state='normal' if plan and plan['source_assembly'] == selected_source and not relink['busy'] else 'disabled')
+        register.configure(state='normal' if open_master and result and result['source_assembly'] == selected_source
+                           and result['status'] == 'ready_for_master_review' and not relink['busy'] else 'disabled')
         detail.configure(state='normal')
         detail.delete('1.0', 'end')
         if row:
@@ -73,6 +82,18 @@ def open_order_preflight(parent, open_dxf, journal):
                         detail.insert('end', f'  标准件库候选：{candidate}\n')
             for note in row.get('notes', []):
                 detail.insert('end', f"{note['layout']} / 实体 {note['handle']} / {note['position_mm']}　{note['text']}\n")
+        if plan and plan['source_assembly'] == selected_source:
+            detail.insert('end', '\n副本重链方案（同名候选需人工核对）\n')
+            for item in plan['candidates'].values():
+                detail.insert('end', f"{item['old_path']} → {item['path']}\n")
+            for item in plan['unresolved']:
+                detail.insert('end', f"{item['path']}：{item['reason']}\n")
+        if result and result['source_assembly'] == selected_source:
+            detail.insert('end', f"\n副本：{result['copy_assembly']}\n")
+            for item in result['remaining_references']:
+                detail.insert('end', f"仍待处理：{item['old_path']} → {item['reason']}\n")
+            for name in result.get('duplicate_model_names', []):
+                detail.insert('end', f"副本中有多份同名模型：{name}\n")
         detail.configure(state='disabled')
 
     def scan():
@@ -83,6 +104,7 @@ def open_order_preflight(parent, open_dxf, journal):
             messagebox.showerror('请选择订单文件夹', '先选择需要预检的目录。', parent=window)
             return
         report = None
+        relink.update(plan=None, result=None)
         tree.delete(*tree.get_children())
         sync()
         start.configure(state='disabled')
@@ -91,7 +113,9 @@ def open_order_preflight(parent, open_dxf, journal):
 
         def worker():
             try:
-                queue.put((inspect_order(path, support, check_native=check, standard_directory=library), None))
+                report = inspect_order(path, support, check_native=check, standard_directory=library)
+                report['selected_standard_library'] = library
+                queue.put((report, None))
             except Exception as error:
                 queue.put((None, error))
 
@@ -149,6 +173,107 @@ def open_order_preflight(parent, open_dxf, journal):
             status.set('已选标准件库。开始预检后会列出同名候选。')
 
     ttk.Button(actions, text='选择标准件库…', command=select_library).pack(side='left', padx=8)
+    flow = ttk.Frame(body)
+    flow.grid(row=6, column=0, columnspan=3, sticky='ew', pady=(6, 0))
+
+    def run_step(operation, on_success):
+        relink['busy'] = True
+        start.configure(state='disabled')
+        sync()
+
+        def worker():
+            try:
+                queue.put((operation(), None))
+            except Exception as error:
+                queue.put((None, error))
+
+        def poll():
+            try:
+                value, error = queue.get_nowait()
+            except Empty:
+                window.after(100, poll)
+                return
+            relink['busy'] = False
+            start.configure(state='normal')
+            if error:
+                status.set('处理失败，请查看提示和副本目录中的记录。')
+                journal.exception('order_relink_failed', error)
+                messagebox.showerror('副本准备失败', str(error), parent=window)
+            else:
+                on_success(value)
+            sync()
+
+        Thread(target=worker, daemon=True).start()
+        window.after(100, poll)
+
+    def prepare_relink():
+        from order_relink import propose_order_relink
+
+        selected, source_report = current(), report
+        if not selected:
+            return
+        relink.update(plan=None, result=None)
+        status.set('正在锁定原件和候选文件哈希…')
+
+        def accept(plan):
+            relink['plan'] = plan
+            status.set(f"已列 {len(plan['candidates'])} 个同名候选，{len(plan['unresolved'])} 个待确认路径。请在下方逐项核对。")
+
+        run_step(lambda: propose_order_relink(source_report, selected,
+                                             source_report.get('selected_standard_library')), accept)
+
+    def apply_relink():
+        from order_relink import run_order_relink
+
+        plan = relink['plan']
+        folder = filedialog.askdirectory(parent=window, title='选择订单与标准件库以外的副本存放位置')
+        if not folder:
+            return
+        executable = sw_exe
+        if not executable:
+            executable = filedialog.askopenfilename(parent=window, title='选择 SLDWORKS.exe',
+                                                    filetypes=[('SolidWorks', 'SLDWORKS.exe')])
+        if not executable:
+            return
+        from uuid import uuid4
+        destination = Path(folder) / (Path(plan['source_assembly']).stem + '-重链-' + uuid4().hex[:8])
+        if not messagebox.askyesno('确认制作重链副本',
+                                   f"已核对 {len(plan['candidates'])} 个同名候选。"
+                                   f"确认在新目录内重链？\n{destination}",
+                                   parent=window):
+            return
+        relink['result'] = None
+        status.set('正在创建装配副本并读回引用路径…')
+
+        def accept(result):
+            relink['result'] = result
+            ready = result['status'] == 'ready_for_master_review'
+            status.set('引用已隔离，可以进入母体映射。仍需复核配置和配合。' if ready
+                       else f"副本待复核，尚有 {len(result['remaining_references'])} 条未隔离引用。")
+            journal.record('order_relink_complete', order=plan['order_folder'],
+                           status=result['status'], result_directory=str(destination))
+
+        run_step(lambda: run_order_relink(plan, destination, executable,
+                                         approved_sha256=plan['plan_sha256']), accept)
+
+    def register_master():
+        from order_relink import verify_relinked_master
+
+        result = relink['result']
+        status.set('正在核对副本模型哈希…')
+
+        def accept(path):
+            status.set('副本哈希一致。请在母体映射中扫描并确认配置和尺寸。')
+            open_master(path)
+
+        run_step(lambda: verify_relinked_master(result), accept)
+
+    prepare = ttk.Button(flow, text='1. 核对重链候选', command=prepare_relink, state='disabled')
+    prepare.pack(side='left')
+    apply = ttk.Button(flow, text='2. 创建重链副本', command=apply_relink, state='disabled')
+    apply.pack(side='left', padx=8)
+    register = ttk.Button(flow, text='3. 继续母体建档', command=register_master, state='disabled')
+    register.pack(side='left')
     save = ttk.Button(actions, text='保存预检清单', state='disabled', command=save_report)
     save.pack(side='right')
     tree.bind('<<TreeviewSelect>>', sync)

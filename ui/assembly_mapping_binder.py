@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 class AssemblyMappingBinderWindow:
-    def __init__(self, parent, *, sw_exe=""):
+    def __init__(self, parent, *, sw_exe="", assembly=""):
         import tkinter as tk
         from tkinter import ttk
 
@@ -51,7 +51,7 @@ class AssemblyMappingBinderWindow:
         self.search_query = tk.StringVar(value="")
         ttk.Entry(cfg_bar, textvariable=self.search_query, width=20).pack(side="left", padx=6)
 
-        self.assembly_path = tk.StringVar(value="")
+        self.assembly_path = tk.StringVar(value=assembly)
         self.sw_exe = tk.StringVar(value=sw_exe)
         self.receipt_path = tk.StringVar(value=str(Path.home() / "Desktop" / "text" / "customer-mapping-receipt.json"))
 

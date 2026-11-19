@@ -1825,13 +1825,14 @@ class Workbench:
             on_assembly_binder=self.open_assembly_mapping_binder,
         )
 
-    def open_assembly_mapping_binder(self):
+    def open_assembly_mapping_binder(self, assembly=""):
         from ui.assembly_mapping_binder import AssemblyMappingBinderWindow
         previous=getattr(self,'assembly_binder_window',None)
-        if previous is not None and not previous.closed:
+        if previous is not None and not previous.closed and (not assembly or previous.assembly_path.get() == assembly):
             previous.window.deiconify();previous.window.lift()
             return previous
-        self.assembly_binder_window=AssemblyMappingBinderWindow(self.root,sw_exe=self.values['sw_exe'].get())
+        self.assembly_binder_window=AssemblyMappingBinderWindow(self.root,sw_exe=self.values['sw_exe'].get(),
+                                                               assembly=assembly)
         return self.assembly_binder_window
 
     def open_sheet_frame_review(self,source='',cutting='',profile=1):
@@ -1981,7 +1982,9 @@ class Workbench:
         if previous is not None and previous.winfo_exists():
             previous.lift()
             return previous
-        self.order_preflight_window = open_order_preflight(self.root, self.open_dxf_overview, self.journal)
+        self.order_preflight_window = open_order_preflight(
+            self.root, self.open_dxf_overview, self.journal,
+            open_master=self.open_assembly_mapping_binder, sw_exe=self.values['sw_exe'].get())
         return self.order_preflight_window
 
     def open_sheet_batch_review(self):
