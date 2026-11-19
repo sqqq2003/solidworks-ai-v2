@@ -48,10 +48,10 @@ def open_delivery(parent):
     ttk.Label(win,text='规划、审核和证据在同一工作区保存',font=('',14,'bold')).grid(row=0,column=0,sticky='w',padx=18,pady=14)
     book=ttk.Notebook(win,name='pages',style='Delivery.TNotebook');book.grid(row=1,column=0,sticky='nsew',padx=16)
     tabs={}
-    for name,label in [('design','改型工作区'),('evidence','验收回传'),('candidate','候选包')]:
+    for name,label in [('design','改型工作区'),('evidence','验收回传'),('candidate','候选包'),('workshop','车间交付')]:
         frame=ttk.Frame(book,name=name,padding=8);frame.columnconfigure(1,weight=1);book.add(frame,text=label);tabs[name]=frame
     values={name:tk.StringVar() for name in ('request','workspace','revision_dir','reason','reviewer','review_sha256',
-        'approval_sha256','sw_exe','matrix','submission','evidence_root','output','previous_report','kit','kit_sha256','install_dir')}
+        'approval_sha256','sw_exe','matrix','submission','evidence_root','output','previous_report','kit','kit_sha256','install_dir','shop_manifest','shop_source','shop_destination')}
     state={'busy':False,'detail':False};events=queue.Queue();buttons=[]
     def choose(name,kind):
         call={'directory':filedialog.askdirectory,'new':filedialog.asksaveasfilename,'file':filedialog.askopenfilename}[kind]
@@ -106,6 +106,21 @@ def open_delivery(parent):
             report=compare_audits(read_json(v['previous_report']),read_json(v['submission']));write_new(v['output'],report);return report
         return run
     action(inbox,'比较两轮 audit.json',compare)
+    workshop=tabs['workshop']
+    row(workshop,0,'shop_manifest','车间交付清单 JSON','file')
+    row(workshop,1,'shop_source','来源文件目录','directory')
+    row(workshop,2,'shop_destination','新交付目录','new')
+    ttk.Label(workshop,text='按清单内指定的工序打包。交付前校验来源文件哈希，材料、图号和公差缺项列入待复核。',
+              wraplength=710).grid(row=3,column=0,columnspan=3,sticky='w',padx=4,pady=8)
+    shop_actions=ttk.Frame(workshop)
+    shop_actions.grid(row=4,column=0,columnspan=3,sticky='ew')
+
+    def workshop_action(values):
+        from workshop_delivery import build_workshop_package
+        return lambda:build_workshop_package(read_json(values['shop_manifest']),
+                                             values['shop_source'], values['shop_destination'])
+
+    action(shop_actions,'生成车间交付目录',workshop_action)
     candidate=tabs['candidate']
     row(candidate,0,'kit','源码交测包 ZIP','file');row(candidate,1,'kit_sha256','发布回执中的 ZIP SHA256')
     row(candidate,2,'install_dir','独立新目录','new')

@@ -28,7 +28,7 @@ def open_existing_part_resize(parent, sw_exe, journal):
     policy = tk.StringVar(value='保持两端局部位置')
     status = tk.StringVar(value='选择滚筒或打孔方管的 .SLDPRT 原件。请先在 SolidWorks 中保存并关闭其他文档。')
     messages = Queue()
-    state = {'preview': None, 'output': None, 'busy': False, 'delta': None, 'template': None}
+    state = {'preview': None, 'output': None, 'busy': False, 'delta': None, 'template': None, 'comparison': None}
     ttk.Label(body, text='SolidWorks 原件').grid(row=0, column=0, sticky='w', pady=6)
     ttk.Entry(body, textvariable=source, state='readonly').grid(row=0, column=1, sticky='ew', padx=8)
     ttk.Label(body, text='SolidWorks 程序').grid(row=1, column=0, sticky='w', pady=6)
@@ -53,6 +53,7 @@ def open_existing_part_resize(parent, sw_exe, journal):
         preview_button.configure(state='disabled' if busy or not source.get() else 'normal')
         generate.configure(state='disabled' if busy or state['preview'] is None else 'normal')
         folder.configure(state='disabled' if busy or state['output'] is None else 'normal')
+        compare.configure(state='normal' if not busy and state['comparison'] is not None else 'disabled')
 
     def set_length_change(delta):
         if state['busy']:
@@ -72,7 +73,7 @@ def open_existing_part_resize(parent, sw_exe, journal):
         selected = filedialog.askopenfilename(parent=window, filetypes=[('SolidWorks 零件', '*.sldprt')])
         if selected:
             source.set(selected)
-            state.update(preview=None, output=None, template=None)
+            state.update(preview=None, output=None, template=None, comparison=None)
             choices.configure(values=[])
             dimension.set('')
             status.set('点击预览，读取当前配置、实体总长及候选驱动尺寸。')
@@ -120,7 +121,7 @@ def open_existing_part_resize(parent, sw_exe, journal):
                 messagebox.showerror('模板需复核', str(error), parent=picker)
                 return
             source.set(str(path))
-            state.update(preview=None, output=None, template=template)
+            state.update(preview=None, output=None, template=template, comparison=None)
             choices.configure(values=[])
             dimension.set('')
             policy.set(template['policy'])
@@ -135,12 +136,13 @@ def open_existing_part_resize(parent, sw_exe, journal):
         path = filedialog.askopenfilename(parent=window, filetypes=[('SolidWorks 程序', 'SLDWORKS.exe')])
         if path:
             executable.set(path)
-            state.update(preview=None, output=None)
+            state.update(preview=None, output=None, comparison=None)
             choices.configure(values=[])
             dimension.set('')
             set_busy(False)
 
     def dispatch(kind, action):
+        state['comparison'] = None
         set_busy(True)
         status.set('正在读取原件…' if kind == 'preview' else '正在改长副本并重开核对…')
 
@@ -181,6 +183,7 @@ def open_existing_part_resize(parent, sw_exe, journal):
                 status.set(f"当前配置 {result['configuration']}，实体总长 {length:g} mm。请选择驱动尺寸和核对方式。")
             else:
                 state['output'] = str(Path(result['copy']).parent)
+                state['comparison'] = result.get('comparison')
                 journal.record('existing_part_resize_finished', result=result)
                 labels = dict(verified='保存重开核对通过', needs_review='副本已生成，部分核对未通过',
                               failed='改型失败')
@@ -238,6 +241,52 @@ def open_existing_part_resize(parent, sw_exe, journal):
     load_template.grid(row=7, column=0, sticky='w')
     save_template = ttk.Button(body, text='保存为工厂模板', command=store_template)
     save_template.grid(row=7, column=1, sticky='w', padx=8)
+    compare = ttk.Button(body, text='查看改型前后差异', command=lambda: show_resize_comparison(window, state['comparison']))
+    compare.grid(row=7, column=2)
     window.protocol('WM_DELETE_WINDOW', lambda: None if state['busy'] else window.destroy())
     set_busy(False)
+    return window
+
+
+def show_resize_comparison(parent, comparison):
+    import tkinter as tk
+    from tkinter import ttk
+
+    window = tk.Toplevel(parent)
+    window.title('原件改型差异')
+    window.geometry('840x410')
+    aligned = '中心对齐' if comparison['alignment'] == 'center' else '始端对齐'
+    ttk.Label(window, text=f"{comparison['axis']}–{comparison['transverse']} 投影包络与圆柱面中心 · {aligned}").pack(anchor='w', padx=16, pady=10)
+    ttk.Label(window, text='蓝色为原件，橙色为副本。方框为实测包络，圆点仅表示圆柱面中心。').pack(anchor='w', padx=16)
+    canvas = tk.Canvas(window, background='white')
+    canvas.pack(fill='both', expand=True, padx=16, pady=10)
+
+    def draw(_event=None):
+        canvas.delete('all')
+        original = comparison['original']
+        resized = comparison['resized']
+        ax, ay, bx, by = original['bounds_mm']
+        cx, cy, dx, dy = resized['bounds_mm']
+        lowx, highx = min(ax, cx), max(bx, dx)
+        lowy, highy = min(ay, cy), max(by, dy)
+        scale = min(max(1, canvas.winfo_width() - 70) / max(1, highx - lowx),
+                    max(1, canvas.winfo_height() - 80) / max(1, highy - lowy))
+
+        def point(x, y):
+            return 30 + (x - lowx) * scale, 25 + (highy - y) * scale
+
+        for data, color, dashed in ((original, '#1565a6', None), (resized, '#be5b16', (6, 3))):
+            x0, y0, x1, y1 = data['bounds_mm']
+            canvas.create_rectangle(*point(x0, y0), *point(x1, y1), outline=color, dash=dashed, width=2)
+            for x, y, diameter in data['cylinder_markers']:
+                px, py = point(x, y)
+                item = canvas.create_oval(px-4, py-4, px+4, py+4, outline=color, width=2)
+                canvas.tag_bind(item, '<Enter>', lambda event, d=diameter, x=x, y=y:
+                                labels.set(f"Φ{d:g} mm，投影中心 ({x:g}, {y:g}) mm"))
+        canvas.create_text(30, canvas.winfo_height()-25, anchor='w',
+                           text=f"轴向总长 {bx-ax:g} → {dx-cx:g} mm", fill='#222222')
+
+    labels = tk.StringVar(value='将鼠标移到圆点上可查看直径和位置。')
+    ttk.Label(window, textvariable=labels).pack(anchor='w', padx=16, pady=(0,12))
+    canvas.bind('<Configure>', draw)
     return window

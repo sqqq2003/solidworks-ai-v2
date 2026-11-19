@@ -76,6 +76,32 @@ def compare_geometry(before, after, axis, target, centered):
     }
 
 
+def resize_comparison(before, after, axis, centered):
+    transverse = max((index for index in range(3) if index != axis),
+                     key=lambda index: _span(before)[index])
+
+    def project(snapshot):
+        low, high = snapshot['lower'], snapshot['upper']
+        longitudinal = (low[axis] + high[axis]) / 2 if centered else low[axis]
+        lateral = (low[transverse] + high[transverse]) / 2
+        markers = set()
+        for diameter, bounds in snapshot['cylinders']:
+            if bounds[axis + 3] - bounds[axis] > 40:
+                continue
+            x = (bounds[axis] + bounds[axis + 3]) / 2 - longitudinal
+            y = (bounds[transverse] + bounds[transverse + 3]) / 2 - lateral
+            markers.add((round(x, 3), round(y, 3), round(diameter, 3)))
+        return {
+            'bounds_mm': [round(low[axis] - longitudinal, 3), round(low[transverse] - lateral, 3),
+                          round(high[axis] - longitudinal, 3), round(high[transverse] - lateral, 3)],
+            'cylinder_markers': sorted(markers),
+        }
+
+    return {'axis': 'XYZ'[axis], 'transverse': 'XYZ'[transverse],
+            'alignment': 'center' if centered else 'start',
+            'original': project(before), 'resized': project(after)}
+
+
 def _capture(model):
     import solidworks_generator as sw
     from roller_variant.native import ensure_configuration
@@ -191,6 +217,7 @@ def resize_part(preview, dimension, target_mm, centered, output, sw_exe):
             checks['dimension'] = reopened['candidates'].get(dimension) == round(target, 3)
             checks['source_hash'] = sha(source) == preview['source_sha256']
             result.update(before_mm=_span(before), after_mm=_span(after), checks=checks,
+                          comparison=resize_comparison(before, after, preview['axis'], centered),
                           status='verified' if all(checks.values()) else 'needs_review')
         except Exception as error:
             result.update(status='failed', error=str(error))

@@ -92,6 +92,7 @@ def main():
     batch_drw.add_argument('--sheet',choices=('A2','A3'),default='A2',help='未用清单时的默认图幅')
     batch_drw.add_argument('--scale',default='1:5',help='未用清单时的默认比例，如 1:5')
     batch_drw.add_argument('--config-name',action='append',dest='config_names',help='可选的多配置名称（可重复，为同一模型按配置分别出图）')
+    batch_drw.add_argument('--drawing-preset',type=Path,help='带文件哈希的工厂图框和 BOM 记录')
     batch_drw.add_argument('--details-file',type=Path,help='单件模型可选的尺寸/标题栏 JSON 方案')
     batch_drw.add_argument('--no-png',action='store_true',help='跳过 PDF 首页 PNG 渲染')
     asm_audit=commands.add_parser('assembly-audit',help='只读审计 SolidWorks 装配体引用完整性、焊件分组与可选配合/干涉检查')
@@ -201,7 +202,7 @@ def main():
                             entry['correlate_model_dimensions_pdf'] = True
                         items.append(entry)
             needed_sheets = tuple(sorted({str(it.get('sheet', args.sheet)) for it in items}))
-            templates, bom_tpl = detect_drawing_resources(args.sw_exe, sheets=needed_sheets)
+            templates, bom_tpl = detect_drawing_resources(args.sw_exe, sheets=needed_sheets, preset=args.drawing_preset)
             raw_report = export_batch_drawings(
                 items,
                 args.out,

@@ -44,11 +44,57 @@ def drawing_defaults(stored=None,context=None,*,output_parent=None):
     return result
 
 
-def detect_drawing_resources(executable,*,sheets=('A2',)):
+def save_drawing_preset(path, *, name, revision, sheet, denominator, template, bom):
+    from cad_checkpoint import digest_file
+    from drawing_review import atomic_json
+    from ql5050px.drawing_trial import validate_trial_case
+
+    case = validate_trial_case({'sheet': sheet, 'denominator': denominator})
+    if not name.strip() or not revision.strip():
+        raise ValueError('请填写出图模板名称和版次。')
+    resources = {}
+    for role, value, suffix in (('template', template, '.drwdot'), ('bom', bom, '.sldbomtbt')):
+        file = Path(value).expanduser().resolve(strict=True)
+        if not file.is_file() or file.suffix.casefold() != suffix:
+            raise ValueError(f'请选择 {suffix} 文件。')
+        resources[role] = {'path': str(file), 'sha256': digest_file(file)}
+    record = {'schema_version': 1, 'kind': 'drawing_preset', 'name': name.strip(),
+              'revision': revision.strip(), **case, **resources}
+    atomic_json(path, record, exclusive=True)
+
+
+def read_drawing_preset(path):
+    from cad_checkpoint import digest_file
+    from project_delivery import read_json
+    from ql5050px.drawing_trial import validate_trial_case
+
+    record = read_json(Path(path).expanduser().resolve(strict=True))
+    if (not isinstance(record, dict) or record.get('schema_version') != 1
+            or record.get('kind') != 'drawing_preset'
+            or any(not isinstance(record.get(key), str) or not record[key].strip() for key in ('name', 'revision'))):
+        raise ValueError('无效的出图模板记录。')
+    validate_trial_case(record)
+    for role, suffix in (('template', '.drwdot'), ('bom', '.sldbomtbt')):
+        resource = record.get(role)
+        if not isinstance(resource, dict) or not isinstance(resource.get('path'), str):
+            raise ValueError(f'出图模板资源记录无效：{role}')
+        file = Path(resource['path'])
+        if (not file.is_file() or file.suffix.casefold() != suffix
+                or digest_file(file) != resource.get('sha256')):
+            raise ValueError(f'模板资源已移动或改变，请保存新版本：{file}')
+    return record
+
+
+def detect_drawing_resources(executable,*,sheets=('A2',),preset=None):
     executable=Path(executable).expanduser().resolve()
     if not executable.is_file() or executable.name.casefold()!='sldworks.exe':
         raise ValueError('请选择此电脑已安装的 SLDWORKS.exe。')
     if not sheets or any(sheet not in {'A2','A3'} for sheet in sheets):raise ValueError('请选择 A2 或 A3 图幅。')
+    if preset:
+        selected = read_drawing_preset(preset)
+        if set(sheets) != {selected['sheet']}:
+            raise ValueError('所选图幅与出图模板记录不一致。')
+        return {selected['sheet']: selected['template']['path']}, selected['bom']['path']
     templates={}
     program_data=Path(os.environ.get('PROGRAMDATA','C:/ProgramData'))/'SOLIDWORKS'
     preferred=None
@@ -72,7 +118,7 @@ def detect_drawing_resources(executable,*,sheets=('A2',)):
     return templates,str(next(p for p in bom if p.is_file()))
 
 
-def open_batch_drawing_monitor(parent, project_root, output_dir, log_path, *, models_root, sw_exe, on_message=None, process=None):
+def open_batch_drawing_monitor(parent, project_root, output_dir, log_path, *, models_root, sw_exe, on_message=None, process=None, drawing_preset=None):
     """T-DRW-07.B1 / T-UI-07.B1：在界面实时展示一键批量出图进度、逐件结果、实际出图清单，并支持用户确认后按新图幅/比例重试未放下条目。"""
     import tkinter as tk
     from tkinter import ttk, messagebox
@@ -128,10 +174,20 @@ def open_batch_drawing_monitor(parent, project_root, output_dir, log_path, *, mo
         if not oversized:
             messagebox.showinfo('无可调比例项', '当前没有因图幅放不下而待调整的条目。', parent=win)
             return
+        try:
+            preset_sheet = read_drawing_preset(drawing_preset)['sheet'] if drawing_preset else None
+        except (OSError, ValueError) as error:
+            messagebox.showerror('模板无法使用', str(error), parent=win)
+            return
         plan_lines = []
         confirmed_map = {}
+        requires_other_preset = []
         for item in oversized:
-            alt = item['fit_alternatives'][0]
+            alt = next((choice for choice in item['fit_alternatives']
+                        if preset_sheet is None or choice['sheet'] == preset_sheet), None)
+            if alt is None:
+                requires_other_preset.append(item['id'])
+                continue
             old_scale = f"1:{item['scale'][1]}" if isinstance(item.get('scale'), list) and len(item['scale']) == 2 else '?'
             plan_lines.append(f"• {item['id']}：{item.get('sheet')} {old_scale}  →  {alt['sheet']} {alt['scale']}")
             confirmed_map[item['id']] = {
@@ -139,10 +195,16 @@ def open_batch_drawing_monitor(parent, project_root, output_dir, log_path, *, mo
                 'denominator': int(alt['denominator']),
                 'user_confirmed': True,
             }
+        unavailable = ('以下条目需选用其他图幅的工厂模板，再从出图设置提交：'
+                       + '、'.join(requires_other_preset)) if requires_other_preset else ''
+        if not confirmed_map:
+            messagebox.showinfo('需要其他图幅的模板', unavailable, parent=win)
+            return
         ok = messagebox.askyesno(
             '确认调整图幅/比例并重试',
             '以下条目因图幅放不下未出图（缺引用等其他失败项不会自动重试）：\n\n'
             + '\n'.join(plan_lines)
+            + (f'\n\n{unavailable}' if unavailable else '')
             + '\n\n是否确认按上述图幅与比例，新建输出目录仅重试这些条目？',
             parent=win,
         )
@@ -150,36 +212,47 @@ def open_batch_drawing_monitor(parent, project_root, output_dir, log_path, *, mo
             return
         try:
             from batch_drawing_export import build_retry_items_for_oversized
-            retry_items = build_retry_items_for_oversized(manifest, confirmed_map)
-            needed_sheets = tuple(sorted({it['sheet'] for it in retry_items}))
-            detect_drawing_resources(sw_exe, sheets=needed_sheets)
-            retry_out = out_dir.parent / (out_dir.name + '-retry-' + uuid.uuid4().hex[:6])
-            launch_dir = root / 'runtime/drawing-launches'
-            launch_dir.mkdir(parents=True, exist_ok=True)
-            token = uuid.uuid4().hex
-            retry_manifest_path = launch_dir / f'{token}.retry-items.json'
-            retry_manifest_path.write_text(json.dumps({'items': retry_items}, ensure_ascii=False, indent=2), encoding='utf-8')
-            retry_log = launch_dir / f'{token}.retry.batch.log'
-            cmd = [
-                sys.executable, '-X', 'utf8', str(root / 'work/project.py'), 'batch-drawings',
-                '--manifest', str(retry_manifest_path),
-                '--models-root', str(models_root),
-                '--out', str(retry_out),
-                '--sw-exe', str(sw_exe),
-            ]
-            with retry_log.open('x', encoding='utf-8') as stream:
-                retry_proc = subprocess.Popen(cmd, cwd=root, stdout=stream, stderr=subprocess.STDOUT)
-            if on_message:
-                on_message('已确认重试超幅图纸', f'仅针对用户确认的 {len(retry_items)} 件超幅条目重新出图。\n新输出目录：{retry_out}')
-            open_batch_drawing_monitor(
-                parent, root, retry_out, retry_log,
-                models_root=models_root, sw_exe=sw_exe, on_message=on_message, process=retry_proc,
-            )
-        except Exception as exc:
-            messagebox.showerror('无法启动重试', str(exc), parent=win)
+            launch_retry(build_retry_items_for_oversized(manifest, confirmed_map))
+        except (OSError, ValueError) as error:
+            messagebox.showerror('无法启动重试', str(error), parent=win)
+
+    def launch_retry(items):
+        needed_sheets = tuple(sorted({item['sheet'] for item in items}))
+        detect_drawing_resources(sw_exe, sheets=needed_sheets, preset=drawing_preset)
+        retry_out = out_dir.parent / (out_dir.name + '-retry-' + uuid.uuid4().hex[:6])
+        launch_dir = root / 'runtime/drawing-launches'
+        launch_dir.mkdir(parents=True, exist_ok=True)
+        token = uuid.uuid4().hex
+        request = launch_dir / f'{token}.retry-items.json'
+        request.write_text(json.dumps({'items': items, 'retry_of': str(out_dir)}, ensure_ascii=False, indent=2), encoding='utf-8')
+        retry_log = launch_dir / f'{token}.retry.batch.log'
+        command = [sys.executable, '-X', 'utf8', str(root / 'work/project.py'), 'batch-drawings',
+                   '--manifest', str(request), '--models-root', str(models_root),
+                   '--out', str(retry_out), '--sw-exe', str(sw_exe)]
+        if drawing_preset:
+            command.extend(['--drawing-preset', str(drawing_preset)])
+        with retry_log.open('x', encoding='utf-8') as stream:
+            proc = subprocess.Popen(command, cwd=root, stdout=stream, stderr=subprocess.STDOUT)
+        if on_message:
+            on_message('已启动选中条目补跑', f'本次补跑 {len(items)} 件，输出目录：{retry_out}')
+        open_batch_drawing_monitor(parent, root, retry_out, retry_log, models_root=models_root,
+                                   sw_exe=sw_exe, on_message=on_message, process=proc, drawing_preset=drawing_preset)
+
+    def retry_selected():
+        from batch_drawing_export import build_retry_drawing_items
+        selected = [str(tree.item(item, 'values')[0]) for item in tree.selection()]
+        try:
+            items = build_retry_drawing_items(state['manifest'], selected)
+            if messagebox.askyesno('补跑选中条目',
+                                   f'确认选中的 {len(items)} 项已修正，并在新目录补跑？', parent=win):
+                launch_retry(items)
+        except (OSError, ValueError) as error:
+            messagebox.showerror('无法补跑', str(error), parent=win)
 
     retry_btn = ttk.Button(bar, text='确认调整图幅/比例并重试超幅项…', command=_retry_oversized, state='disabled')
     retry_btn.pack(side='right', padx=(8, 0))
+    selected_btn = ttk.Button(bar, text='补跑选中未完成项…', command=retry_selected, state='disabled')
+    selected_btn.pack(side='left')
     open_btn = ttk.Button(bar, text='打开输出目录', command=_open_folder)
     open_btn.pack(side='right')
 
@@ -190,12 +263,12 @@ def open_batch_drawing_monitor(parent, project_root, output_dir, log_path, *, mo
             sc = row.get('scale') or [1, '?']
             spec = f"{row.get('sheet', '?')} · 1:{sc[1]}"
             st = row.get('status', 'running')
-            st_label = {'passed': '已完成', 'failed': '未完成', 'running': '出图中'}.get(st, st)
-            if st == 'passed':
+            st_label = {'passed': '已完成', 'failed': '未完成', 'needs_review': '待复核', 'running': '出图中'}.get(st, st)
+            if st in {'passed', 'needs_review'}:
                 detail = Path(str(row.get('pdf') or row.get('slddrw') or '')).name
                 if (row.get('bom') or {}).get('bom_csv'):
                     detail += ' + ' + Path(row['bom']['bom_csv']).name
-                advice = '待工程目视复核'
+                advice = '；'.join(row.get('review_issues') or ()) if st == 'needs_review' else '待工程目视复核'
             else:
                 cat = row.get('failure_category') or ''
                 detail = str(row.get('error') or '')[:120]
@@ -230,6 +303,10 @@ def open_batch_drawing_monitor(parent, project_root, output_dir, log_path, *, mo
                 for r in items
             )
             retry_btn.configure(state='normal' if has_oversized else 'disabled')
+            selected_btn.configure(state='normal' if any(
+                row.get('request') and row.get('status') in {'failed', 'needs_review'}
+                and row.get('failure_category') != 'layout_does_not_fit' for row in items
+            ) else 'disabled')
 
     def _poll():
         if not win.winfo_exists() or state['done']:
@@ -243,7 +320,7 @@ def open_batch_drawing_monitor(parent, project_root, output_dir, log_path, *, mo
                 state['done'] = True
                 status_var.set(
                     f"批量出图结束：成功 {manifest.get('passed_count', 0)}/{manifest.get('total', 0)} 件，"
-                    f"未完成 {manifest.get('failed_count', 0)} 件（未批准生产）"
+                    f"失败 {manifest.get('failed_count', 0)} 件，待复核 {manifest.get('review_count', 0)} 件"
                 )
                 _render_rows(
                     manifest.get('items') or [],
@@ -301,15 +378,25 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
     ttk.Label(body,text='从零件或总装工作副本生成测试图纸',font=('Microsoft YaHei UI',15)).pack(anchor='w',pady=(0,12))
     fields={key:tk.StringVar(value=defaults[key]) for key in ('assembly','models','output','sw_exe')}
     fields['details_file']=tk.StringVar(value='')
+    fields['preset']=tk.StringVar(value=stored.get('preset') or '')
     extra_models=[]
     multi_info=tk.StringVar(value='')
-    labels={'models':'模型工作副本目录','assembly':'零件或总装文件','output':'新建输出目录','sw_exe':'SolidWorks 程序','details_file':'尺寸 / 标题栏方案（可选）'}
+    labels={'models':'模型工作副本目录','assembly':'零件或总装文件','output':'新建输出目录','sw_exe':'SolidWorks 程序','details_file':'尺寸 / 标题栏方案（可选）','preset':'工厂出图模板（可选）'}
     form=ttk.Frame(body);form.pack(fill='x');form.columnconfigure(1,weight=1)
     def choose(key):
         if key in ('models','output'):
             value=filedialog.askdirectory(parent=win)
             if value and key=='output':value=str(Path(value)/('drawing-'+uuid.uuid4().hex[:8]))
-        elif key=='details_file':value=filedialog.askopenfilename(parent=win,filetypes=[('出图方案','*.json')])
+        elif key in {'details_file', 'preset'}:
+            value=filedialog.askopenfilename(parent=win,filetypes=[('出图记录','*.json')])
+            if key=='preset' and value:
+                try:
+                    preset=read_drawing_preset(value)
+                except (OSError, ValueError) as error:
+                    messagebox.showerror('模板无法使用',str(error),parent=win)
+                    return
+                paper.set(preset['sheet'])
+                ratio.set(f"1:{preset['denominator']}")
         else:value=filedialog.askopenfilename(parent=win,filetypes=[('SolidWorks 模型','*.sldasm *.sldprt')] if key=='assembly' else [('SolidWorks','SLDWORKS.exe')])
         if value:
             fields[key].set(value)
@@ -336,6 +423,27 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
     ttk.Label(options,text='比例').pack(side='left');ttk.Combobox(options,textvariable=ratio,values=('1:2','1:5','1:10','1:20'),state='readonly',width=8).pack(side='left',padx=8)
     ttk.Button(options,text='选择多件批量清单…',command=choose_multiple_models).pack(side='left',padx=12)
     ttk.Label(options,textvariable=multi_info).pack(side='left')
+
+    def save_preset():
+        from tkinter import simpledialog
+        template=filedialog.askopenfilename(parent=win,title='选择当前图幅的工厂图框',filetypes=[('SolidWorks 图框','*.drwdot')])
+        if not template:return
+        bom=filedialog.askopenfilename(parent=win,title='选择工厂 BOM 模板',filetypes=[('SolidWorks BOM','*.sldbomtbt')])
+        if not bom:return
+        name=simpledialog.askstring('工厂出图模板','模板名称',parent=win)
+        if not name:return
+        revision=simpledialog.askstring('工厂出图模板','版次',parent=win,initialvalue='01')
+        if not revision:return
+        target=filedialog.asksaveasfilename(parent=win,defaultextension='.json',filetypes=[('模板记录','*.json')])
+        if not target:return
+        try:
+            save_drawing_preset(target,name=name,revision=revision,sheet=paper.get(),
+                                denominator=int(ratio.get().split(':')[1]),template=template,bom=bom)
+            fields['preset'].set(target)
+        except (OSError, ValueError) as error:
+            messagebox.showerror('无法保存出图模板',str(error),parent=win)
+
+    ttk.Button(options,text='保存工厂图框与 BOM…',command=save_preset).pack(side='right')
     ttk.Label(body,text='模型目录与新输出目录自动填写，程序路径可沿用上次设置。\n单件：三视图 + PDF；装配：另含顶层 BOM。保持所选比例，不自动缩小。\n当前为测试出图，尚未完成生产验收。原件只读；生成后需复核。').pack(anchor='w',pady=12)
     def start():
         try:
@@ -346,7 +454,7 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
             if output.exists():raise ValueError('输出目录已存在，请选择一个新目录。')
             from src.ql5050px.drawing_trial import validate_trial_case
             case=validate_trial_case({'sheet':paper.get(),'denominator':int(ratio.get().split(':')[1])})
-            templates,bom=detect_drawing_resources(values['sw_exe'],sheets=(paper.get(),))
+            templates,bom=detect_drawing_resources(values['sw_exe'],sheets=(paper.get(),),preset=values['preset'])
             details=load_drawing_details(values['details_file'],assembly) if values['details_file'] else None
             folder=root/'runtime/drawing-launches';folder.mkdir(parents=True,exist_ok=True);token=uuid.uuid4().hex
             request=folder/(token+'.json')
@@ -370,7 +478,7 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
                 if not target_m.is_file() or not target_m.is_relative_to(models):
                     raise ValueError(f'目标模型必须位于所选工作副本目录内：{target_m}')
             if output.exists():raise ValueError('输出目录已存在，请选择一个新目录。')
-            detect_drawing_resources(values['sw_exe'],sheets=(paper.get(),))
+            detect_drawing_resources(values['sw_exe'],sheets=(paper.get(),),preset=values['preset'])
             if values['details_file']:
                 if len(target_list)!=1:raise ValueError('尺寸方案 JSON 仅用于单件出图。')
                 load_drawing_details(values['details_file'],target_list[0])
@@ -381,13 +489,15 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
                  '--sw-exe',values['sw_exe'],'--sheet',paper.get(),'--scale',ratio.get()]
             for target_m in target_list:
                 cmd.extend(['--model',str(target_m)])
+            if values['preset']:cmd.extend(['--drawing-preset', str(Path(values['preset']).resolve())])
             if values['details_file']:cmd.extend(['--details-file',str(Path(values['details_file']).resolve())])
             with log_path.open('x',encoding='utf-8') as stream:
                 proc=subprocess.Popen(cmd,cwd=root,stdout=stream,stderr=subprocess.STDOUT)
             settings=load_settings();settings['drawing']={**values,'output_parent':str(output.parent),'sheet':paper.get(),'scale':ratio.get()}
             save_settings(settings)
             on_message('批量出图已启动',f'已在独立受控会话启动一键出图（共 {len(target_list)} 件，含 PDF 重开核验与 BOM CSV）。\n输出目录：{output}\n运行日志：{log_path}\n已打开实时进度与逐件结果窗口；生成后仍需工程复核。')
-            open_batch_drawing_monitor(parent,root,output,log_path,models_root=models,sw_exe=values['sw_exe'],on_message=on_message,process=proc)
+            open_batch_drawing_monitor(parent,root,output,log_path,models_root=models,sw_exe=values['sw_exe'],on_message=on_message,process=proc,
+                                       drawing_preset=values['preset'] or None)
             win.destroy()
         except (OSError,ValueError) as error:messagebox.showerror('请检查出图设置',str(error),parent=win)
     actions=ttk.Frame(body);actions.pack(fill='x')

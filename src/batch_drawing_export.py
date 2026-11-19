@@ -491,6 +491,7 @@ def export_batch_drawings(
                     "sheet": entry["sheet"],
                     "scale": [1, entry["denominator"]],
                     "status": "running",
+                    "request": dict(entry),
                     "manufacturing_approved": False,
                 }
                 source_doc = None
@@ -723,6 +724,30 @@ def export_batch_drawings(
     return manifest
 
 
+def build_retry_drawing_items(manifest, selected_ids):
+    """Reuse the original request of each explicitly selected unfinished item."""
+    if not isinstance(manifest, dict) or not isinstance(manifest.get('items'), list):
+        raise ValueError('需要完整的批量出图清单')
+    if not selected_ids or len(set(selected_ids)) != len(selected_ids):
+        raise ValueError('请选择待补跑的条目')
+    wanted = set(selected_ids)
+    items = []
+    for row in manifest['items']:
+        if row.get('id') not in wanted:
+            continue
+        if row.get('status') not in {'failed', 'needs_review'}:
+            raise ValueError(f"{row['id']} 已完成或仍在执行")
+        if row.get('failure_category') == 'layout_does_not_fit':
+            raise ValueError(f"{row['id']} 需先确认新图幅或比例")
+        request = row.get('request')
+        if not isinstance(request, dict) or request.get('id') != row['id']:
+            raise ValueError(f"{row['id']} 缺原始请求，请用新版本重新建立任务")
+        items.append(request)
+    if {row['id'] for row in items} != wanted:
+        raise ValueError('部分选中条目未出现在批次清单')
+    return validate_batch_drawing_items(items)
+
+
 def build_retry_items_for_oversized(
     manifest: dict[str, Any],
     confirmed_adjustments: dict[str, dict[str, Any]],
@@ -753,6 +778,7 @@ def build_retry_items_for_oversized(
             {"sheet": choice.get("sheet"), "denominator": choice.get("denominator")}
         )
         entry: dict[str, Any] = {
+            **(orig.get("request") or {}),
             "id": item_id,
             "model_path": orig["model_path"],
             "sheet": validated_case["sheet"],

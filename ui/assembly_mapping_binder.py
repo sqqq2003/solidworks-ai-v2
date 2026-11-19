@@ -111,6 +111,7 @@ class AssemblyMappingBinderWindow:
         ttk.Entry(bind_bar, textvariable=self.range_max, width=8).pack(side="left", padx=(4, 10))
         ttk.Button(bind_bar, text="绑定选中参数 ↔ 选中尺寸/方程", command=self.bind_selected).pack(side="left", padx=(0, 8))
         ttk.Button(bind_bar, text="解除当前参数绑定", command=self.unbind_selected).pack(side="left", padx=(0, 12))
+        ttk.Button(cfg_bar, text="复用整机母版…", command=self.load_master_template).pack(side="right")
         ttk.Button(bind_bar, text="保存映射回执 (customer-mapping-receipt.json)", command=self.export_receipt).pack(side="right")
 
         self.status = tk.StringVar(value="请先选择 .SLDASM 并执行只读扫描，或加载既有只读快照后人工核对绑定。")
@@ -211,6 +212,44 @@ class AssemblyMappingBinderWindow:
         except Exception as exc:
             self.status.set("只读扫描失败：" + str(exc))
             return None
+
+    def load_master_template(self):
+        from tkinter import filedialog
+        from assembly_mapping_binder import (
+            build_customer_mapping_receipt, verify_customer_mapping_payload, verify_customer_mapping_receipt,
+        )
+
+        path = filedialog.askopenfilename(parent=self.window, title="选择已核对的整机母版映射",
+                                          filetypes=[("映射回执", "*.json")])
+        if not path:
+            return
+        try:
+            template = verify_customer_mapping_receipt(path)
+            source = template["assembly_path"]
+            verify_customer_mapping_payload(template, expected_assembly_path=source)
+            if template["machine"] != self.machine.get():
+                raise ValueError("模板的机型与当前选择不一致")
+            source_path = str(Path(source).expanduser().resolve())
+            if (not self.snapshot or self.snapshot.get("assembly_path") != source_path
+                    or self.snapshot.get("source_sha256_before") != template["assembly_sha256"]):
+                self.assembly_path.set(source_path)
+                self.status.set("母版源文件已填入。请只读扫描，再次选择同一模板以复用绑定。")
+                return
+            pending_names = {row["parameter"] for row in self.pending_params}
+            rows = [row for row in template["parameters"] if row["status"] == "confirmed"
+                    and row["parameter"] in pending_names]
+            if not rows:
+                raise ValueError("模板没有可复用的已确认参数")
+            checked = build_customer_mapping_receipt(
+                machine=self.machine.get(), assembly_snapshot=self.snapshot,
+                bindings=rows, reviewer=template["reviewer"],
+            )
+            added = [row for row in checked["parameters"] if row["parameter"] not in self.bindings]
+            self.bindings.update({row["parameter"]: row for row in added})
+            self._refresh_params()
+            self.status.set(f"已补入 {len(added)} 条与本次读回匹配的模板绑定。保存新回执前请核对范围和审核人。")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            self.status.set("母版无法复用：" + str(error))
 
     def _on_target_selected(self, *_):
         if not self.target_tree.selection():
