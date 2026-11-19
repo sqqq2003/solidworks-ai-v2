@@ -36,6 +36,18 @@ class SquareTubeHolePatternSpec:
 
 
 @dataclass(frozen=True)
+class SquareTubeExtraHoleSpec:
+    shape: str = "circle"  # "circle" | "slot"
+    x_anchor: str = "from_start"  # "from_start" | "from_end" | "center_ratio"
+    anchor_offset_mm: float = 50.0
+    offset_mm: float = 0.0
+    diameter_mm: float = 12.0
+    slot_length_mm: float | None = None
+    face: str = "top"  # "top" | "side"
+    through_both_walls: bool = True
+
+
+@dataclass(frozen=True)
 class ParametricSquareTubeSpec:
     outer_width_mm: float
     outer_height_mm: float
@@ -46,10 +58,28 @@ class ParametricSquareTubeSpec:
     hole_pattern: SquareTubeHolePatternSpec | None = None
     label: str = "参数化方管01"
     configuration_name: str | None = None
+    extra_holes: tuple[SquareTubeExtraHoleSpec, ...] = ()
+
+
+def _resolve_extra_hole_x_mm(eh: SquareTubeExtraHoleSpec, length_mm: float) -> float:
+    if eh.x_anchor not in {"from_start", "from_end", "center_ratio"}:
+        raise ValueError(f"不支持的方管独立孔定位方式：{eh.x_anchor!r}")
+    val = float(eh.anchor_offset_mm)
+    if isinstance(eh.anchor_offset_mm, bool) or not math.isfinite(val):
+        raise ValueError("独立孔定位参数必须是有限数值")
+    if eh.x_anchor == "center_ratio":
+        if not (0.0 < val < 1.0):
+            raise ValueError(f"center_ratio 比例必须在 (0, 1) 之间，收到 {val!r}")
+        return round(length_mm * val, 6)
+    if val <= 0.0:
+        raise ValueError(f"{eh.x_anchor} 定位边距必须 > 0 mm，收到 {val!r}")
+    if eh.x_anchor == "from_end":
+        return round(length_mm - val, 6)
+    return round(val, 6)
 
 
 def expand_parametric_tube_spec(pspec: ParametricSquareTubeSpec) -> SquareTubeSpec:
-    """将参数化方管规格（含孔阵列规则）展开并校验为精确的 SquareTubeSpec。"""
+    """将参数化方管规格（含孔阵列规则与独立孔/长圆槽孔）展开并校验为精确的 SquareTubeSpec。"""
     holes: list[SquareTubeHole] = []
     if pspec.hole_pattern is not None:
         hp = pspec.hole_pattern
@@ -69,6 +99,39 @@ def expand_parametric_tube_spec(pspec: ParametricSquareTubeSpec) -> SquareTubeSp
                     diameter_mm=dia,
                     face=hp.face,
                     through_both_walls=bool(hp.through_both_walls),
+                )
+            )
+    for eh_idx, eh in enumerate(pspec.extra_holes or (), start=1):
+        if eh.shape not in {"circle", "slot"}:
+            raise ValueError(f"独立孔 #{eh_idx} 形状 {eh.shape!r} 不支持，仅支持 circle/slot")
+        dia = _positive_number(eh.diameter_mm, f"extra_holes[{eh_idx}].diameter_mm")
+        x_mm = _resolve_extra_hole_x_mm(eh, float(pspec.length_mm))
+        if eh.shape == "slot":
+            if eh.slot_length_mm is None:
+                raise ValueError(f"独立长圆槽孔 #{eh_idx} 必须填写 slot_length_mm")
+            slen = _positive_number(eh.slot_length_mm, f"extra_holes[{eh_idx}].slot_length_mm")
+            if slen <= dia + 0.1:
+                raise ValueError(f"独立长圆槽孔 #{eh_idx} 总长 ({slen:g}) 必须大于槽宽 ({dia:g})")
+            holes.append(
+                SquareTubeHole(
+                    shape="slot",
+                    x_mm=x_mm,
+                    offset_mm=float(eh.offset_mm),
+                    diameter_mm=dia,
+                    slot_length_mm=slen,
+                    face=eh.face,
+                    through_both_walls=bool(eh.through_both_walls),
+                )
+            )
+        else:
+            holes.append(
+                SquareTubeHole(
+                    shape="circle",
+                    x_mm=x_mm,
+                    offset_mm=float(eh.offset_mm),
+                    diameter_mm=dia,
+                    face=eh.face,
+                    through_both_walls=bool(eh.through_both_walls),
                 )
             )
     return validate_square_tube_spec(
@@ -150,6 +213,7 @@ def compute_resized_parametric_tube_spec(
         hole_pattern=new_hp,
         label=baseline.label,
         configuration_name=baseline.configuration_name,
+        extra_holes=tuple(baseline.extra_holes or ()),
     )
     # 严格执行几何防呆校验（壁厚、斜切投影、孔与斜切边界净空、孔间距）
     _ = base_expanded
@@ -194,8 +258,8 @@ def inspect_square_tube_features_native(model, module) -> dict[str, Any]:
         raise RuntimeError("方管实体无可用拓扑面")
 
     face_boxes_mm: list[list[float]] = []
-    x_planes: list[float] = []
-    y_planes: list[float] = []
+    x_planes: list[tuple[float, list[float]]] = []
+    y_planes: list[tuple[float, list[float]]] = []
     end_planes: list[dict[str, Any]] = []
     cyl_hits: list[dict[str, Any]] = []
     rect_cut_planes: list[dict[str, Any]] = []
@@ -229,9 +293,9 @@ def inspect_square_tube_features_native(model, module) -> dict[str, Any]:
             nx, ny, nz = nx / norm_len, ny / norm_len, nz / norm_len
 
             if abs(nx) > 0.999 and abs(ny) < 1e-3 and abs(nz) < 1e-3:
-                x_planes.append(px)
+                x_planes.append((px, fbox))
             elif abs(ny) > 0.999 and abs(nx) < 1e-3 and abs(nz) < 1e-3:
-                y_planes.append(py)
+                y_planes.append((py, fbox))
             elif abs(nz) > 0.05 and abs(nx) < 1e-3:
                 # 可能是端部平切面或斜切面，收集顶点坐标以精确判定端面倾角与符号
                 v_pts: list[tuple[float, float, float]] = []
@@ -264,9 +328,12 @@ def inspect_square_tube_features_native(model, module) -> dict[str, Any]:
     def to_axial(z_val: float) -> float:
         return z_val if z_sign > 0 else -z_val
 
-    # 从内外侧壁平面坐标提取真实壁厚
-    pos_x = sorted({round(abs(x), 3) for x in x_planes if abs(x) > 0.1})
-    pos_y = sorted({round(abs(y), 3) for y in y_planes if abs(y) > 0.1})
+    # 从内外侧壁平面坐标提取真实壁厚（过滤仅属于长圆槽侧壁的局部短平面）
+    min_wall_span = max(20.0, 0.35 * length_mm)
+    long_x = [px for px, fb in x_planes if abs(px) > 0.1 and (fb[5] - fb[2]) >= min_wall_span]
+    long_y = [py for py, fb in y_planes if abs(py) > 0.1 and (fb[5] - fb[2]) >= min_wall_span]
+    pos_x = sorted({round(abs(x), 3) for x in (long_x or [px for px, _ in x_planes if abs(px) > 0.1])})
+    pos_y = sorted({round(abs(y), 3) for y in (long_y or [py for py, _ in y_planes if abs(py) > 0.1])})
     wall_x = round(pos_x[-1] - pos_x[0], 4) if len(pos_x) >= 2 else None
     wall_y = round(pos_y[-1] - pos_y[0], 4) if len(pos_y) >= 2 else None
     wall_t = wall_x if wall_x is not None else wall_y
@@ -311,12 +378,16 @@ def inspect_square_tube_features_native(model, module) -> dict[str, Any]:
     miter_start_deg = _compute_end_miter_deg(start_ep, is_end=False)
     miter_end_deg = _compute_end_miter_deg(end_ep, is_end=True)
 
-    # 聚合圆孔特征读回（按 face + 轴向位置 + 横向偏移 + 直径分组，统计穿透正负哪几侧管壁）
+    # 聚合圆孔与长圆槽孔特征读回：
+    # - 完整圆柱面：轴向包围盒跨度 ≈ 直径 (>= 0.8 * dia) 且圆柱轴心位于包围盒 Z 中点
+    # - 槽孔半圆柱端面：轴向包围盒跨度 ≈ 半径 (< 0.75 * dia)，按同面/同壁侧/同偏移/同径成对还原为 slot
     grouped_circles: dict[tuple[str, float, float, float], set[str]] = {}
+    semi_buckets: dict[tuple[str, str, float, float], list[tuple[float, float, float]]] = {}
     for ch in cyl_hits:
         ax, ay, az = ch["axis"]
         ox, oy, oz = ch["origin_mm"]
         fbox = ch["box_mm"]
+        dia_mm = float(ch["diameter_mm"])
         if abs(ay) > 0.99:
             face_name = "top"
             axial_pos = round(to_axial(oz), 2)
@@ -329,8 +400,30 @@ def inspect_square_tube_features_native(model, module) -> dict[str, Any]:
             wall_side = "+X" if (fbox[0] + fbox[3]) * 0.5 >= 0.0 else "-X"
         else:
             continue
-        key = (face_name, axial_pos, trans_off, round(ch["diameter_mm"], 2))
-        grouped_circles.setdefault(key, set()).add(wall_side)
+        z_span = abs(fbox[5] - fbox[2])
+        is_semi = z_span < 0.75 * dia_mm
+        if not is_semi:
+            key = (face_name, axial_pos, trans_off, round(dia_mm, 2))
+            grouped_circles.setdefault(key, set()).add(wall_side)
+        else:
+            semi_buckets.setdefault((face_name, wall_side, trans_off, round(dia_mm, 2)), []).append(
+                (axial_pos, fbox[2], fbox[5])
+            )
+
+    grouped_slots: dict[tuple[str, float, float, float, float], set[str]] = {}
+    for (face_name, wall_side, trans_off, dia_mm), items in semi_buckets.items():
+        items.sort(key=lambda it: it[0])
+        idx_s = 0
+        while idx_s + 1 < len(items):
+            ax_a = items[idx_s][0]
+            ax_b = items[idx_s + 1][0]
+            if abs(ax_b - ax_a) <= 0.2:
+                idx_s += 1
+                continue
+            slot_x = round((ax_a + ax_b) * 0.5, 2)
+            slot_len = round(abs(ax_b - ax_a) + dia_mm, 2)
+            grouped_slots.setdefault((face_name, slot_x, trans_off, dia_mm, slot_len), set()).add(wall_side)
+            idx_s += 2
 
     holes_readback: list[dict[str, Any]] = []
     for (face_name, axial_pos, trans_off, dia_mm), sides in sorted(
@@ -348,6 +441,23 @@ def inspect_square_tube_features_native(model, module) -> dict[str, Any]:
                 "through_both_walls": len(sides) >= 2,
             }
         )
+    for (face_name, slot_x, trans_off, dia_mm, slot_len), sides in sorted(
+        grouped_slots.items(), key=lambda item: (item[0][1], item[0][0], item[0][2])
+    ):
+        holes_readback.append(
+            {
+                "shape": "slot",
+                "face": face_name,
+                "x_mm": slot_x,
+                "offset_mm": trans_off,
+                "diameter_mm": dia_mm,
+                "slot_length_mm": slot_len,
+                "pierced_walls": len(sides),
+                "wall_sides": sorted(sides),
+                "through_both_walls": len(sides) >= 2,
+            }
+        )
+    holes_readback.sort(key=lambda item: (float(item["x_mm"]), str(item["face"]), str(item["shape"])))
 
     # 读取草图约束状态与线性阵列特征
     sketch_constraints: dict[str, int] = {}
@@ -436,11 +546,39 @@ def compare_square_tube_readback(expected: SquareTubeSpec, observed: dict[str, A
             )
             if found_i is None:
                 mismatches.append(
-                    f"孔 #{idx} 未匹配到实测特征：期望(face={eh.face}, x={eh.x_mm:g}, off={eh.offset_mm:g}, "
+                    f"圆孔 #{idx} 未匹配到实测特征：期望(face={eh.face}, x={eh.x_mm:g}, off={eh.offset_mm:g}, "
                     f"d={eh.diameter_mm:g}, both={eh.through_both_walls})，当前剩余实测={unmatched}"
                 )
             else:
                 unmatched.pop(found_i)
+
+    exp_slots = [h for h in spec.holes if h.shape == "slot"]
+    obs_slots = [h for h in observed.get("holes", ()) if h.get("shape") == "slot"]
+    if len(exp_slots) != len(obs_slots):
+        mismatches.append(f"长圆槽孔数量不匹配：期望 {len(exp_slots)}，实测 {len(obs_slots)}")
+    else:
+        unmatched_slots = list(obs_slots)
+        for idx, sh in enumerate(exp_slots, start=1):
+            found_i = next(
+                (
+                    i
+                    for i, oh in enumerate(unmatched_slots)
+                    if oh["face"] == sh.face
+                    and bool(oh["through_both_walls"]) is bool(sh.through_both_walls)
+                    and math.isclose(float(oh["x_mm"]), sh.x_mm, abs_tol=0.35)
+                    and math.isclose(float(oh["offset_mm"]), sh.offset_mm, abs_tol=0.25)
+                    and math.isclose(float(oh["diameter_mm"]), sh.diameter_mm, abs_tol=0.2)
+                    and math.isclose(float(oh.get("slot_length_mm") or 0.0), sh.slot_length_mm, abs_tol=0.35)
+                ),
+                None,
+            )
+            if found_i is None:
+                mismatches.append(
+                    f"长圆槽孔 #{idx} 未匹配到实测特征：期望(face={sh.face}, x={sh.x_mm:g}, off={sh.offset_mm:g}, "
+                    f"w={sh.diameter_mm:g}, L={sh.slot_length_mm:g}, both={sh.through_both_walls})，当前剩余实测={unmatched_slots}"
+                )
+            else:
+                unmatched_slots.pop(found_i)
 
     return {
         "matched": len(mismatches) == 0,
@@ -877,6 +1015,142 @@ def create_parametric_square_tube_native(
                 "observed_pattern": pat_obs,
             }
 
+        # 2b. 独立参数化单孔 / 非等距孔 / 长圆槽孔（随 TubeLength / anchor 方程联动）
+        extra_holes_info: list[dict[str, Any]] = []
+        for eh_idx, eh in enumerate(pspec.extra_holes or (), start=1):
+            x_mm_val = _resolve_extra_hole_x_mm(eh, float(pspec.length_mm))
+            plane_key = "xz" if eh.face == "top" else "yz"
+            known_sk = {
+                str(f.Name)
+                for f in sw._features(model, module)
+                if str(sw._com_read(f, "GetTypeName2")) == "ProfileFeature"
+            }
+            model.ClearSelection2(True)
+            sw._as_interface(module, planes[plane_key], "IEntity").Select4(False, None)
+            sk_mgr.InsertSketch(True)
+            active_sk = sw._as_interface(module, sk_mgr.ActiveSketch, "ISketch")
+            center_3d = (
+                (eh.offset_mm, 0.0, z_sign * x_mm_val)
+                if eh.face == "top"
+                else (0.0, eh.offset_mm, z_sign * x_mm_val)
+            )
+            cx, cy = _model_to_sketch_xy(math_util, active_sk, center_3d)
+            origin_2d = _model_to_sketch_xy(math_util, active_sk, (0.0, 0.0, 0.0))
+            unit_z_2d = _model_to_sketch_xy(math_util, active_sk, (0.0, 0.0, z_sign * 100.0))
+            axial_is_x = abs(unit_z_2d[0] - origin_2d[0]) >= abs(unit_z_2d[1] - origin_2d[1])
+            axial_method = "AddHorizontalDimension2" if axial_is_x else "AddVerticalDimension2"
+            trans_method = "AddVerticalDimension2" if axial_is_x else "AddHorizontalDimension2"
+
+            if eh.shape == "circle":
+                prev_db = sk_mgr.AddToDB
+                sk_mgr.AddToDB = True
+                try:
+                    circ_seg = sk_mgr.CreateCircleByRadius(cx, cy, 0.0, (eh.diameter_mm / 2.0) / 1000.0)
+                    if circ_seg is None:
+                        raise sw.SolidWorksGenerationError(f"独立圆孔 #{eh_idx} 草图创建失败")
+                finally:
+                    sk_mgr.AddToDB = prev_db
+                model.ClearSelection2(True)
+                sw._as_interface(module, circ_seg, "ISketchSegment").Select4(False, None)
+                d_disp = model.AddDimension2(cx + 0.015, cy + 0.015, 0.0)
+                if d_disp is None:
+                    raise sw.SolidWorksGenerationError(f"独立圆孔 #{eh_idx} 孔径尺寸创建失败")
+                arc_obj = sw._as_interface(module, circ_seg, "ISketchArc")
+                ctr_pt = sw._as_interface(module, sw._com_read(arc_obj, "GetCenterPoint2"), "ISketchPoint")
+            else:
+                span_half = (float(eh.slot_length_mm) - float(eh.diameter_mm)) / 2.0
+                p2_3d = (
+                    (eh.offset_mm, 0.0, z_sign * (x_mm_val + span_half))
+                    if eh.face == "top"
+                    else (0.0, eh.offset_mm, z_sign * (x_mm_val + span_half))
+                )
+                p2x, p2y = _model_to_sketch_xy(math_util, active_sk, p2_3d)
+                prev_db = sk_mgr.AddToDB
+                sk_mgr.AddToDB = True
+                try:
+                    slot_raw = sk_mgr.CreateSketchSlot(
+                        1, 0, float(eh.diameter_mm) / 1000.0,
+                        cx, cy, 0.0, p2x, p2y, 0.0, 0.0, 0.0, 0.0, 1, True,
+                    )
+                    if slot_raw is None:
+                        raise sw.SolidWorksGenerationError(f"独立长圆槽孔 #{eh_idx} 草图创建失败")
+                finally:
+                    sk_mgr.AddToDB = prev_db
+                slot_obj = sw._as_interface(module, slot_raw, "ISketchSlot")
+                ctr_pt = sw._as_interface(module, sw._com_read(slot_obj, "GetCenterPointHandle"), "ISketchPoint")
+                # 锁定长圆槽孔长边平行于方管轴向
+                for s_raw in sw._com_read(active_sk, "GetSketchSegments") or ():
+                    seg_i = sw._as_interface(module, s_raw, "ISketchSegment")
+                    if int(sw._com_read(seg_i, "GetType")) == 0 and not bool(sw._com_read(seg_i, "ConstructionGeometry")):
+                        model.ClearSelection2(True)
+                        if seg_i.Select4(False, None):
+                            model.SketchAddConstraints("sgHORIZONTAL2D" if axial_is_x else "sgVERTICAL2D")
+                        break
+
+            model.ClearSelection2(True)
+            ctr_pt.Select4(False, None)
+            _origin(model, module, append=True, mark=0)
+            ax_disp = getattr(model, axial_method)(cx * 0.5, cy * 0.5, 0.0)
+            if ax_disp is None:
+                raise sw.SolidWorksGenerationError(f"独立孔 #{eh_idx} 轴向定位尺寸创建失败")
+            ax_dim_obj = sw._as_interface(module, sw._as_interface(module, ax_disp, "IDisplayDimension").GetDimension2(0), "IDimension")
+            _require_driving_dimension(ax_dim_obj)
+            axial_dim = "@".join(str(ax_dim_obj.FullName).split("@")[:2])
+
+            if abs(eh.offset_mm) > 1e-6:
+                model.ClearSelection2(True)
+                ctr_pt.Select4(False, None)
+                _origin(model, module, append=True, mark=0)
+                getattr(model, trans_method)(cx * 0.5 + 0.01, cy * 0.5 + 0.01, 0.0)
+            else:
+                model.ClearSelection2(True)
+                ctr_pt.Select4(False, None)
+                _origin(model, module, append=True, mark=0)
+                rel = "sgVERTICAL2D" if axial_is_x else "sgHORIZONTAL2D"
+                model.SketchAddConstraints(rel)
+
+            if int(sw._com_read(active_sk, "GetConstrainedStatus")) != 3:
+                fully_define_owned_sketch(model, module)
+            if int(sw._com_read(active_sk, "GetConstrainedStatus")) != 3:
+                raise sw.SolidWorksGenerationError(f"独立孔草图 #{eh_idx} 未达到完全定义状态")
+            sk_mgr.InsertSketch(True)
+            eh_sk_feat = sw._latest_profile_sketch(model, module, known_sk)
+            eh_sk_feat.Name = f"独立孔草图_{eh_idx}"
+            axial_dim = f"{axial_dim.split('@')[0]}@{eh_sk_feat.Name}"
+
+            _select_sketch(model, module, eh_sk_feat)
+            if eh.through_both_walls:
+                eh_cut_raw, detail = _feature_cut(
+                    feat_mgr,
+                    sd=False, flip=False, reverse=False,
+                    end1=sw.SW_END_CONDITION_THROUGH_ALL, end2=sw.SW_END_CONDITION_THROUGH_ALL,
+                    d1=0.0, d2=0.0, t0=sw.SW_START_CONDITION_SKETCH_PLANE, offset=0.0, flip_start=False,
+                )
+            else:
+                span_m = ((pspec.outer_height_mm if eh.face == "top" else pspec.outer_width_mm) * 0.65) / 1000.0
+                eh_cut_raw, detail = _feature_cut(
+                    feat_mgr,
+                    sd=True, flip=False, reverse=False,
+                    end1=sw.SW_END_CONDITION_BLIND, end2=0,
+                    d1=span_m, d2=0.0, t0=sw.SW_START_CONDITION_SKETCH_PLANE, offset=0.0, flip_start=False,
+                )
+            if eh_cut_raw is None:
+                raise sw.SolidWorksGenerationError(f"独立孔 #{eh_idx} 切除失败：{detail}")
+            eh_cut_feat = sw._as_interface(module, eh_cut_raw, "IFeature")
+            eh_cut_feat.Name = f"独立孔切除_{eh_idx}"
+            model.EditRebuild3()
+            extra_holes_info.append(
+                {
+                    "index": eh_idx,
+                    "shape": eh.shape,
+                    "x_anchor": eh.x_anchor,
+                    "anchor_offset_mm": float(eh.anchor_offset_mm),
+                    "sketch_name": eh_sk_feat.Name,
+                    "feature_name": eh_cut_feat.Name,
+                    "axial_dim": axial_dim,
+                }
+            )
+
         # 3. 始端与末端参数化斜切（在 YZ 基准面绘制带驱动尺寸的切口草图，随 TubeLength / TubeOuterH 自动联动）
         miter_dims: dict[str, dict[str, Any]] = {}
         for key_prefix, end_name, deg_val, at_end in (
@@ -1081,6 +1355,17 @@ def create_parametric_square_tube_native(
             else:
                 dim_eq_lines.append(f'"{pattern_dim_info["pitch_dim"]}" = "HolePitch"')
 
+        for eh_info in extra_holes_info:
+            anchor = eh_info["x_anchor"]
+            a_val = float(eh_info["anchor_offset_mm"])
+            ax_dim = eh_info["axial_dim"]
+            if anchor == "from_end":
+                dim_eq_lines.append(f'"{ax_dim}" = "TubeLength" - {a_val:.12g}mm')
+            elif anchor == "center_ratio":
+                dim_eq_lines.append(f'"{ax_dim}" = "TubeLength" * {a_val:.12g}')
+            else:
+                dim_eq_lines.append(f'"{ax_dim}" = {a_val:.12g}mm')
+
         # 为斜切草图的 4 个显式驱动尺寸绑定纯长度全局变量与无量纲字面系数（避免 SW 将无单位全局变量当成 mm 导致 mm*mm 量纲错误）
         if miter_dims:
             first_margin = next(iter(miter_dims.values()))["margin_mm"]
@@ -1159,6 +1444,7 @@ def create_parametric_square_tube_native(
             "section_dimensions": sec_dims,
             "length_dimension": length_dim,
             "pattern_info": pattern_dim_info,
+            "extra_holes_info": extra_holes_info,
             "miter_info": miter_dims,
             "configuration": active_cfg,
             "initial_equations": live_readback["equations"],
@@ -1220,6 +1506,7 @@ def modify_square_tube_part_native(
 
     raw_base = binding["baseline_spec"]
     hp_raw = raw_base.get("hole_pattern")
+    eh_raw = raw_base.get("extra_holes") or ()
     base_pspec = ParametricSquareTubeSpec(
         outer_width_mm=raw_base["outer_width_mm"],
         outer_height_mm=raw_base["outer_height_mm"],
@@ -1230,6 +1517,7 @@ def modify_square_tube_part_native(
         hole_pattern=SquareTubeHolePatternSpec(**hp_raw) if isinstance(hp_raw, dict) else None,
         label=raw_base.get("label", "参数化方管01"),
         configuration_name=raw_base.get("configuration_name"),
+        extra_holes=tuple(SquareTubeExtraHoleSpec(**row) for row in eh_raw),
     )
     target_pspec = compute_resized_parametric_tube_spec(
         base_pspec,
@@ -1417,3 +1705,60 @@ def modify_square_tube_part_native(
         "reopened": reopened_check,
         "production_approved": False,
     }
+
+
+def write_tube_fabrication_note(
+    output_path: str | Path,
+    pspec: ParametricSquareTubeSpec,
+    expanded: SquareTubeSpec,
+    reopen_readback: dict[str, Any],
+    *,
+    quantity: int = 1,
+    model_sha256: str = "",
+    source_info: dict[str, Any] | None = None,
+) -> Path:
+    """写出车间可读的《方管下料与工艺说明.txt》，包含切角方向、孔槽坐标与重开核验状态。"""
+    target = Path(output_path).expanduser().resolve()
+    dz_start = expanded.outer_height_mm * math.tan(math.radians(abs(expanded.miter_start_deg)))
+    dz_end = expanded.outer_height_mm * math.tan(math.radians(abs(expanded.miter_end_deg)))
+    obs = reopen_readback.get("observed") or {}
+    cmp_res = reopen_readback.get("comparison") or {}
+    lines = [
+        "方管下料与切角工艺说明（未经车间首件/工程签认，不自动放行生产）",
+        f"名称/代号：{expanded.label}",
+        f"配置名称：{reopen_readback.get('configuration') or pspec.configuration_name or '默认'}",
+        f"模型SHA256：{model_sha256 or '见同目录 tube-model.json'}",
+        f"截面规格：{expanded.outer_width_mm:g} × {expanded.outer_height_mm:g} × {expanded.wall_thickness_mm:g} mm",
+        f"下料总长：{expanded.length_mm:g} mm",
+        f"计划支数：{int(quantity)} 支",
+        f"始端斜切：{expanded.miter_start_deg:g}°（切口轴向投影 {dz_start:.2f} mm）",
+        f"末端斜切：{expanded.miter_end_deg:g}°（切口轴向投影 {dz_end:.2f} mm）",
+        f"理论体积：{cmp_res.get('expected_volume_mm3', expected_tube_volume_mm3(expanded)):.2f} mm³",
+        f"实测体积：{cmp_res.get('observed_volume_mm3', obs.get('volume_mm3', 0.0)):.2f} mm³",
+    ]
+    if source_info:
+        lines.append(f"改型/识别来源：{source_info}")
+    if pspec.hole_pattern is not None:
+        hp = pspec.hole_pattern
+        policy_cn = "保持两端孔心边距" if hp.policy == "preserve_end_margins" else "固定孔距"
+        lines.append(
+            f"原生线性孔阵列：{hp.count} 孔，Φ{hp.diameter_mm:g} mm，孔距 {hp.pitch_mm:g} mm，策略={policy_cn}，孔面={hp.face}，双壁贯穿={'是' if hp.through_both_walls else '否'}"
+        )
+    if pspec.extra_holes:
+        lines.append(f"独立特征孔数量：{len(pspec.extra_holes)} 处")
+    lines.append(f"全部孔槽明细（共 {len(expanded.holes)} 处）：")
+    for idx, hole in enumerate(expanded.holes, start=1):
+        wall_txt = "双壁贯穿" if hole.through_both_walls else "单壁"
+        if hole.shape == "slot":
+            lines.append(
+                f"  #{idx} 长圆槽孔 | 面={hole.face} ({wall_txt}) | 槽中心距始端 x={hole.x_mm:g} mm | 横偏={hole.offset_mm:g} mm | 槽宽={hole.diameter_mm:g} mm × 槽总长={hole.slot_length_mm:g} mm"
+            )
+        else:
+            lines.append(
+                f"  #{idx} 圆孔 | 面={hole.face} ({wall_txt}) | 圆心距始端 x={hole.x_mm:g} mm | 横偏={hole.offset_mm:g} mm | 孔径=Φ{hole.diameter_mm:g} mm"
+            )
+    constraints = obs.get("sketch_constraints") or {}
+    lines.append(f"草图完全定义核验：{'全部完全定义(3)' if constraints and all(v == 3 for v in constraints.values()) else str(constraints)}")
+    lines.append("说明：材料牌号、正式图号及车间首件尺寸实测请单独签认；production_approved = false。")
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return target

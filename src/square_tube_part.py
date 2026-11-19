@@ -57,7 +57,7 @@ def _positive_number(value: Any, name: str) -> float:
 
 @dataclass(frozen=True)
 class SquareTubeHole:
-    shape: str  # "circle" | "rect"
+    shape: str  # "circle" | "rect" | "slot"
     x_mm: float
     offset_mm: float = 0.0
     diameter_mm: float = 0.0
@@ -65,10 +65,14 @@ class SquareTubeHole:
     height_mm: float = 0.0
     face: str = "top"  # "top" (normal +Y, span=outer_width) | "side" (normal +X, span=outer_height)
     through_both_walls: bool = True
+    slot_length_mm: float = 0.0
 
     def area_mm2(self) -> float:
         if self.shape == "circle":
             return math.pi * (self.diameter_mm / 2.0) ** 2
+        if self.shape == "slot":
+            r = self.diameter_mm / 2.0
+            return math.pi * (r ** 2) + self.diameter_mm * (self.slot_length_mm - self.diameter_mm)
         if self.shape == "rect":
             return self.width_mm * self.height_mm
         raise ValueError(f"不支持的方管孔型：{self.shape}")
@@ -151,6 +155,22 @@ def validate_square_tube_spec(spec: SquareTubeSpec) -> SquareTubeSpec:
                 face=hole.face,
                 through_both_walls=bool(hole.through_both_walls),
             )
+        elif hole.shape == "slot":
+            dia = _positive_number(hole.diameter_mm, f"hole[{idx}].diameter_mm")
+            slen = _positive_number(hole.slot_length_mm, f"hole[{idx}].slot_length_mm")
+            if slen <= dia + 0.1:
+                raise ValueError(f"槽孔 #{idx} 总长 ({slen:g} mm) 必须大于槽宽 ({dia:g} mm)")
+            half_axial = slen / 2.0
+            half_trans = dia / 2.0
+            norm_hole = SquareTubeHole(
+                shape="slot",
+                x_mm=x_pos,
+                offset_mm=offset,
+                diameter_mm=dia,
+                slot_length_mm=slen,
+                face=hole.face,
+                through_both_walls=bool(hole.through_both_walls),
+            )
         elif hole.shape == "rect":
             hw = _positive_number(hole.width_mm, f"hole[{idx}].width_mm")
             hh = _positive_number(hole.height_mm, f"hole[{idx}].height_mm")
@@ -166,7 +186,7 @@ def validate_square_tube_spec(spec: SquareTubeSpec) -> SquareTubeSpec:
                 through_both_walls=bool(hole.through_both_walls),
             )
         else:
-            raise ValueError(f"孔 #{idx} 形状 {hole.shape!r} 不支持，仅支持 circle/rect")
+            raise ValueError(f"孔 #{idx} 形状 {hole.shape!r} 不支持，仅支持 circle/slot/rect")
 
         if abs(offset) + half_trans >= inner_half_span - 0.1:
             raise ValueError(
@@ -186,10 +206,26 @@ def validate_square_tube_spec(spec: SquareTubeSpec) -> SquareTubeSpec:
             if first.face != second.face and not (first.through_both_walls or second.through_both_walls):
                 continue
             if first.face == second.face:
-                r1_x = first.diameter_mm / 2.0 if first.shape == "circle" else first.width_mm / 2.0
-                r2_x = second.diameter_mm / 2.0 if second.shape == "circle" else second.width_mm / 2.0
-                r1_y = first.diameter_mm / 2.0 if first.shape == "circle" else first.height_mm / 2.0
-                r2_y = second.diameter_mm / 2.0 if second.shape == "circle" else second.height_mm / 2.0
+                r1_x = (
+                    first.diameter_mm / 2.0
+                    if first.shape == "circle"
+                    else (first.slot_length_mm / 2.0 if first.shape == "slot" else first.width_mm / 2.0)
+                )
+                r2_x = (
+                    second.diameter_mm / 2.0
+                    if second.shape == "circle"
+                    else (second.slot_length_mm / 2.0 if second.shape == "slot" else second.width_mm / 2.0)
+                )
+                r1_y = (
+                    first.diameter_mm / 2.0
+                    if first.shape in {"circle", "slot"}
+                    else first.height_mm / 2.0
+                )
+                r2_y = (
+                    second.diameter_mm / 2.0
+                    if second.shape in {"circle", "slot"}
+                    else second.height_mm / 2.0
+                )
                 if abs(first.x_mm - second.x_mm) < (r1_x + r2_x + 0.5) and abs(first.offset_mm - second.offset_mm) < (r1_y + r2_y + 0.5):
                     raise ValueError(f"方管孔 #{i + 1} 与 #{j + 1} 重叠或间距小于 0.5 mm")
 
@@ -236,6 +272,7 @@ def spec_from_dict(payload: dict[str, Any]) -> SquareTubeSpec:
             height_mm=item.get("height_mm", 0.0),
             face=str(item.get("face", "top")),
             through_both_walls=bool(item.get("through_both_walls", True)),
+            slot_length_mm=item.get("slot_length_mm", 0.0),
         )
         for item in payload.get("holes", ())
     )
@@ -1093,6 +1130,22 @@ def generate_square_tube_part(
                     cx, cy = _model_to_sketch_xy(math_util, active_sketch, center_3d)
                     if sketch_manager.CreateCircleByRadius(cx, cy, 0.0, (h_spec.diameter_mm / 2.0) / 1000.0) is None:
                         raise sw.SolidWorksGenerationError(f"{hole_name} 圆孔草图创建失败。")
+                elif h_spec.shape == "slot":
+                    span_half = (h_spec.slot_length_mm - h_spec.diameter_mm) / 2.0
+                    p1_3d = (
+                        (h_spec.offset_mm, 0.0, z_at(h_spec.x_mm - span_half))
+                        if h_spec.face == "top"
+                        else (0.0, h_spec.offset_mm, z_at(h_spec.x_mm - span_half))
+                    )
+                    p2_3d = (
+                        (h_spec.offset_mm, 0.0, z_at(h_spec.x_mm + span_half))
+                        if h_spec.face == "top"
+                        else (0.0, h_spec.offset_mm, z_at(h_spec.x_mm + span_half))
+                    )
+                    x1, y1 = _model_to_sketch_xy(math_util, active_sketch, p1_3d)
+                    x2, y2 = _model_to_sketch_xy(math_util, active_sketch, p2_3d)
+                    if sketch_manager.CreateSketchSlot(0, 0, h_spec.diameter_mm / 1000.0, x1, y1, 0.0, x2, y2, 0.0, 0.0, 0.0, 0.0, 1, False) is None:
+                        raise sw.SolidWorksGenerationError(f"{hole_name} 长圆槽草图创建失败。")
                 else:
                     hx = h_spec.width_mm / 2.0
                     ht = h_spec.height_mm / 2.0

@@ -198,17 +198,28 @@ class TubeWorkflowTests(unittest.TestCase):
         self.assertFalse(window.confirmed.get())
         self.assertIn('sample.dxf',window.receipt.get())
 
-        # 2) Irregular/single/slot holes or summary-only hole_count are explicitly refused
+        # 2) Single, uneven-pitch, and slot holes convert to extra_holes; summary-only hole_count stays refused
         single_hole=SquareTubeSpec(50.0,50.0,3.0,600.0,holes=(cad_spec.holes[0],))
-        with self.assertRaisesRegex(ValueError,'单孔'):
-            cad_tube_to_parametric_spec(single_hole)
+        conv_single=cad_tube_to_parametric_spec(single_hole)
+        self.assertIsNone(conv_single['hole_pattern'])
+        self.assertEqual(len(conv_single['extra_holes']),1)
+        self.assertEqual(conv_single['extra_holes'][0]['x_anchor'],'from_start')
         uneven=SquareTubeSpec(50.0,50.0,3.0,600.0,holes=(
             cad_spec.holes[0],
             SquareTubeHole(shape='circle',x_mm=260.0,offset_mm=0.0,diameter_mm=12.0,face='top',through_both_walls=True),
             cad_spec.holes[2],
         ))
-        with self.assertRaisesRegex(ValueError,'孔距不均匀'):
-            cad_tube_to_parametric_spec(uneven)
+        conv_uneven=cad_tube_to_parametric_spec(uneven)
+        self.assertIsNone(conv_uneven['hole_pattern'])
+        self.assertEqual(len(conv_uneven['extra_holes']),3)
+        self.assertEqual(conv_uneven['extra_holes'][2]['x_anchor'],'from_end')
+        self.assertEqual(conv_uneven['extra_holes'][2]['anchor_offset_mm'],100.0)
+        slot_hole=SquareTubeSpec(50.0,50.0,3.0,600.0,holes=(
+            SquareTubeHole(shape='slot',x_mm=300.0,offset_mm=0.0,diameter_mm=12.0,slot_length_mm=30.0,face='top',through_both_walls=True),
+        ))
+        conv_slot=cad_tube_to_parametric_spec(slot_hole)
+        self.assertEqual(conv_slot['extra_holes'][0]['shape'],'slot')
+        self.assertEqual(conv_slot['extra_holes'][0]['slot_length_mm'],30.0)
         with self.assertRaisesRegex(ValueError,'缺少孔位明细'):
             cad_tube_to_parametric_spec({'outer_width_mm':50,'outer_height_mm':50,'wall_thickness_mm':3,'length_mm':600,'hole_count':3})
 

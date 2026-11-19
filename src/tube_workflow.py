@@ -9,8 +9,9 @@ import hashlib
 import json
 from pathlib import Path
 
-from square_tube_parametric import (ParametricSquareTubeSpec, SquareTubeHolePatternSpec,
-    compute_resized_parametric_tube_spec, expand_parametric_tube_spec)
+from square_tube_parametric import (ParametricSquareTubeSpec, SquareTubeExtraHoleSpec,
+    SquareTubeHolePatternSpec, compute_resized_parametric_tube_spec,
+    expand_parametric_tube_spec, write_tube_fabrication_note)
 
 ROOT = Path(__file__).resolve().parents[1]
 CHANGE_KEYS = {'outer_width_mm','outer_height_mm','wall_thickness_mm','length_mm',
@@ -35,18 +36,36 @@ def code_hash():
 
 def parse_spec(raw):
     if not isinstance(raw,dict):raise ValueError('方管规格必须是对象')
-    value=deepcopy(raw);hp=value.pop('hole_pattern',None)
+    value=deepcopy(raw);hp=value.pop('hole_pattern',None);ehs=value.pop('extra_holes',None)
     if hp is not None:
         if not isinstance(hp,dict) or type(hp.get('through_both_walls',True)) is not bool:
             raise ValueError('孔阵列必须明确孔面和贯穿壁数')
-        hp=SquareTubeHolePatternSpec(**hp)
+        try:hp=SquareTubeHolePatternSpec(**hp)
+        except TypeError as exc:raise ValueError('方管孔阵列字段不完整或包含未知字段') from exc
         if type(hp.count) is not int or not 2<=hp.count<=256:raise ValueError('孔阵列数量须为 2–256 的整数')
-    try:spec=ParametricSquareTubeSpec(**value,hole_pattern=hp)
+    extra_holes=()
+    if ehs is not None:
+        if not isinstance(ehs,(list,tuple)) or len(ehs)>32:
+            raise ValueError('方管独立特征孔必须是列表且最多 32 个')
+        parsed_extra=[]
+        for row in ehs:
+            if not isinstance(row,dict) or type(row.get('through_both_walls',True)) is not bool:
+                raise ValueError('独立特征孔必须明确特征字段和贯穿壁数')
+            try:parsed_extra.append(SquareTubeExtraHoleSpec(**row))
+            except TypeError as exc:raise ValueError('方管独立特征孔字段不完整或包含未知字段') from exc
+        extra_holes=tuple(parsed_extra)
+    try:spec=ParametricSquareTubeSpec(**value,hole_pattern=hp,extra_holes=extra_holes)
     except TypeError as exc:raise ValueError('方管规格字段不完整或包含未知字段') from exc
     expand_parametric_tube_spec(spec)
     if spec.configuration_name is not None and (not isinstance(spec.configuration_name,str) or not spec.configuration_name.strip()):
         raise ValueError('配置名称不能为空')
     return spec
+
+
+def _spec_dict(spec):
+    data=asdict(spec)
+    data['extra_holes']=list(data.get('extra_holes') or ())
+    return data
 
 
 def read_model_receipt(path):
@@ -71,11 +90,15 @@ def read_model_receipt(path):
     return data,model
 
 
-def prepare_request(*,spec=None,receipt_path=None,changes=None):
+def prepare_request(*,spec=None,receipt_path=None,changes=None,quantity=None,source_info=None):
+    if quantity is not None and (type(quantity) is not int or not 1<=quantity<=9999):
+        raise ValueError('方管计划支数须为 1–9999 的整数')
+    if source_info is not None and not isinstance(source_info,dict):
+        raise ValueError('方管来源摘要必须是对象')
     if receipt_path is None:
         if changes is not None:raise ValueError('新建方管请填写完整规格')
         target=parse_spec(spec)
-        data={'action':'create','spec':asdict(target)}
+        data={'action':'create','spec':_spec_dict(target)}
     else:
         if spec is not None:raise ValueError('改型只能使用绑定基线与变更参数')
         path=Path(receipt_path).expanduser().resolve(strict=True)
@@ -85,13 +108,17 @@ def prepare_request(*,spec=None,receipt_path=None,changes=None):
         if any(value is None for value in changes.values()):raise ValueError('变更参数不能是空值')
         base=parse_spec(receipt['binding']['baseline_spec'])
         target=compute_resized_parametric_tube_spec(base,**changes)
-        parse_spec(asdict(target))
+        parse_spec(_spec_dict(target))
         for b,t in ((base.miter_start_deg,target.miter_start_deg),(base.miter_end_deg,target.miter_end_deg)):
             if (abs(b)<1e-6)!=(abs(t)<1e-6) or b*t<0:
                 raise ValueError('当前改型保留端部特征，不能新增/删除斜切或翻转朝向')
         data={'action':'modify','receipt_path':str(path),'receipt_sha256':file_hash(path),
               'source':str(model),'source_sha256':receipt['model_sha256'],
-              'changes':deepcopy(changes),'baseline_spec':asdict(base),'spec':asdict(target)}
+              'changes':deepcopy(changes),'baseline_spec':_spec_dict(base),'spec':_spec_dict(target)}
+    if quantity is not None:
+        data['quantity']=quantity
+    if source_info is not None:
+        data['source_info']=deepcopy(source_info)
     data.update(schema_version=1,code_sha256=code_hash(),production_approved=False)
     data['request_sha256']=digest(data)
     return data
@@ -99,8 +126,9 @@ def prepare_request(*,spec=None,receipt_path=None,changes=None):
 
 def validate_request(request):
     if not isinstance(request,dict):raise ValueError('缺少方管参数预览')
-    if request.get('action')=='create':expected=prepare_request(spec=request.get('spec'))
-    elif request.get('action')=='modify':expected=prepare_request(receipt_path=request.get('receipt_path'),changes=request.get('changes'))
+    extra_kw={'quantity':request.get('quantity'),'source_info':request.get('source_info')}
+    if request.get('action')=='create':expected=prepare_request(spec=request.get('spec'),**extra_kw)
+    elif request.get('action')=='modify':expected=prepare_request(receipt_path=request.get('receipt_path'),changes=request.get('changes'),**extra_kw)
     else:raise ValueError('不支持的方管任务')
     if request!=expected:raise ValueError('方管模型、绑定、参数或代码已变化，请重新预览并确认')
     return expected
@@ -133,10 +161,20 @@ def execute_request(request,output):
         raise RuntimeError('方管缺少保存重开几何核验证据')
     constraints=reopened['observed']['sketch_constraints']
     if not constraints or any(v!=3 for v in constraints.values()):raise RuntimeError('方管草图未完全定义')
-    binding.update(baseline_spec=asdict(spec),model_sha256=file_hash(model),
+    model_sha=file_hash(model)
+    binding.update(baseline_spec=_spec_dict(spec),model_sha256=model_sha,
                    initial_equations=reopened['observed']['equations'])
+    note_path=folder/'方管下料与工艺说明.txt'
+    write_tube_fabrication_note(
+        note_path,spec,expand_parametric_tube_spec(spec),reopened,
+        quantity=request.get('quantity',1),model_sha256=model_sha,
+        source_info=request.get('source_info') or (
+            {'action':request['action'],'source':request.get('source')} if request['action']=='modify' else None
+        ),
+    )
     result={'schema_version':1,'kind':'parametric_tube_model','status':'reopen_geometry_verified',
-        'model_file':model.name,'model_sha256':file_hash(model),'binding':binding,'request':request,
+        'model_file':model.name,'model_sha256':model_sha,'spec_note_file':note_path.name,
+        'spec_note_sha256':file_hash(note_path),'binding':binding,'request':request,
         'reopened':reopened,'feature_tree_preserved':native.get('in_place_feature_tree_preserved'),
         'source_unchanged':native.get('source_unchanged'),'production_approved':False}
     with (folder/'tube-model.json').open('x',encoding='utf-8') as stream:
@@ -159,4 +197,11 @@ def validate_job_result(request,folder):
         raise ValueError('方管改型缺少保护证据')
     if request['action']=='modify' and file_hash(request['source'])!=request['source_sha256']:
         raise ValueError('方管源模型已变化')
+    if 'spec_note_file' in receipt or 'spec_note_sha256' in receipt:
+        note_name=receipt.get('spec_note_file')
+        if not isinstance(note_name,str) or Path(note_name).name!=note_name:
+            raise ValueError('方管下料说明路径非法')
+        note_path=(Path(folder)/note_name).resolve(strict=True)
+        if note_path.parent!=Path(folder).resolve() or file_hash(note_path)!=receipt.get('spec_note_sha256'):
+            raise ValueError('方管下料与工艺说明缺失或已被篡改')
     return {'path':str(model),'sha256':receipt['model_sha256']}

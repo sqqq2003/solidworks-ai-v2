@@ -223,7 +223,8 @@ def discover_result_entries(row, report_path=None):
             if cand.is_file() and '参考' not in cand.name and 'source' not in cand.name.casefold():
                 entries['flat_dxf'] = str(cand.resolve())
                 break
-        for cand in list(folder.rglob('*尺寸与工艺说明*.txt')) + list(folder.rglob('*.txt')):
+        for cand in (list(folder.glob('方管下料与工艺说明.txt')) + list(folder.glob('改型尺寸与接口核对说明.txt'))
+                     + list(folder.rglob('*尺寸与工艺说明*.txt')) + list(folder.rglob('*.txt'))):
             if cand.is_file():
                 entries['spec_note'] = str(cand.resolve())
                 break
@@ -231,7 +232,7 @@ def discover_result_entries(row, report_path=None):
             if cand.is_file():
                 entries['pdf_or_bom'] = str(cand.resolve())
                 break
-        for cand in (folder / 'delivery-manifest.json', folder / 'manifest.json', folder / 'part-delivery-manifest.json', folder / 'batch_drawing_manifest.json', folder / 'tube-model.json'):
+        for cand in (folder / 'delivery-manifest.json', folder / 'manifest.json', folder / 'part-delivery-manifest.json', folder / 'batch_drawing_manifest.json', folder / 'tube-model.json', folder / 'roller-turned-model.json'):
             if cand.is_file():
                 entries['inspection_record'] = str(cand.resolve())
                 break
@@ -259,6 +260,8 @@ def explain_task_result(row):
         return title+'\n已核对保存重开、原生方程和实际孔位。\n结果目录：'+str(row.get('output_dir',''))+'\n目录含模型、下料DXF及尺寸说明；仍需工程验收。'
     if row.get('kind')=='tube_parametric' and status=='reopen_geometry_verified':
         return title+'\n已核对保存重开、方管截面、斜切、孔阵列与草图约束。\n结果目录：'+str(row.get('output_dir',''))+'\n下次改型请选择目录内 tube-model.json；材料、公差与制造验收仍待核对。'
+    if row.get('kind')=='roller_turned_parametric' and status=='reopen_geometry_verified':
+        return title+'\n已核对保存重开包络、配置及锁死配合接口。\n结果目录：'+str(row.get('output_dir',''))+'\n目录含模型副本、roller-turned-model.json 及改型尺寸与接口核对说明；仍需工程验收。'
     if status=='reopen_sheet_parameters_verified':
         bundle=('\n下料资料目录：'+str(row.get('output_dir',''))+'\n已导出下料DXF、适用的折弯参考和工艺说明。'+_describe_hole_check(row.get('hole_check_status','not_recorded'),row.get('hole_check_reason'))) if row.get('sheet_delivery_verified') is True else ''
         return title+'\n已核对保存重开、板厚及适用的折弯半径、角度、位置和扣除参数。\n输出文件：'+str((row.get('artifact') or {}).get('path',''))+bundle+'\n完整尺寸链、孔槽及机械验收仍待核对，未批准生产。'
@@ -1185,6 +1188,7 @@ class Workbench:
                         overview_source=source;break
                 next_task=None
                 tube_handoff=None
+                rt_handoff=None
                 if analysis_only and len(rows)==1 and self.running_jobs:
                     job=self.running_jobs[0];source=job.get('source','');kind=job.get('kind')
                     if source and kind in {'sheet','roller','turned','tube'}:
@@ -1192,16 +1196,26 @@ class Workbench:
                         if Path(source).suffix.casefold()=='.dxf':overview_source=source
                         if kind=='tube':
                             tube_handoff={'source':source,'variant':job.get('variant',0)}
+                        elif kind in {'roller','turned'} and Path(source).suffix.casefold()=='.dxf':
+                            rt_handoff={'source':source,'part_kind':kind,'variant':job.get('variant',0)}
                 elif len(rows)==1 and rows[0].get('kind')=='tube' and rows[0].get('status')=='planned':
                     plan_ev=next((ev for ev in rows[0].get('events',[]) if isinstance(ev,dict) and ev.get('event')=='plan'),None)
                     src=(self.running_jobs[0].get('source','') if self.running_jobs else '')
                     if plan_ev and isinstance(plan_ev.get('plan'),dict):
                         tube_handoff={'source':src,'plan_spec':plan_ev['plan']}
+                frame_review=None
+                if len(rows)==1 and rows[0].get('hole_check_status')=='frame_review_required':
+                    src=(self.running_jobs[0].get('source','') if self.running_jobs else '')
+                    prof=(self.running_jobs[0].get('profile',1) if self.running_jobs else 1)
+                    entries_tmp=discover_result_entries(rows[0],report_path=path)
+                    flat_dxf=(entries_tmp or {}).get('flat_dxf')
+                    if flat_dxf:
+                        frame_review={'source':src,'cutting':flat_dxf,'profile':prof}
                 self.running_jobs=[]
-                output_dir=rows[0].get('output_dir') if len(rows)==1 and ((rows[0].get('kind') in {'plate_variant','tube_parametric'} and rows[0].get('cad_verified') is True) or rows[0].get('sheet_delivery_verified') is True or rows[0].get('part_delivery_verified') is True or rows[0].get('batch_delivery_verified') is True) else None
+                output_dir=rows[0].get('output_dir') if len(rows)==1 and ((rows[0].get('kind') in {'plate_variant','tube_parametric','roller_turned_parametric'} and rows[0].get('cad_verified') is True) or rows[0].get('sheet_delivery_verified') is True or rows[0].get('part_delivery_verified') is True or rows[0].get('batch_delivery_verified') is True) else None
                 model_path=(rows[0].get('artifact') or {}).get('path') if len(rows)==1 else None
                 result_entries=discover_result_entries(rows[0],report_path=path) if len(rows)==1 else None
-                self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir,model_path=model_path,result_entries=result_entries,tube_handoff=tube_handoff)
+                self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir,model_path=model_path,result_entries=result_entries,tube_handoff=tube_handoff,rt_handoff=rt_handoff,frame_review=frame_review)
                 if path:self.report_text+='报告位置：'+path+'\n'
                 self._update_log();self._sync_buttons()
         except queue.Empty:pass
@@ -1280,7 +1294,7 @@ class Workbench:
         self.quick_task(kind);self.values['source'].set(source);self.action.set('生成计划')
         self.status.set('请填写本次建模参数 · 尚未生成模型')
 
-    def add_message(self,title,body,*,request=None,overview_source=None,next_task=None,output_dir=None,model_path=None,result_entries=None,tube_handoff=None):
+    def add_message(self,title,body,*,request=None,overview_source=None,next_task=None,output_dir=None,model_path=None,result_entries=None,tube_handoff=None,rt_handoff=None,frame_review=None):
         self.welcome.pack_forget()
         mine=title=='你'
         background=ACCENT_SOFT if mine else SURFACE
@@ -1321,6 +1335,10 @@ class Workbench:
         if next_task:self.button(card,'填写建模参数',lambda:self.prepare_model_settings(*next_task),primary=True).pack(anchor='w',pady=(8,0))
         if isinstance(tube_handoff,dict):
             self.button(card,'转入方管参数化',lambda h=dict(tube_handoff):self.handoff_tube_to_parametric(**h)).pack(anchor='w',pady=(8,0))
+        if isinstance(rt_handoff,dict):
+            self.button(card,'转入滚筒/车件定长改型',lambda h=dict(rt_handoff):self.handoff_roller_turned_to_parametric(**h)).pack(anchor='w',pady=(8,0))
+        if isinstance(frame_review,dict):
+            self.button(card,'核对对称件孔位方向',lambda f=dict(frame_review):self.open_sheet_frame_review(**f)).pack(anchor='w',pady=(8,0))
         self.root.update_idletasks();self.feed_canvas.yview_moveto(1)
         if body=='正在思考，请稍候…':
             self._ai_pending_label=body_label
@@ -1781,7 +1799,30 @@ class Workbench:
 
     def open_parametric_modeling(self):
         from parametric_modeling_ui import open_parametric_modeling
-        return open_parametric_modeling(self.root,self.add_message,on_plate_variant=self.open_plate_variant,on_tube_variant=self.open_tube_variant)
+        return open_parametric_modeling(
+            self.root,
+            self.add_message,
+            on_plate_variant=self.open_plate_variant,
+            on_tube_variant=self.open_tube_variant,
+            on_roller_turned_variant=self.open_roller_turned_variant,
+            on_assembly_binder=self.open_assembly_mapping_binder,
+        )
+
+    def open_assembly_mapping_binder(self):
+        from ui.assembly_mapping_binder import AssemblyMappingBinderWindow
+        previous=getattr(self,'assembly_binder_window',None)
+        if previous is not None and not previous.closed:
+            previous.window.deiconify();previous.window.lift()
+            return previous
+        self.assembly_binder_window=AssemblyMappingBinderWindow(self.root,sw_exe=self.values['sw_exe'].get())
+        return self.assembly_binder_window
+
+    def open_sheet_frame_review(self,source='',cutting='',profile=1):
+        from ui.sheet_direction_review import SheetFrameReviewWindow
+        win=SheetFrameReviewWindow(self.root,source=str(source or ''),profile=str(profile or 1))
+        if cutting:
+            win.cutting.set(str(cutting))
+        return win
 
     def open_tube_variant(self,cad_spec=None,source_label=''):
         from ui.tube_variant import TubeVariantWindow
@@ -1824,6 +1865,42 @@ class Workbench:
         self.empty.place_forget();self.queue_count.set(f"{len(self.state['jobs'])} 项待运行")
         self.journal.record('job_queued',job=job);self._sync_buttons()
         self.add_message('方管任务已加入队列','在任务队列开始运行；模型和绑定记录保存在：'+job['output'])
+        return True
+
+    def open_roller_turned_variant(self,source='',part_kind='roller',variant=0):
+        from ui.roller_turned_variant import RollerTurnedVariantWindow
+        previous=getattr(self,'roller_turned_window',None)
+        if previous is not None and not previous.closed:
+            previous.window.deiconify();previous.window.lift()
+            if source:
+                previous.load_cad_source(source,part_kind=part_kind,variant_index=variant)
+            return previous
+        self.roller_turned_window=RollerTurnedVariantWindow(self.root,self._queue_roller_turned_variant,sw_exe=self.values['sw_exe'].get())
+        if source:
+            self.roller_turned_window.load_cad_source(source,part_kind=part_kind,variant_index=variant)
+        return self.roller_turned_window
+
+    def handoff_roller_turned_to_parametric(self,source='',part_kind='roller',variant=0):
+        from tkinter import messagebox
+        try:
+            return self.open_roller_turned_variant(source=source,part_kind=part_kind,variant=variant)
+        except Exception as exc:
+            messagebox.showerror('无法转入滚筒/车件改型',str(exc),parent=self.root)
+            return None
+
+    def _queue_roller_turned_variant(self,job):
+        if self.state['busy']:
+            self.status.set('当前任务仍在运行，请结束后再加入改型任务。');return False
+        from project_workbench import build_command
+        build_command(job)
+        if not self.state['jobs']:
+            for item in self.table.get_children():self.table.delete(item)
+            self.row_ids=[]
+        self.state['jobs'].append(job)
+        self.row_ids.append(self.table.insert('','end',values=('滚筒/车件改长',job.get('name','改型'),'待运行')))
+        self.empty.place_forget();self.queue_count.set(f"{len(self.state['jobs'])} 项待运行")
+        self.journal.record('job_queued',job=job);self._sync_buttons()
+        self.add_message('滚筒/车件改型任务已加入队列','在任务队列开始运行；模型、接口核对说明与回执保存在：'+job['output'])
         return True
 
     def open_line_role_review(self,source=None,profile=None):

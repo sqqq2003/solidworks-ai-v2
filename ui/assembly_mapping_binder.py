@@ -1,0 +1,310 @@
+# -*- coding: utf-8 -*-
+"""A01 / QL-5050PX 客户真实装配尺寸与方程只读扫描及参数映射绑定界面。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+
+class AssemblyMappingBinderWindow:
+    def __init__(self, parent, *, sw_exe=""):
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.tk = tk
+        self.ttk = ttk
+        self.closed = False
+        self.snapshot = None
+        self.pending_params = []
+        self.bindings = {}
+
+        self.window = tk.Toplevel(parent)
+        self.window.title("整机尺寸映射绑定（A01 / QL-5050PX · 只读扫描主装配体）")
+        self.window.geometry("1100x760")
+        self.window.minsize(920, 620)
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.window.bind(
+            "<Destroy>",
+            lambda event: setattr(self, "closed", True) if event.widget is self.window else None,
+            add="+",
+        )
+
+        body = ttk.Frame(self.window, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="客户真实装配主模型映射绑定", font=("Microsoft YaHei UI", 16)).pack(anchor="w")
+        ttk.Label(
+            body,
+            text="以 Silent + ReadOnly 模式打开客户 .SLDASM 主模型读取尺寸/方程（绝不写回原模型），绑定后导出防篡改 customer-mapping-receipt.json。",
+            wraplength=1040,
+        ).pack(anchor="w", pady=(3, 8))
+
+        cfg_bar = ttk.Frame(body)
+        cfg_bar.pack(fill="x", pady=4)
+        self.machine = tk.StringVar(value="A01")
+        ttk.Label(cfg_bar, text="机型").pack(side="left")
+        ttk.Combobox(cfg_bar, textvariable=self.machine, values=["A01", "QL-5050PX"], state="readonly", width=12).pack(side="left", padx=(6, 12))
+        ttk.Button(cfg_bar, text="刷新待映射参数", command=self.load_pending).pack(side="left", padx=(0, 12))
+        ttk.Label(cfg_bar, text="审核人*").pack(side="left")
+        self.reviewer = tk.StringVar(value="")
+        ttk.Entry(cfg_bar, textvariable=self.reviewer, width=16).pack(side="left", padx=(6, 12))
+        ttk.Label(cfg_bar, text="搜索尺寸/方程").pack(side="left")
+        self.search_query = tk.StringVar(value="")
+        ttk.Entry(cfg_bar, textvariable=self.search_query, width=20).pack(side="left", padx=6)
+
+        self.assembly_path = tk.StringVar(value="")
+        self.sw_exe = tk.StringVar(value=sw_exe)
+        self.receipt_path = tk.StringVar(value=str(Path.home() / "Desktop" / "text" / "customer-mapping-receipt.json"))
+
+        for label, var, mode in [
+            ("装配主模型 (.SLDASM)", self.assembly_path, "asm"),
+            ("SolidWorks 程序", self.sw_exe, "exe"),
+            ("回执保存路径", self.receipt_path, "save"),
+        ]:
+            row = ttk.Frame(body)
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=label, width=20).pack(side="left")
+            ttk.Entry(row, textvariable=var).pack(side="left", fill="x", expand=True)
+            ttk.Button(row, text="选择", command=lambda v=var, m=mode: self._choose(v, m)).pack(side="left", padx=6)
+            if mode == "asm":
+                ttk.Button(row, text="只读扫描装配体", command=self.scan_assembly).pack(side="left")
+
+        panes = ttk.Frame(body)
+        panes.pack(fill="both", expand=True, pady=8)
+        left = ttk.LabelFrame(panes, text="待映射参数 (pending_mapping)", padding=6)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 6))
+        self.param_tree = ttk.Treeview(left, columns=("param", "unit", "sub", "target", "status"), show="headings", height=14)
+        for col, txt, w in (
+            ("param", "参数名", 160),
+            ("unit", "单位", 50),
+            ("sub", "子系统", 80),
+            ("target", "已绑定目标", 210),
+            ("status", "状态", 110),
+        ):
+            self.param_tree.heading(col, text=txt, anchor="w")
+            self.param_tree.column(col, width=w, anchor="w", stretch=(col == "target"))
+        self.param_tree.pack(fill="both", expand=True)
+
+        right = ttk.LabelFrame(panes, text="装配体实测尺寸与方程（只读）", padding=6)
+        right.pack(side="right", fill="both", expand=True, padx=(6, 0))
+        self.target_tree = ttk.Treeview(right, columns=("kind", "doc", "feat", "name", "val"), show="headings", height=14)
+        for col, txt, w in (
+            ("kind", "来源", 55),
+            ("doc", "文档", 140),
+            ("feat", "特征/Eq", 110),
+            ("name", "名称", 130),
+            ("val", "数值/表达式", 130),
+        ):
+            self.target_tree.heading(col, text=txt, anchor="w")
+            self.target_tree.column(col, width=w, anchor="w", stretch=(col == "val"))
+        self.target_tree.pack(fill="both", expand=True)
+
+        bind_bar = ttk.Frame(body)
+        bind_bar.pack(fill="x", pady=4)
+        self.component_kind = tk.StringVar(value="editable")
+        ttk.Label(bind_bar, text="零件性质").pack(side="left")
+        ttk.Combobox(bind_bar, textvariable=self.component_kind, values=["editable", "fixed", "purchased"], state="readonly", width=11).pack(side="left", padx=(6, 10))
+        ttk.Label(bind_bar, text="允许下限").pack(side="left")
+        self.range_min = tk.StringVar(value="")
+        ttk.Entry(bind_bar, textvariable=self.range_min, width=8).pack(side="left", padx=(4, 8))
+        ttk.Label(bind_bar, text="允许上限").pack(side="left")
+        self.range_max = tk.StringVar(value="")
+        ttk.Entry(bind_bar, textvariable=self.range_max, width=8).pack(side="left", padx=(4, 10))
+        ttk.Button(bind_bar, text="绑定选中参数 ↔ 选中尺寸/方程", command=self.bind_selected).pack(side="left", padx=(0, 8))
+        ttk.Button(bind_bar, text="解除当前参数绑定", command=self.unbind_selected).pack(side="left", padx=(0, 12))
+        ttk.Button(bind_bar, text="保存映射回执 (customer-mapping-receipt.json)", command=self.export_receipt).pack(side="right")
+
+        self.status = tk.StringVar(value="请先选择 .SLDASM 并执行只读扫描，或加载既有只读快照后人工核对绑定。")
+        ttk.Label(body, textvariable=self.status, wraplength=1040).pack(anchor="w", pady=(4, 0))
+
+        self.target_tree.bind("<<TreeviewSelect>>", self._on_target_selected)
+        self.search_query.trace_add("write", lambda *_: self._refresh_targets())
+        self.load_pending()
+
+    def _choose(self, var, mode: str):
+        from tkinter import filedialog
+
+        if mode == "asm":
+            p = filedialog.askopenfilename(parent=self.window, filetypes=[("SolidWorks Assembly", "*.sldasm")])
+        elif mode == "exe":
+            p = filedialog.askopenfilename(parent=self.window, filetypes=[("SolidWorks", "SLDWORKS.exe")])
+        else:
+            p = filedialog.asksaveasfilename(parent=self.window, defaultextension=".json", filetypes=[("JSON", "*.json")])
+        if p:
+            var.set(p)
+
+    def load_pending(self):
+        from assembly_mapping_binder import load_pending_machine_parameters
+
+        self.pending_params = load_pending_machine_parameters(self.machine.get())
+        self.bindings = {}
+        self._refresh_params()
+        self.status.set(f"已载入 {self.machine.get()} 待映射参数 {len(self.pending_params)} 项。")
+        return self.pending_params
+
+    def _refresh_params(self):
+        for item in self.param_tree.get_children():
+            self.param_tree.delete(item)
+        for row in self.pending_params:
+            name = row["parameter"]
+            b = self.bindings.get(name)
+            target = f"{b['document']}::{b['feature']}@{b['dimension']}" if b else "—"
+            status = b["status"] if b else "pending_mapping"
+            self.param_tree.insert("", "end", iid=name, values=(name, row["unit"], row["subsystem"], target, status))
+
+    def load_snapshot(self, snapshot: dict):
+        self.snapshot = snapshot
+        self._refresh_targets()
+        dims = len(snapshot.get("dimensions") or ())
+        eqs = len(snapshot.get("equations") or ())
+        self.status.set(
+            f"已载入只读快照（未修改原文件={snapshot.get('source_unchanged')}）："
+            f"配置 {snapshot.get('active_configuration')} | 尺寸 {dims} 项 | 方程 {eqs} 条。"
+        )
+
+    def _refresh_targets(self):
+        for item in self.target_tree.get_children():
+            self.target_tree.delete(item)
+        self._target_index = {}
+        if not isinstance(self.snapshot, dict):
+            return
+        q = self.search_query.get().strip().casefold()
+        idx = 0
+        for d in self.snapshot.get("dimensions") or ():
+            text = f"{d.get('document')} {d.get('feature')} {d.get('dimension')} {d.get('value')}"
+            if q and q not in text.casefold():
+                continue
+            iid = f"dim_{idx}"
+            idx += 1
+            self._target_index[iid] = {
+                "document": d["document"],
+                "configuration": d.get("configuration") or self.snapshot.get("active_configuration") or "默认",
+                "feature": d["feature"],
+                "dimension": d["dimension"],
+                "unit": d.get("unit", "mm"),
+                "value": d.get("value"),
+            }
+            self.target_tree.insert("", "end", iid=iid, values=("尺寸", d["document"], d["feature"], d["dimension"], f"{d.get('value')} {d.get('unit','')}"))
+        for e in self.snapshot.get("equations") or ():
+            text = f"{e.get('document')} {e.get('lhs')} {e.get('rhs')}"
+            if q and q not in text.casefold():
+                continue
+            iid = f"eq_{idx}"
+            idx += 1
+            self._target_index[iid] = {
+                "document": e["document"],
+                "configuration": e.get("configuration") or self.snapshot.get("active_configuration") or "默认",
+                "feature": "Equation",
+                "dimension": e["lhs"],
+                "unit": "mm",
+            }
+            self.target_tree.insert("", "end", iid=iid, values=("方程", e["document"], "Equation", e["lhs"], e.get("rhs", "")))
+
+    def scan_assembly(self):
+        try:
+            from assembly_mapping_binder import inspect_assembly_master_readonly
+
+            snap = inspect_assembly_master_readonly(
+                self.assembly_path.get().strip(), sw_exe=self.sw_exe.get().strip() or None
+            )
+            self.load_snapshot(snap)
+            return snap
+        except Exception as exc:
+            self.status.set("只读扫描失败：" + str(exc))
+            return None
+
+    def _on_target_selected(self, *_):
+        if not self.target_tree.selection():
+            return
+        tgt = self._target_index.get(self.target_tree.selection()[0])
+        if not tgt:
+            return
+        val = tgt.get("value")
+        if isinstance(val, (int, float)) and val > 0:
+            self.range_min.set(f"{round(float(val) * 0.5, 4):g}")
+            self.range_max.set(f"{round(float(val) * 1.5, 4):g}")
+
+    def bind_selected(self, *, parameter: str | None = None, target_iid: str | None = None, allowed_range=None):
+        try:
+            if not isinstance(self.snapshot, dict):
+                raise ValueError("请先只读扫描或载入装配快照")
+            sel_p = parameter or (self.param_tree.selection()[0] if self.param_tree.selection() else None)
+            sel_t = target_iid or (self.target_tree.selection()[0] if self.target_tree.selection() else None)
+            if not sel_p or not sel_t:
+                raise ValueError("请在左侧选择一个待映射参数，并在右侧选择一个实测尺寸/方程")
+            p_row = next(r for r in self.pending_params if r["parameter"] == sel_p)
+            tgt = self._target_index[sel_t]
+            if allowed_range is None:
+                lo_txt = self.range_min.get().strip()
+                hi_txt = self.range_max.get().strip()
+                if not lo_txt or not hi_txt:
+                    raise ValueError("确认映射必须填写工程允许下限与上限")
+                rng = [float(lo_txt), float(hi_txt)]
+            else:
+                rng = [float(allowed_range[0]), float(allowed_range[1])]
+            self.bindings[sel_p] = {
+                "parameter": sel_p,
+                "document": tgt["document"],
+                "configuration": tgt["configuration"],
+                "feature": tgt["feature"],
+                "dimension": tgt["dimension"],
+                "unit": p_row["unit"],
+                "depends_on": p_row["depends_on"],
+                "allowed_range": rng,
+                "component_kind": self.component_kind.get(),
+                "status": "confirmed",
+            }
+            self._refresh_params()
+            self.status.set(f"已绑定 {sel_p} -> {tgt['document']}::{tgt['feature']}@{tgt['dimension']} [{rng[0]:g}, {rng[1]:g}]。")
+            return self.bindings[sel_p]
+        except Exception as exc:
+            self.status.set("绑定失败：" + str(exc))
+            return None
+
+    def unbind_selected(self, *, parameter: str | None = None):
+        sel_p = parameter or (self.param_tree.selection()[0] if self.param_tree.selection() else None)
+        if sel_p and sel_p in self.bindings:
+            del self.bindings[sel_p]
+            self._refresh_params()
+            self.status.set(f"已清除参数 {sel_p} 的绑定。")
+
+    def export_receipt(self):
+        try:
+            from assembly_mapping_binder import build_customer_mapping_receipt, save_customer_mapping_receipt
+
+            if not isinstance(self.snapshot, dict):
+                raise ValueError("缺少装配只读快照，无法导出映射回执")
+            rows = []
+            for p in self.pending_params:
+                name = p["parameter"]
+                if name in self.bindings:
+                    rows.append(self.bindings[name])
+                else:
+                    rows.append(
+                        {
+                            "parameter": name,
+                            "document": self.snapshot["assembly_name"],
+                            "configuration": self.snapshot.get("active_configuration") or "默认",
+                            "feature": "PendingMapping",
+                            "dimension": name,
+                            "unit": p["unit"],
+                            "depends_on": p["depends_on"],
+                            "component_kind": "editable",
+                            "status": "pending_mapping",
+                        }
+                    )
+            receipt = build_customer_mapping_receipt(
+                machine=self.machine.get(),
+                assembly_snapshot=self.snapshot,
+                bindings=rows,
+                reviewer=self.reviewer.get().strip(),
+            )
+            saved = save_customer_mapping_receipt(self.receipt_path.get().strip(), receipt)
+            self.status.set(f"已导出并签名映射回执：{saved}（confirmed={receipt['confirmed_count']}, pending={receipt['pending_count']}）")
+            return saved
+        except Exception as exc:
+            self.status.set("导出失败：" + str(exc))
+            return None
+
+    def close(self):
+        self.closed = True
+        self.window.destroy()

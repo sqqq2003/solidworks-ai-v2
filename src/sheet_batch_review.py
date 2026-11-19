@@ -5,6 +5,7 @@ import hashlib
 
 
 def inspect_sheet_batch(path):
+    from batch_line_scope import analyze_special_note_spatial_scope
     from cad_analyzer import analyze_cad_file,primitive_bounds
     from batch_export import discover_sheet_parts
     from sheet_safety import bend_note_warning
@@ -16,6 +17,7 @@ def inspect_sheet_batch(path):
     before=hashlib.sha256(source.read_bytes()).hexdigest()
     analysis=analyze_cad_file(source)
     evidence=inspect_drawing(source)
+    scope_info=analyze_special_note_spatial_scope(analysis)
     try:
         preview=preview_geometry(source, before)
     except Exception:
@@ -66,6 +68,11 @@ def inspect_sheet_batch(path):
             for bi in job.bend_indices
             if 0 <= bi < len(analysis.bend_lines) and len(analysis.bend_lines[bi].points) >= 2
         ]
+        prof_scope=(scope_info.get('profiles') or {}).get(job.profile_index, {})
+        local_special=list(prof_scope.get('local_special_notes') or ())
+        has_local_special=bool(prof_scope.get('has_local_special_note'))
+        if has_local_special:
+            pending_items.append('周边存在焊接/打码/反刀局部说明，需逐线确认')
         row=asdict(job)
         row.update(
             profile=job.profile_index + 1,
@@ -75,6 +82,8 @@ def inspect_sheet_batch(path):
             contour_points=[[round(pt[0], 3), round(pt[1], 3)] for pt in prof.points],
             bend_segments=bend_coords,
             nearby_texts=nearby_texts[:12],
+            local_special_notes=local_special,
+            has_local_special_note=has_local_special,
             thickness_sources=thickness_sources,
             thickness_conflict=thickness_conflict,
             text_inside=text_inside,
@@ -90,6 +99,7 @@ def inspect_sheet_batch(path):
             'status':'review_required','production_approved':False,'cad_written':False,
             'annotation_summary':evidence.get('annotation_analysis',{}),
             'callout_summary':{'count':len(callouts)},
+            'special_note_scope':scope_info,
             'preview':preview,
             'candidates':rows,'warnings':[warning] if warning else [],
             'note':'候选包含轮廓和可能的文字框；数量、板厚和折弯须逐件确认，不能直接批量生成。'}

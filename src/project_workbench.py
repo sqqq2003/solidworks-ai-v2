@@ -20,7 +20,7 @@ MODES = {'sheet','roller','turned','tube'}
 
 def uses_native_session(job):
     """DWG analysis may import/export in SW even without generating a part."""
-    return job.get('kind') in {'plate_variant','tube_parametric'} or job.get('kind') in MODES and (job.get('action') in ('generate', 'batch') or (
+    return job.get('kind') in {'plate_variant','tube_parametric','roller_turned_parametric'} or job.get('kind') in MODES and (job.get('action') in ('generate', 'batch') or (
         Path(job.get('source', '')).suffix.casefold() == '.dwg' and bool(job.get('sw_exe'))))
 
 
@@ -30,6 +30,10 @@ def confirm_job(job):
     if job.get('kind')=='tube_parametric':
         from tube_workflow import validate_request
         validate_request(job.get('tube_request'))
+    elif job.get('kind')=='roller_turned_parametric':
+        from roller_turned_workflow import validate_roller_turned_request
+        req=validate_roller_turned_request(job.get('rt_request'))
+        job['source_sha256']=req['source_sha256']
     else:
         job['source_sha256'] = hashlib.sha256(Path(job['source']).read_bytes()).hexdigest()
     if job.get('kind')=='sheet' and job.get('action')=='batch' and job.get('sheet_delivery'):
@@ -297,6 +301,19 @@ def build_command(job: dict, *, root=ROOT):
         payload=json.dumps(request,ensure_ascii=False,allow_nan=False)
         if len(payload)>10000:raise ValueError('方管审核记录过大')
         return [sys.executable,'-X','utf8',str(Path(root)/'work/tube_parametric.py'),
+                '--request-json',payload,'--live','--sw-exe',str(executable),'--out',str(output)]
+    if kind == 'roller_turned_parametric':
+        from roller_turned_workflow import validate_roller_turned_request
+        request=validate_roller_turned_request(job.get('rt_request'))
+        if job.get('confirmed') is not True or job.get('confirmation_digest')!=confirmation_digest(job):
+            raise ValueError('请审核并确认当前滚筒/车件改型任务')
+        executable=Path(job.get('sw_exe','')).expanduser().resolve()
+        if not executable.is_file() or executable.name.casefold()!='sldworks.exe':raise ValueError('请选择已安装的SLDWORKS.exe')
+        output=Path(job['output']).expanduser().resolve()
+        if output.exists():raise ValueError('改型输出目录必须是新目录')
+        payload=json.dumps(request,ensure_ascii=False,allow_nan=False)
+        if len(payload)>10000:raise ValueError('滚筒/车件改型审核记录过大')
+        return [sys.executable,'-X','utf8',str(Path(root)/'work/roller_turned_parametric.py'),
                 '--request-json',payload,'--live','--sw-exe',str(executable),'--out',str(output)]
     if kind == 'plate_variant':
         from sheet_metal_pipeline import code_hash
@@ -680,6 +697,15 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
                     or done.get('request_sha256')!=job['tube_request']['request_sha256']):
                 raise ValueError('方管任务未返回当前审核的重开核验回执')
             artifact=validate_job_result(job['tube_request'],job['output'])
+            result.update(status='reopen_geometry_verified',cad_verified=True,artifact=artifact,
+                          output_dir=str(Path(job['output']).resolve()))
+            status=result['status']
+        if job.get('kind')=='roller_turned_parametric' and status!='failed':
+            from roller_turned_workflow import validate_roller_turned_result
+            if (done.get('status')!='reopen_geometry_verified' or done.get('production_approved') is not False
+                    or done.get('request_sha256')!=job['rt_request']['request_sha256']):
+                raise ValueError('滚筒/车件改型未返回当前审核的重开核验回执')
+            artifact=validate_roller_turned_result(job['rt_request'],job['output'])
             result.update(status='reopen_geometry_verified',cad_verified=True,artifact=artifact,
                           output_dir=str(Path(job['output']).resolve()))
             status=result['status']
