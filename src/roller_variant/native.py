@@ -13,6 +13,21 @@ def sha(path):
     return digest.hexdigest()
 
 
+def ensure_configuration(model, expected):
+    """Accept an already-active configuration and verify any actual switch."""
+    import solidworks_generator as sw
+
+    def active_name():
+        manager = sw._com_read(model, 'ConfigurationManager')
+        configuration = sw._com_read(manager, 'ActiveConfiguration')
+        return sw._com_read(configuration, 'Name')
+
+    if active_name() != expected:
+        model.ShowConfiguration2(expected)
+        if active_name() != expected:
+            raise RuntimeError('configuration unavailable: ' + expected)
+
+
 class RollerDriver(NativeMachineDriver):
     simulated=False
     def guard(self):
@@ -33,7 +48,7 @@ class RollerDriver(NativeMachineDriver):
         for row in self.rows:
             model=self.open_document(self.copies[str(Path(row.document).resolve())],row.configuration)
             try:
-                if not model.ShowConfiguration2(row.configuration):raise RuntimeError('configuration unavailable')
+                ensure_configuration(model, row.configuration)
                 dimension=model.Parameter(row.dimension)
                 if dimension is None:raise ValueError('mapped dimension missing: '+row.parameter)
                 value=float(dimension.SystemValue)*1000
@@ -45,7 +60,7 @@ class RollerDriver(NativeMachineDriver):
         row=next(r for r in self.rows if r.parameter==change['parameter'])
         model=self.open_document(self.copies[str(Path(row.document).resolve())],row.configuration)
         try:
-            if not model.ShowConfiguration2(row.configuration):raise RuntimeError('configuration unavailable')
+            ensure_configuration(model, row.configuration)
             dim=model.Parameter(row.dimension)
             if dim is None or not math.isclose(float(dim.SystemValue)*1000,change['before_mm'],abs_tol=.01):raise RuntimeError('stale dimension plan')
             if int(dim.SetSystemValue3(change['after_mm']/1000,3,[row.configuration]))!=0:raise RuntimeError('dimension edit rejected')
@@ -61,7 +76,7 @@ class RollerDriver(NativeMachineDriver):
         for path,configuration in scopes:
             model=self.open_document(path,configuration)
             try:
-                if not model.ShowConfiguration2(configuration):raise RuntimeError('configuration unavailable')
+                ensure_configuration(model, configuration)
                 if not read_member(model,'EditRebuild3'):raise RuntimeError('roller rebuild failed')
                 self.verify_references(model);self.save_work(model)
             finally:self.close_document(model)
@@ -79,7 +94,7 @@ class RollerDriver(NativeMachineDriver):
             try:
                 activate=getattr(self,'snapshot_activate_configuration',None)
                 if activate:activate(model,configuration)
-                elif not model.ShowConfiguration2(configuration):raise RuntimeError('configuration unavailable')
+                else:ensure_configuration(model, configuration)
                 result.append({'document':Path(path).name,'configuration':configuration,
                     'features':[(str(f.Name),str(f.GetTypeName2())) for f in sw._features(model,module)]})
             finally:self.close_document(model)
@@ -88,7 +103,7 @@ class RollerDriver(NativeMachineDriver):
         if Path(self.source).suffix.lower()!='.sldasm':return {'scope':'standalone_part_no_mates'}
         model=self.open_document(self.source,self.request['configuration'])
         try:
-            if not model.ShowConfiguration2(self.request['configuration']):raise RuntimeError('configuration unavailable')
+            ensure_configuration(model, self.request['configuration'])
             mates={}
             for component in model.GetComponents(False) or []:
                 for mate in component.GetMates() or []:
@@ -111,8 +126,7 @@ class RollerDriver(NativeMachineDriver):
                 continue
             model = self.open_document(path, configuration)
             try:
-                if not model.ShowConfiguration2(configuration):
-                    raise RuntimeError('configuration unavailable')
+                ensure_configuration(model, configuration)
                 part = sw._as_interface(module, model, 'IPartDoc')
                 bodies = part.GetBodies2(sw.SW_BODY_TYPE_SOLID, False) or ()
                 if not bodies:
@@ -152,7 +166,7 @@ class RollerDriver(NativeMachineDriver):
         from part_verification import solid_inventory
         model=self.open_document(self.source,self.request['configuration'])
         try:
-            if not model.ShowConfiguration2(self.request['configuration']):raise RuntimeError('configuration unavailable')
+            ensure_configuration(model, self.request['configuration'])
             module=sw.ensure_solidworks_typelib();index='xyz'.index(axis)
             if int(read_member(model,'GetType'))==1:
                 bounds,_=solid_inventory(sw._as_interface(module,model,'IPartDoc'),sw,module)
@@ -200,7 +214,7 @@ class RollerDriver(NativeMachineDriver):
             try:
                 activate=getattr(self,'snapshot_activate_configuration',None)
                 if activate:activate(model,configuration)
-                elif not model.ShowConfiguration2(configuration):raise RuntimeError('configuration unavailable')
+                else:ensure_configuration(model, configuration)
                 if int(read_member(model,'GetType'))==1:
                     bounds,boxes=solid_inventory(sw._as_interface(module,model,'IPartDoc'),sw,module)
                     bodies={'solid_count':len(boxes),'solid_bounds_mm':sorted(boxes),'union_mm':bounds}

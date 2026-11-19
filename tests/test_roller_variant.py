@@ -75,6 +75,29 @@ class RollerContracts(unittest.TestCase):
         self.assertIn('cylinder diameters changed', result['error'])
         self.assertIn('after', result['cylindrical_geometry'])
 
+    def test_configuration_uses_active_readback(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from roller_variant.native import ensure_configuration
+
+        config = SimpleNamespace(Name='Current')
+        model = SimpleNamespace(
+            ConfigurationManager=SimpleNamespace(ActiveConfiguration=config),
+            ShowConfiguration2=Mock(return_value=False),
+        )
+        ensure_configuration(model, 'Current')
+        model.ShowConfiguration2.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, 'Missing'):
+            ensure_configuration(model, 'Missing')
+
+        def switch(name):
+            config.Name = name
+            return False
+
+        model.ShowConfiguration2.side_effect = switch
+        ensure_configuration(model, 'Target')
+        self.assertEqual(config.Name, 'Target')
+
     def test_one_handoff_package(self):
         with tempfile.TemporaryDirectory() as tmp:
             result=export_package(fixture(),Path(tmp)/'handoff')
