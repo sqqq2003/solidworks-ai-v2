@@ -14,7 +14,7 @@ from drawing_review import atomic_json
 from existing_part_resize import _geometry,_interface,_span
 from ql5050px.native_machine import NativeMachineDriver
 from roller_profile_template import build_profile_roller,capture_profiles,resize_profiles
-from sw_owned_launch import owned_solidworks
+from sw_owned_launch import attached_solidworks
 from sw_session import current_lease,run_on_task_sta
 from turned_part import _model_volume
 
@@ -31,7 +31,7 @@ def verify_roller_rebuild(source,configuration,sketches,target,out,executable):
     report={'status':'started','target_mm':target,'production_approved':False}
 
     def native():
-        with owned_solidworks(executable) as binding:
+        with attached_solidworks(executable, require_empty=True) as binding:
             module=sw.ensure_solidworks_typelib()
             app=sw._as_interface(module,binding.app,'ISldWorks')
             lease=current_lease()
@@ -106,7 +106,8 @@ if __name__=='__main__':
     parser.add_argument('--sketch',dest='sketches',action='append',required=True)
     parser.add_argument('--target-mm',type=float,required=True)
     parser.add_argument('--out',type=Path,required=True)
-    parser.add_argument('--sw-exe',type=Path,required=True)
+    parser.add_argument('--sw-exe',type=Path,required=True,
+                        help='正在运行且未打开文档的唯一 SolidWorks 实例')
     args=parser.parse_args()
     result=verify_roller_rebuild(args.source,args.configuration,args.sketches,args.target_mm,args.out,args.sw_exe)
     print(json.dumps(result,ensure_ascii=False))
