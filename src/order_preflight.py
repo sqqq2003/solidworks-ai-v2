@@ -7,7 +7,8 @@ FOLDERS = {'钣金': 'sheet', '车件': 'turned', '车削件': 'turned', '方管
            '焊件': 'weldment', '总装': 'assembly'}
 
 
-def inspect_order(directory, converted_directory=None, *, check_native=False, standard_directory=None):
+def inspect_order(directory, converted_directory=None, *, check_native=False, standard_directory=None,
+                  sw_exe=None):
     from dxf_overview import inspect_dxf
 
     root = Path(directory).expanduser().resolve(strict=True)
@@ -72,7 +73,10 @@ def inspect_order(directory, converted_directory=None, *, check_native=False, st
     assemblies = [row for row in files if row['format'] == 'assembly' and
                   '文件链接指向订单目录外' not in row['issues']]
     if check_native and assemblies:
-        _inspect_assembly_files(root, assemblies)
+        if sw_exe:
+            _inspect_assembly_owned(root, assemblies, sw_exe)
+        else:
+            _inspect_assembly_files(root, assemblies)
         local_models = {}
         for row in files:
             if row['format'] in {'part', 'assembly'} and Path(row['path']).resolve().is_relative_to(root):
@@ -107,6 +111,42 @@ def inspect_order(directory, converted_directory=None, *, check_native=False, st
     }
 
 
+def _read_assembly_rows(app, root, rows):
+    from cad_checkpoint import digest_file
+    from native_assembly_acceptance import audit_assembly_references_native
+
+    for row in rows:
+        try:
+            before = digest_file(row['path'])
+            audit = audit_assembly_references_native(app, None, row['path'], expected_root=root)
+            if digest_file(row['path']) != before:
+                raise ValueError('读取引用期间总装发生变化')
+            row['source_sha256'] = before
+            row['reference_audit'] = audit
+            row['issues'] = ['装配配置尚待核对']
+            if not audit['dependency_count']:
+                row['issues'].append('未读到已保存的引用清单')
+            if audit['missing_count']:
+                row['issues'].append(f"{audit['missing_count']} 个保存路径找不到对应文件")
+            if audit['external_count']:
+                row['issues'].append(f"{audit['external_count']} 个引用位于订单目录外")
+        except Exception as error:
+            row['issues'].append('装配引用读取失败：' + str(error))
+
+
+def _inspect_assembly_owned(root, rows, executable):
+    from solidworks_generator import _as_interface, ensure_solidworks_typelib
+    from sw_owned_launch import owned_solidworks
+    from sw_session import run_on_task_sta
+
+    def job():
+        with owned_solidworks(Path(executable)) as binding:
+            app = _as_interface(ensure_solidworks_typelib(), binding.app, 'ISldWorks')
+            _read_assembly_rows(app, root, rows)
+
+    run_on_task_sta(job, timeout=300, task_name='order-dependencies-readonly')
+
+
 def _inspect_assembly_files(root, rows):
     """Read stored dependencies through a running SolidWorks application."""
     try:
@@ -116,11 +156,10 @@ def _inspect_assembly_files(root, rows):
         for row in rows:
             row['issues'].append('本机缺少 SolidWorks 接口，未读取装配引用')
         return
-    from cad_checkpoint import digest_file
-    from native_assembly_acceptance import audit_assembly_references_native
     from solidworks_generator import _as_interface, ensure_solidworks_typelib
+
     pythoncom.CoInitialize()
-    app = None
+    app = raw = None
     try:
         try:
             raw = win32com.client.GetActiveObject('SldWorks.Application')
@@ -129,24 +168,7 @@ def _inspect_assembly_files(root, rows):
             for row in rows:
                 row['issues'].append('未连接到运行中的 SolidWorks，未读取装配引用')
             return
-        for row in rows:
-            try:
-                before = digest_file(row['path'])
-                audit = audit_assembly_references_native(app, None, row['path'], expected_root=root)
-                if digest_file(row['path']) != before:
-                    raise ValueError('读取引用期间总装发生变化')
-                row['source_sha256'] = before
-                row['reference_audit'] = audit
-                row['issues'] = ['装配配置尚待核对']
-                if not audit['dependency_count']:
-                    row['issues'].append('未读到已保存的引用清单')
-                if audit['missing_count']:
-                    row['issues'].append(f"{audit['missing_count']} 个保存路径找不到对应文件")
-                if audit['external_count']:
-                    row['issues'].append(f"{audit['external_count']} 个引用位于订单目录外")
-            except Exception as error:
-                row['issues'].append('装配引用读取失败：' + str(error))
+        _read_assembly_rows(app, root, rows)
     finally:
-        app = None
-        raw = None
+        app = raw = None
         pythoncom.CoUninitialize()

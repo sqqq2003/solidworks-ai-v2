@@ -67,3 +67,36 @@ class OrderPreflightTests(unittest.TestCase):
             self.assertEqual(row['notes'][0]['handle'], note.dxf.handle)
             self.assertEqual(row['status'], 'needs_review')
             self.assertFalse(r['production_approved'])
+
+class OrderRelinkPlanTests(unittest.TestCase):
+    def test_links_through_audited_subassembly_but_skips_unrelated_assembly(self):
+        from cad_checkpoint import digest_file
+        from order_relink import propose_order_relink
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / 'order'
+            root.mkdir()
+            main, weldment, unrelated, tube = (root / name for name in
+                                               ('总装.SLDASM', '焊件.SLDASM', '未使用.SLDASM', '方管.SLDPRT'))
+            for file in (main, weldment, unrelated, tube):
+                file.write_bytes(file.name.encode('utf-8'))
+
+            def audited(owner, missing, candidate):
+                return {'path': str(owner), 'source_sha256': digest_file(owner),
+                        'reference_audit': {'assembly_path': str(owner), 'dependency_count': 1,
+                            'present_references': [],
+                            'missing_references': [{'path': str(missing),
+                                'same_name_candidates': [str(candidate)]}]}}
+
+            old_weld = base / 'old' / weldment.name
+            old_tube = base / 'old' / tube.name
+            primary = audited(main, old_weld, weldment)
+            report = {'order_folder': str(root), 'files': [
+                primary, audited(weldment, old_tube, tube),
+                audited(unrelated, base / 'others' / tube.name, tube)]}
+            plan = propose_order_relink(report, primary)
+            self.assertEqual(set(plan['audited_assemblies']), {str(main), str(weldment)})
+            self.assertEqual(set(plan['candidates']), {str(path).casefold() for path in (old_weld, old_tube)})
+            self.assertEqual(plan['candidates'][str(old_tube).casefold()]['owners'], [str(weldment)])
+            self.assertFalse(plan['unresolved'])

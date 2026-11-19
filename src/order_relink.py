@@ -29,28 +29,56 @@ def propose_order_relink(report, assembly_row, standard_library=None):
         raise ValueError('请先读取这份总装的 SolidWorks 引用')
     if assembly_row.get('source_sha256') != digest_file(source):
         raise ValueError('总装在预检之后已变化，请重新预检')
-    candidates, unresolved = {}, []
-    for row in audit['missing_references']:
-        old = Path(row['path'])
-        if not old.is_absolute() or old.suffix.casefold() not in MODEL_SUFFIXES:
-            unresolved.append({'path': str(old), 'reason': '保存路径或文件类型不明确'})
+    candidates, unresolved, assembly_hashes = {}, [], {}
+    audited = {Path(row['path']).resolve(): row for row in report['files']
+               if row.get('reference_audit') and row.get('source_sha256')}
+    audited[source] = assembly_row
+    pending = [source]
+    while pending:
+        owner = pending.pop()
+        if owner in assembly_hashes:
             continue
-        choices = set()
-        for name in row.get('same_name_candidates', []) + row.get('standard_library_candidates', []):
-            path = Path(name).resolve()
-            if (_allowed(path, roots) and path.is_file() and path.stat().st_size
-                    and path.name.casefold() == old.name.casefold()):
-                choices.add(path)
-        if len(choices) != 1:
-            unresolved.append({'path': str(old), 'reason': '存在多个同名候选' if choices else '没有可信候选',
-                               'candidates': sorted(str(path) for path in choices)})
-            continue
-        candidate = choices.pop()
-        candidates[str(old).casefold()] = {'old_path': str(old), 'path': str(candidate),
-                                          'sha256': digest_file(candidate)}
+        row = audited[owner]
+        checksum = row['source_sha256']
+        if digest_file(owner) != checksum:
+            raise ValueError('子装配在预检后已变化，请重新预检：' + owner.name)
+        assembly_hashes[owner] = checksum
+        references = row['reference_audit']
+        for entry in references['present_references']:
+            intact = Path(entry['path']).resolve()
+            if intact in audited:
+                pending.append(intact)
+        for entry in references['missing_references']:
+            old = Path(entry['path'])
+            if not old.is_absolute() or old.suffix.casefold() not in MODEL_SUFFIXES:
+                unresolved.append({'path': str(old), 'owner': str(owner),
+                                   'reason': '保存路径或文件类型不明确'})
+                continue
+            key = str(old).casefold()
+            choices = set()
+            for name in entry.get('same_name_candidates', []) + entry.get('standard_library_candidates', []):
+                path = Path(name).resolve()
+                if (_allowed(path, roots) and path.is_file() and path.stat().st_size
+                        and path.name.casefold() == old.name.casefold()):
+                    choices.add(path)
+            if len(choices) != 1:
+                unresolved.append({'path': str(old), 'owner': str(owner),
+                                   'reason': '存在多个同名候选' if choices else '没有可信候选',
+                                   'candidates': sorted(str(path) for path in choices)})
+                continue
+            candidate = choices.pop()
+            if key not in candidates:
+                candidates[key] = {'old_path': str(old), 'path': str(candidate),
+                                   'sha256': digest_file(candidate), 'owners': []}
+            if candidates[key]['path'] != str(candidate):
+                raise ValueError('同一保存路径在不同装配中指向不同候选：' + str(old))
+            candidates[key]['owners'].append(str(owner))
+            if candidate in audited:
+                pending.append(candidate)
     proposal = {'schema_version': 1, 'source_assembly': str(source),
                 'source_sha256': assembly_row['source_sha256'], 'order_folder': str(order),
                 'allowed_roots': [str(root) for root in roots], 'candidates': candidates,
+                'audited_assemblies': {str(path): checksum for path, checksum in assembly_hashes.items()},
                 'unresolved': unresolved, 'production_approved': False}
     return {**proposal, 'plan_sha256': review_digest(proposal)}
 
@@ -73,10 +101,15 @@ def _build_work_copy(app, lease, plan, output):
     pending = [source]
     while pending:
         owner = pending.pop()
+        audited_checksum = plan['audited_assemblies'].get(str(owner))
+        if audited_checksum and models[owner] != audited_checksum:
+            raise ValueError('装配已变化，请重新生成重链方案：' + owner.name)
         refs[owner] = {}
         for raw in _stored_paths(app, owner):
             old = Path(raw)
             approved = selected.get(str(old).casefold())
+            if approved and str(owner) not in approved['owners']:
+                approved = None
             target = old.resolve() if old.is_absolute() else None
             if not target or not target.is_file():
                 target = Path(approved['path']).resolve(strict=True) if approved else None

@@ -21,6 +21,7 @@ def open_order_preflight(parent, open_dxf, journal, *, open_master=None, sw_exe=
     converted = tk.StringVar()
     standard_library = tk.StringVar()
     check_native = tk.BooleanVar(value=False)
+    cad_program = tk.StringVar(value=sw_exe)
     status = tk.StringVar(value='选择订单文件夹。若 DWG 已转换，可同时选择 DXF 副本所在文件夹。')
     report = None
     queue = Queue()
@@ -100,6 +101,7 @@ def open_order_preflight(parent, open_dxf, journal, *, open_master=None, sw_exe=
         nonlocal report
         path, support = order.get().strip(), converted.get().strip()
         check, library = check_native.get(), standard_library.get()
+        executable = cad_program.get().strip()
         if not path:
             messagebox.showerror('请选择订单文件夹', '先选择需要预检的目录。', parent=window)
             return
@@ -113,7 +115,7 @@ def open_order_preflight(parent, open_dxf, journal, *, open_master=None, sw_exe=
 
         def worker():
             try:
-                report = inspect_order(path, support, check_native=check, standard_directory=library)
+                report = inspect_order(path, support, check_native=check, standard_directory=library, sw_exe=executable)
                 report['selected_standard_library'] = library
                 queue.put((report, None))
             except Exception as error:
@@ -173,6 +175,16 @@ def open_order_preflight(parent, open_dxf, journal, *, open_master=None, sw_exe=
             status.set('已选标准件库。开始预检后会列出同名候选。')
 
     ttk.Button(actions, text='选择标准件库…', command=select_library).pack(side='left', padx=8)
+    def choose_executable():
+        executable = filedialog.askopenfilename(parent=window, title='选择 SLDWORKS.exe',
+                                                filetypes=[('SolidWorks', 'SLDWORKS.exe')])
+        if executable:
+            cad_program.set(executable)
+            check_native.set(True)
+            status.set('已选择 SolidWorks，将在独立会话中读取装配引用。')
+        return executable
+
+    ttk.Button(actions, text='选择 SolidWorks…', command=choose_executable).pack(side='left', padx=8)
     flow = ttk.Frame(body)
     flow.grid(row=6, column=0, columnspan=3, sticky='ew', pady=(6, 0))
 
@@ -229,10 +241,7 @@ def open_order_preflight(parent, open_dxf, journal, *, open_master=None, sw_exe=
         folder = filedialog.askdirectory(parent=window, title='选择订单与标准件库以外的副本存放位置')
         if not folder:
             return
-        executable = sw_exe
-        if not executable:
-            executable = filedialog.askopenfilename(parent=window, title='选择 SLDWORKS.exe',
-                                                    filetypes=[('SolidWorks', 'SLDWORKS.exe')])
+        executable = cad_program.get().strip() or choose_executable()
         if not executable:
             return
         from uuid import uuid4
@@ -264,7 +273,7 @@ def open_order_preflight(parent, open_dxf, journal, *, open_master=None, sw_exe=
 
         def accept(path):
             status.set('副本哈希一致。请在母体映射中扫描并确认配置和尺寸。')
-            open_master(path)
+            open_master(path, sw_exe=cad_program.get().strip())
 
         run_step(lambda: verify_relinked_master(result), accept)
 
