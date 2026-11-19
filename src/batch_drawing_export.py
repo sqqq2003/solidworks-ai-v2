@@ -422,11 +422,12 @@ def export_batch_drawings(
     templates: dict[str, str | Path],
     bom_template: str | Path,
     render_png: bool = True,
+    reuse_existing: bool = False,
 ) -> dict[str, Any]:
     """T-DRW-07 / T-DRW-04 / T-DRW-06：在隔离会话串行执行批量出图，逐件记录成功与失败，绝不混用旧配置。"""
     from src.ql5050px.drawing_trial import TrialDriver, trial_task
     from src.ql5050px.native_machine import read_member
-    from sw_owned_launch import owned_solidworks
+    from sw_owned_launch import attached_solidworks, owned_solidworks
     from sw_session import current_lease, run_on_task_sta
 
     validated_items = validate_batch_drawing_items(items)
@@ -447,8 +448,6 @@ def export_batch_drawings(
     preflight_proc = audit_sldworks_processes()
 
     def _job() -> dict[str, Any]:
-        # owned_solidworks 采用 new_process_alongside_existing + spawned_pid_rot_only 隔离绑定，
-        # 不触碰本机可能已打开或刚由前序任务留存的空载 SolidWorks 会话。
         out_root.mkdir(parents=True, exist_ok=False)
         driver_report: dict[str, Any] = {}
         item_results: list[dict[str, Any]] = []
@@ -472,7 +471,9 @@ def export_batch_drawings(
 
         _write_progress("starting_solidworks")
 
-        with owned_solidworks(Path(sw_exe)) as binding:
+        session = (attached_solidworks(Path(sw_exe), require_empty=True) if reuse_existing
+                   else owned_solidworks(Path(sw_exe)))
+        with session as binding:
             lease = current_lease()
             if getattr(lease, "durable_attempt", None) is not None:
                 from drawing_run import note_drawing_process

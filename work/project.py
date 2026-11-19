@@ -94,6 +94,7 @@ def main():
     batch_drw.add_argument('--config-name',action='append',dest='config_names',help='可选的多配置名称（可重复，为同一模型按配置分别出图）')
     batch_drw.add_argument('--drawing-preset',type=Path,help='带文件哈希的工厂图框和 BOM 记录')
     batch_drw.add_argument('--details-file',type=Path,help='单件模型可选的尺寸/标题栏 JSON 方案')
+    batch_drw.add_argument('--reuse-existing',action='store_true',help='复用唯一已运行的空白 SolidWorks 实例')
     batch_drw.add_argument('--no-png',action='store_true',help='跳过 PDF 首页 PNG 渲染')
     asm_audit=commands.add_parser('assembly-audit',help='只读审计 SolidWorks 装配体引用完整性、焊件分组与可选配合/干涉检查')
     asm_audit.add_argument('assembly',type=Path,help='装配体 .SLDASM 工作副本路径')
@@ -211,6 +212,7 @@ def main():
                 templates=templates,
                 bom_template=bom_tpl,
                 render_png=not args.no_png,
+                reuse_existing=args.reuse_existing,
             )
             report = {
                 **raw_report,
