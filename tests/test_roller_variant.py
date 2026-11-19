@@ -61,6 +61,20 @@ class RollerContracts(unittest.TestCase):
             root=Path(tmp)/'failed';result=execute_variant(r,FakeDriver(r,True),root)
             self.assertEqual(result['status'],'failed');self.assertIn('recovery',result)
             self.assertEqual(json.loads((root/'checkpoint.json').read_text())['status'],'failed')
+    def test_reopened_cylinder_change_fails_even_when_driving_dimensions_match(self):
+        request = fixture()
+        driver = FakeDriver(request)
+        snapshots = iter([
+            [{'cylinder_diameters_mm': [(8.5, 2), (50.0, 1)]}],
+            [{'cylinder_diameters_mm': [(6.8, 2), (50.0, 1)]}],
+        ])
+        driver.cylindrical_inventory = lambda: next(snapshots)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = execute_variant(request, driver, Path(tmp) / 'run')
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('cylinder diameters changed', result['error'])
+        self.assertIn('after', result['cylindrical_geometry'])
+
     def test_one_handoff_package(self):
         with tempfile.TemporaryDirectory() as tmp:
             result=export_package(fixture(),Path(tmp)/'handoff')

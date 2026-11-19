@@ -22,6 +22,9 @@ def execute_variant(request,driver,destination):
         plan=plan_variant(request,before);report['plan']=plan
         if plan['status']!='ready_for_native':raise ValueError('roller native execution requires complete mappings/interfaces/dependencies')
         record('planned_from_native_readback',{'plan_sha256':plan['plan_sha256']})
+        read_cylinders = getattr(driver, 'cylindrical_inventory', None)
+        if read_cylinders is not None:
+            report['cylindrical_geometry'] = {'before': read_cylinders()}
         if hasattr(driver,'checkpoint'):
             checkpoint=driver.checkpoint()
             record('rollback_checkpoint_sealed',{'manifest_sha256':checkpoint.manifest_sha256})
@@ -41,10 +44,18 @@ def execute_variant(request,driver,destination):
             if name not in after or not math.isclose(after[name],value,abs_tol=.01,rel_tol=0):raise RuntimeError('reopened dimension mismatch: '+name)
         if driver.feature_inventory()!=features:raise RuntimeError('feature inventory changed unexpectedly')
         if driver.mechanical_inventory()!=mechanics:raise RuntimeError('mate inventory/status changed; review required')
+        if read_cylinders is not None:
+            geometry = report['cylindrical_geometry']
+            geometry['after'] = read_cylinders()
+            if geometry['after'] != geometry['before']:
+                raise RuntimeError('reopened solid topology or cylinder diameters changed')
+        verification_scope = 'mapped_dimensions_feature_inventory_mate_states_and_axis_bounds'
+        if read_cylinders is not None:
+            verification_scope += '_and_solid_cylinders'
         envelope=driver.axial_extent(request['axis'])
         if not math.isclose(envelope,plan['target_overall_mm'],abs_tol=.05,rel_tol=0):raise RuntimeError('native axial envelope does not match total length')
         report.update(status='simulated_only' if driver.simulated else 'saved_reopened_readback',cad_executed=not driver.simulated,
-            after_mm=after,axial_extent_mm=envelope,verification_scope='mapped_dimensions_feature_inventory_mate_states_and_axis_bounds')
+            after_mm=after,axial_extent_mm=envelope,verification_scope=verification_scope)
         record('verified',{'overall_mm':after['overall_length'],'axis_bounds_mm':envelope})
     except Exception as exc:
         report.update(status='failed',error=str(exc),traceback=traceback.format_exc(),recovery='preserve isolated output and reconcile request receipt before another write')

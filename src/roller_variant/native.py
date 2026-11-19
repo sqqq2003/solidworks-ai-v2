@@ -99,6 +99,54 @@ class RollerDriver(NativeMachineDriver):
                 'scope':'mate_native_status_and_static_interference_only; motion_unverified'}
         finally:self.close_document(model)
 
+    def cylindrical_inventory(self):
+        """Inspect solid topology and cylinder diameters in the mapped parts."""
+        from collections import Counter
+        import solidworks_generator as sw
+
+        module = sw.ensure_solidworks_typelib()
+        inventory = []
+        for path, configuration in sorted(self.scopes):
+            if Path(path).suffix.lower() != '.sldprt':
+                continue
+            model = self.open_document(path, configuration)
+            try:
+                if not model.ShowConfiguration2(configuration):
+                    raise RuntimeError('configuration unavailable')
+                part = sw._as_interface(module, model, 'IPartDoc')
+                bodies = part.GetBodies2(sw.SW_BODY_TYPE_SOLID, False) or ()
+                if not bodies:
+                    raise RuntimeError('roller geometry has no readable solid bodies')
+                faces_total = 0
+                cylinders = Counter()
+                for raw_body in bodies:
+                    body = sw._as_interface(module, raw_body, 'IBody2')
+                    faces = body.GetFaces() or ()
+                    if not faces:
+                        raise RuntimeError('roller solid body has no readable faces')
+                    faces_total += len(faces)
+                    for raw_face in faces:
+                        face = sw._as_interface(module, raw_face, 'IFace2')
+                        surface = sw._as_interface(module, sw._com_read(face, 'GetSurface'), 'ISurface')
+                        if sw._com_read(surface, 'IsCylinder'):
+                            params = sw._com_read(surface, 'CylinderParams')
+                            diameter = abs(float(params[6])) * 2000
+                            if not math.isfinite(diameter) or diameter <= 0:
+                                raise RuntimeError('invalid roller cylinder diameter')
+                            cylinders[round(diameter, 3)] += 1
+                inventory.append({
+                    'document': Path(path).name,
+                    'configuration': configuration,
+                    'solid_count': len(bodies),
+                    'face_count': faces_total,
+                    'cylinder_diameters_mm': sorted(cylinders.items()),
+                })
+            finally:
+                self.close_document(model)
+        if not any(item['cylinder_diameters_mm'] for item in inventory):
+            raise RuntimeError('no roller cylinder geometry found in the mapped parts')
+        return inventory
+
     def axial_extent(self,axis):
         import solidworks_generator as sw
         from part_verification import solid_inventory
