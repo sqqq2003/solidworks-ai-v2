@@ -284,7 +284,7 @@ def open_resize_workbench(parent, journal=None):
     notebook = ttk.Notebook(body)
     notebook.grid(row=1, column=0, sticky="nsew")
 
-    status_var = tk.StringVar(value="production_approved=False · 离线只读预检")
+    status_var = tk.StringVar(value="离线预检（未启动 SolidWorks，待工程人工确认）")
     ttk.Label(body, textvariable=status_var).grid(row=2, column=0, sticky="w", pady=(8, 0))
 
     tab_results: dict[str, dict[str, Any] | None] = {
@@ -314,7 +314,7 @@ def open_resize_workbench(parent, journal=None):
             return
         try:
             saved = save_json_report(data, dest)
-            status_var.set(f"已导出：{saved.name} · production_approved=False")
+            status_var.set(f"已导出：{saved.name} · 离线预检（未启动 SolidWorks，待工程人工确认）")
         except Exception as exc:
             messagebox.showerror("导出失败", str(exc), parent=window)
 
@@ -368,7 +368,7 @@ def open_resize_workbench(parent, journal=None):
         catalog_path_var.set("【已加载 QL-5050PX 装配目录样板】")
         before_w_var.set(str(fx["before_inputs"]["box_width"]))
         after_w_var.set(str(fx["after_inputs"]["box_width"]))
-        status_var.set("已加载离线试算样板 · production_approved=False")
+        status_var.set("已加载离线试算样板 · 离线预检（未启动 SolidWorks，待工程人工确认）")
 
     def _run_t1():
         try:
@@ -392,7 +392,7 @@ def open_resize_workbench(parent, journal=None):
             res = run_rules_and_impact(ruleset, catalog, before_inputs, after_inputs)
             tab_results["rules"] = res
             _set_text(t1_text, res["report_text"])
-            status_var.set(f"规则与影响分析完成：{res['impact']['summary']['affected']} 件受影响 · production_approved=False")
+            status_var.set(f"规则与影响分析完成：{res['impact']['summary']['affected']} 件受影响 · 离线预检（待人工确认）")
             _record_journal("resize_workbench_rules_impact", affected=res["impact"]["summary"]["affected"])
             return res
         except Exception as exc:
@@ -440,7 +440,7 @@ def open_resize_workbench(parent, journal=None):
             res = run_feature_plan_and_verify(req, b_snap, a_snap, expectations=exp)
             tab_results["features"] = res
             _set_text(t2_text, res["report_text"])
-            status_var.set("特征规划与核验完成 · production_approved=False")
+            status_var.set("特征规划与核验完成 · 离线预检（待人工确认）")
             _record_journal("resize_workbench_features_verified")
             return res
         except Exception as exc:
@@ -491,7 +491,7 @@ def open_resize_workbench(parent, journal=None):
             tab_results["mates"] = res
             _set_text(t3_text, res["report_text"])
             status_var.set(
-                f"配合诊断完成：异常 {len(res['diagnosis']['broken_mates'])} 条，歧义 {res['proposals']['ambiguous_count']} 条 · production_approved=False"
+                f"配合诊断完成：异常 {len(res['diagnosis']['broken_mates'])} 条，歧义 {res['proposals']['ambiguous_count']} 条 · 离线预检（待人工确认）"
             )
             _record_journal("resize_workbench_mates_diagnosed", broken=len(res["diagnosis"]["broken_mates"]))
             return res
@@ -526,7 +526,7 @@ def open_resize_workbench(parent, journal=None):
             res = run_drawing_bom_sync(payload)
             tab_results["sync"] = res
             _set_text(t4_text, res["report_text"])
-            status_var.set(f"图纸与 BOM 同步检查完成：{res['sync']['status']} · production_approved=False")
+            status_var.set(f"图纸与 BOM 同步检查完成：{res['sync']['status']} · 离线预检（待人工确认）")
             _record_journal("resize_workbench_sync_checked", status=res["sync"]["status"])
             return res
         except Exception as exc:

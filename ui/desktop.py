@@ -372,7 +372,11 @@ class Workbench:
         self.progress_events=queue.Queue()
         self.batch_line_review_binding=None
         self.native_open=False;self.advanced_open=False;self.detail_open=False
-        self.report_text='';self.inputs=[];self.row_ids=[];self.parameter_entries={}
+        self.report_text='';self.inputs=[];self.nav_buttons={};self.row_ids=[];self.parameter_entries={}
+        self.pages={};self.active_page_key='home'
+        from ui.workbench_context import WorkbenchContext
+        self.ctx=WorkbenchContext(sw_var=self.values['sw_exe'],navigator=self.switch_page,journal=self.journal,root=ROOT)
+        self.ctx.detect_and_load_defaults()
         self.running_rows=[];self.running_jobs=[];self.queue_running=False;self.last_request=None
         self.settings_open=False;self.chat_cards=[];self.tool_panels=[];self.composer_focused=False
         self.ai_session=None;self.ai_connections={};self.ai_local_review=False;self.ai_busy=False;self.ai_generation=0
@@ -418,7 +422,10 @@ class Workbench:
         self.flat_only.trace_add('write',self._flat_mode_changed)
         self.action.trace_add('write',self._action_changed)
         self.status.trace_add('write',self._status_tone);self._status_tone()
+        self.values['sw_exe'].trace_add('write',self._on_sw_exe_changed)
+        self._sync_sw_badge()
         self.switch_mode('sheet')
+        self._highlight_nav('home')
         for event in ('<MouseWheel>','<Button-4>','<Button-5>'):root.bind_all(event,self.scroll_content,add='+')
         root.protocol('WM_DELETE_WINDOW',self.close)
         self.poll_id=root.after(120,self.poll)
@@ -514,6 +521,12 @@ class Workbench:
         self._retint(mapping);self._fix_primary_ink()
         if hasattr(self,'table'):
             self.table.tag_configure('failed',foreground=DANGER);self.table.tag_configure('review',foreground=WARN)
+        for p_key,page in list(getattr(self,'pages',{}).items()):
+            if p_key!='home' and hasattr(page,'apply_theme'):
+                try:page.apply_theme(_THEMES[name])
+                except Exception:pass
+        self._highlight_nav(getattr(self,'active_page_key','home'))
+        self._sync_sw_badge()
         self._status_tone();remember_theme(name)
 
     def label(self,parent,text,*,size=10,color=None,bg=None,bold=False,**kw):
@@ -658,11 +671,132 @@ class Workbench:
         try:menu.tk_popup(button.winfo_rootx(),button.winfo_rooty()+button.winfo_height())
         finally:menu.grab_release()
 
+    def _on_sw_exe_changed(self,*_):
+        exe=self.values['sw_exe'].get().strip()
+        if exe:
+            self.ctx.sw_exe=exe
+            self.ctx.save_preferences()
+        self._sync_sw_badge()
+
+    def _sync_sw_badge(self):
+        badge=getattr(self,'sw_badge_label',None)
+        if badge is None or not badge.winfo_exists():return
+        ready,text=self.ctx.sw_status_summary()
+        badge.configure(text=('● ' if ready else '○ ')+text,fg=OK if ready else INK3)
+
+    def _highlight_nav(self,active_key):
+        seen=set()
+        target=self.nav_buttons.get(active_key)
+        for key,button in self.nav_buttons.items():
+            if id(button) in seen:continue
+            seen.add(id(button))
+            on=button is target
+            button._sw_marker=on
+            self._button_palette(button,ACCENT_SOFT if on else NAV,
+                                 ACCENT if on else INK2,
+                                 ACCENT_SOFT if on else NAV_ACTIVE,
+                                 ACCENT_SOFT if on else SURFACE3,
+                                 ACCENT_SOFT if on else NAV)
+            button.configure(font=(self.family,9,'bold' if on else 'normal'))
+
+    def switch_page(self,key,payload=None):
+        page_key=str(key or 'home')
+        if page_key=='existing_part_resize':page_key='resize'
+        elif page_key=='ql5050px':page_key='resize'
+        elif page_key=='unified':page_key='delivery'
+        if page_key!='home' and self.settings_open:
+            self.toggle_settings()
+        if page_key not in self.pages:
+            from ui.pages import OrderPreflightPage,SheetPipelinePage,ModelResizePage,DrawingDeliveryPage
+            tokens=_THEMES[self.theme]
+            if page_key=='order':
+                self.pages[page_key]=OrderPreflightPage(self.page_container,self.ctx,tokens,callbacks={
+                    'open_dxf_overview':self.open_dxf_overview,
+                    'open_master':self.open_assembly_mapping_binder})
+            elif page_key=='sheet':
+                self.pages[page_key]=SheetPipelinePage(self.page_container,self.ctx,tokens,callbacks={
+                    'open_dxf_overview':self.open_dxf_overview,
+                    'open_batch_line_review':self.open_batch_line_review,
+                    'get_batch_line_binding':lambda:self.batch_line_review_binding,
+                    'start_jobs':self._start_from_page})
+            elif page_key=='resize':
+                self.pages[page_key]=ModelResizePage(self.page_container,self.ctx,tokens,callbacks={
+                    'open_assembly_binder':self.open_assembly_mapping_binder,
+                    'open_resize_workbench':self.open_resize_workbench})
+            elif page_key=='delivery':
+                self.pages[page_key]=DrawingDeliveryPage(self.page_container,self.ctx,tokens,callbacks={
+                    'open_legacy_delivery':self.open_delivery})
+            else:
+                page_key='home'
+        for k,p in list(self.pages.items()):
+            if k!=page_key:
+                try:p.pack_forget()
+                except Exception:pass
+        target=self.pages[page_key]
+        if not target.winfo_ismapped():
+            target.pack(fill='both',expand=True)
+        self.active_page_key=page_key
+        titles={'home':'首页 · 快捷拖入与对话','order':'① 订单预检与重链','sheet':'② 图纸转 3D 钣金产线',
+                'resize':'③ 模型改型与核验','delivery':'④ 一键出图与车间交付'}
+        if hasattr(self,'breadcrumb'):
+            self.breadcrumb.configure(text=titles.get(page_key,'SolidWorks AI'))
+        nav_map={'home':'home','order':'order','sheet':'sheet','resize':'existing_part_resize','delivery':'unified'}
+        self._highlight_nav(nav_map.get(page_key,'home'))
+        if payload and hasattr(target,'accept_handoff'):
+            target.accept_handoff(payload)
+        return target
+
+    def _start_from_page(self,jobs):
+        self.switch_page('home')
+        self.start(jobs)
+
     def _layout(self):
         tk,ttk=self.tk,self.ttk
-        shell=tk.Frame(self.root,bg=BG);shell.pack(fill='both',expand=True)
-        bar=tk.Frame(shell,bg=BG,padx=22,pady=14);bar.pack(fill='x')
-        self.label(bar,'SolidWorks AI',size=13,bold=True,bg=BG).pack(side='left')
+        nav=tk.Frame(self.root,bg=NAV,width=184);nav.pack(side='left',fill='y');nav.pack_propagate(False)
+        brand=tk.Frame(nav,bg=NAV);brand.pack(fill='x',padx=14,pady=(12,8))
+        tk.Label(brand,text='SolidWorks AI',bg=NAV,fg=INK,font=(self.display_family,12,'bold')).pack(anchor='w')
+        self.sw_badge_label=self.label(brand,'○ 未配置 SW',size=8,bg=NAV,color=INK3,cursor='hand2')
+        self.sw_badge_label.pack(anchor='w',pady=(2,0))
+        self.sw_badge_label.bind('<Button-1>',lambda _e:self.show_environment())
+
+        def nav_btn(text,command,keys=()):
+            button=self.button(nav,text,command,dark=True)
+            button.configure(anchor='w',padx=12,pady=4,font=(self.family,9))
+            button.pack(fill='x',padx=10,pady=2)
+            for k in keys:self.nav_buttons[k]=button
+            return button
+
+        nav_btn('首页 · 快捷拖入',lambda:self.switch_page('home'),('home',))
+        nav_btn('① 订单预检',lambda:self.switch_page('order'),('order',))
+        nav_btn('② 图纸转 3D',lambda:self.switch_page('sheet'),('sheet',))
+        nav_btn('③ 模型改型',lambda:self.switch_page('resize'),('existing_part_resize','ql5050px'))
+        nav_btn('④ 出图与交付',lambda:self.switch_page('delivery'),('unified',))
+        tk.Frame(nav,bg=LINE,height=1).pack(fill='x',padx=14,pady=6)
+        nav_btn('参数化建模',self.open_parametric_modeling,('parametric',))
+        nav_btn('高级核验',self.open_resize_workbench,('resize_workbench',))
+        nav_btn('设置',self.show_environment)
+        nav_btn('运行记录',self.show_logs)
+
+        nav_spacing=[(widget,widget.pack_info()['pady'],
+                      widget.cget('pady') if isinstance(widget,tk.Button) else None)
+                     for widget in nav.winfo_children()]
+        nav_compact=[None]
+        def fit_navigation(event):
+            compact=event.height<760
+            if nav_compact[0] is compact:return
+            nav_compact[0]=compact
+            for widget,padding,button_padding in nav_spacing:
+                raw=padding if isinstance(padding,(tuple,list)) else self.root.tk.splitlist(str(padding))
+                values=[int(float(value)) for value in raw]
+                widget.pack_configure(pady=tuple(max(1,round(value*.5)) if value else 0 for value in values)
+                                      if compact else padding)
+                if button_padding is not None:widget.configure(pady=2 if compact else button_padding)
+        nav.bind('<Configure>',fit_navigation)
+
+        shell=tk.Frame(self.root,bg=BG);shell.pack(side='left',fill='both',expand=True)
+        bar=tk.Frame(shell,bg=BG,padx=20,pady=8);bar.pack(fill='x')
+        self.breadcrumb=self.label(bar,'首页 · 快捷拖入与对话',size=11,bold=True,bg=BG)
+        self.breadcrumb.pack(side='left')
         self.context=tk.StringVar(value='')
         self.context_label=tk.Label(bar,textvariable=self.context,bg=BG,fg=MUTED,font=(self.family,9),anchor='w',width=1)
         self.context_label.pack(side='left',padx=(12,6),fill='x',expand=True)
@@ -682,12 +816,12 @@ class Workbench:
                 ('滚筒建模',lambda:self.quick_task('roller')),('车件建模',lambda:self.quick_task('turned')),
                 ('方管建模',lambda:self.quick_task('tube')),('整机改型',lambda:self.quick_task('ql5050px')),
                 ('统一项目',lambda:self.quick_task('unified')),('参数化建模',self.open_parametric_modeling),
-                ('原件改型',self.open_existing_part_resize),
+                ('原件改型',lambda:self.switch_page('resize',{'mode':'part'})),
             )),
             ('核对与交付',(
-                ('整单预检',self.open_order_preflight),('图纸概览',self.open_dxf_overview),
-                ('钣金批量预检',self.open_sheet_batch_review),('改型闭环核验',self.open_resize_workbench),
-                ('尺寸试改预检',self.native_review),('三视图 / BOM',self.open_drawing),
+                ('整单预检',lambda:self.switch_page('order')),('图纸概览',self.open_dxf_overview),
+                ('钣金批量预检',lambda:self.switch_page('sheet')),('改型闭环核验',self.open_resize_workbench),
+                ('尺寸试改预检',self.native_review),('三视图 / BOM',lambda:self.switch_page('delivery')),
                 ('项目交付 / 验收',self.open_delivery),
             )),
         ):
@@ -704,7 +838,9 @@ class Workbench:
         self.settings=tk.Frame(workspace,bg=WHITE,width=330,highlightbackground=LINE,highlightthickness=1)
         self.settings.pack_propagate(False)
         self._settings_layout(self.settings)
-        center=tk.Frame(workspace,bg=BG);center.pack(side='left',fill='both',expand=True)
+        self.page_container=tk.Frame(workspace,bg=BG);self.page_container.pack(side='left',fill='both',expand=True)
+        center=tk.Frame(self.page_container,bg=BG);center.pack(fill='both',expand=True)
+        self.home_page=center;self.pages['home']=center
         center.columnconfigure(0,weight=1);center.rowconfigure(0,weight=1)
         feed=tk.Frame(center,bg=BG);feed.grid(row=0,column=0,sticky='nsew')
         self.feed_canvas=tk.Canvas(feed,bg=BG,highlightthickness=0)
@@ -715,12 +851,18 @@ class Workbench:
         self.conversation=tk.Frame(self.feed_canvas,bg=BG,padx=4,pady=12)
         feed_window=self.feed_canvas.create_window((0,0),window=self.conversation,anchor='nw')
         self.welcome=tk.Frame(self.conversation,bg=BG)
-        self.welcome.pack(fill='x',pady=(108,28))
+        self.welcome.pack(fill='x',pady=(68,20))
         self.title=self.label(self.welcome,'今天想做什么？',size=27,bold=True,bg=BG)
         self.title.pack()
         self.description=self.label(self.welcome,'拖入图纸或 SolidWorks 模型，也可以直接描述你的设计需求。',
                                     color=MUTED,bg=BG,wraplength=620,justify='center')
         self.description.pack(pady=(12,0))
+        flow_row=tk.Frame(self.welcome,bg=BG)
+        flow_row.pack(pady=(18,0))
+        for pill_text,pkey in (('① 订单预检 →','order'),('② 图纸转 3D →','sheet'),('③ 模型改型 →','resize'),('④ 出图与交付 →','delivery')):
+            b=self.button(flow_row,pill_text,lambda k=pkey:self.switch_page(k))
+            b.configure(padx=12,pady=6,font=(self.family,9))
+            b.pack(side='left',padx=4)
         composer_wrap=tk.Frame(center,bg=BG,pady=8);composer_wrap.grid(row=1,column=0,sticky='ew')
         self.composer_panel=tk.Frame(composer_wrap,bg=SURFACE,highlightbackground=LINE_STRONG,highlightthickness=1,padx=14,pady=9)
         self.composer_panel.pack(fill='x',padx=20)
@@ -1213,12 +1355,16 @@ class Workbench:
         self.queue_window.deiconify();self.queue_window.lift()
 
     def quick_task(self,kind):
+        if getattr(self,'active_page_key','home')!='home':
+            self.switch_page('home')
         self.switch_mode(kind)
         if not self.settings_open:self.toggle_settings()
         self.composer.focus_set()
 
     def new_task(self):
         if self.state['busy']:return
+        if getattr(self,'active_page_key','home')!='home':
+            self.switch_page('home')
         if self.workspace_store is not None:
             try:
                 if not self._save_workspace():return
@@ -1236,7 +1382,7 @@ class Workbench:
         self.chat_cards=[];self.saved_messages=[];self.restored_history=[];self.ai_pending_card=None;self.last_request=None
         for key in ('source','output','thickness','radius','angle','k_factor'):self.values[key].set('')
         self.composer.delete('1.0','end');self.placeholder_visible=False;self._composer_blur()
-        self.welcome.pack(fill='x',pady=(108,28));self.feed_canvas.yview_moveto(0);self.status.set('就绪');self._save_workspace()
+        self.welcome.pack(fill='x',pady=(68,20));self.feed_canvas.yview_moveto(0);self.status.set('就绪');self._save_workspace()
 
     def _send_on_return(self,_event=None):
         from ui.windows_ime import is_composing
@@ -2484,8 +2630,15 @@ class Workbench:
             state=store.load(session_id)
             for card in self.chat_cards:card.destroy()
             self.chat_cards=[];self.saved_messages=[];self.last_request=None
+            saved_sw=self.values['sw_exe'].get().strip()
             for key,value in state.get('values',{}).items():
-                if key in self.values and isinstance(value,str):self.values[key].set(value)
+                if key in self.values and isinstance(value,str):
+                    if key=='sw_exe' and not value.strip() and saved_sw:
+                        continue
+                    self.values[key].set(value)
+            if not self.values['sw_exe'].get().strip():
+                self.ctx.detect_and_load_defaults()
+            self._sync_sw_badge()
             self.confirmed.set(False)
             for row in state.get('messages',[]):self.add_message(row['title'],row['body'])
             self.restored_history=state.get('history',[])
@@ -2498,10 +2651,12 @@ class Workbench:
 
     def close(self):
         from tkinter import messagebox
-        if self.state['busy'] or any(panel.busy for panel in self.tool_panels):
+        page_busy=any(getattr(p,'is_busy',lambda:False)() for p in getattr(self,'pages',{}).values())
+        if self.state['busy'] or page_busy or any(panel.busy for panel in self.tool_panels):
             self.stop.set();messagebox.showinfo('等待当前任务结束','已停止后续排队。请等待当前任务结束再关闭，不会强制结束 CAD 进程。',parent=self.root)
         else:
             self._save_workspace()
+            self.ctx.save_preferences()
             self._stop_thinking_animation()
             self.ai_cancel.set();self.ai_generation+=1
             self.root.after_cancel(self.poll_id);self.root.destroy()
