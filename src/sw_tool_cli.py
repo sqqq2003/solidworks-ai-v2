@@ -953,12 +953,13 @@ def main(argv: list[str] | None = None) -> int:
             runner = {"sheet": run_sheet, "roller": run_roller, "turned": run_turned, "tube": run_tube}[args.mode]
         needs_conversion = Path(args.input).suffix.casefold() == '.dwg'
         if args.sw_exe is not None and (needs_conversion or (not args.analyze_only and not args.plan_only)):
-            from sw_owned_launch import owned_solidworks
+            from sw_owned_launch import owned_solidworks, sheet_batch_session
             from sw_session import run_on_task_sta
             def owned_job():
                 from part_verification import kept_after_save_exit
                 from sw_session import current_lease
-                with owned_solidworks(args.sw_exe) as binding:
+                session = sheet_batch_session if args.mode == 'sheet' and args.batch else owned_solidworks
+                with session(args.sw_exe) as binding:
                     emit("session", **binding.evidence())
                     rc = runner(args)
                 evidence = binding.evidence()

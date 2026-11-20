@@ -184,6 +184,37 @@ class DesktopUITests(unittest.TestCase):
                 self.assertEqual(drawing.call_args.kwargs['context']['model_paths'],[str(model.resolve())])
             self.assertEqual(self.view.state['jobs'],[])
 
+    def test_direct_sheet_confirmation_reloads_after_line_review(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        import tkinter as tk
+        from batch_export import SheetPartJob
+
+        pending = SheetPartJob(profile_index=0, bend_indices=(), area_mm2=100,
+                               label='件01', thickness_mm=4, line_role_pending=('待核对',))
+        reviewed = replace(pending, line_role_pending=())
+        shown = []
+
+        def review(_source, dialog, *, on_applied):
+            window = tk.Toplevel(dialog)
+            window.after(10, on_applied)
+            return SimpleNamespace(window=window, close=window.destroy)
+
+        def preview(parent, **kwargs):
+            shown.append(kwargs['parts'][0].needs_line_review)
+            if shown[-1]:
+                dialog = tk.Toplevel(parent)
+                self.addCleanup(dialog.destroy)
+                self.assertTrue(kwargs['on_review'](dialog))
+            return None
+
+        with patch.object(self.view, 'open_batch_line_review', side_effect=review), \
+                patch.object(self.view, '_read_sheet_batch', return_value=('sha', [], [reviewed])) as reread, \
+                patch('export_dialog.ask_export_all_options', side_effect=preview):
+            self.assertIsNone(self.view._confirm_sheet_batch('part.dxf', '', ('sha', [], [pending]), direct=True))
+        self.assertEqual(shown, [True, False])
+        reread.assert_called_once()
+
     @unittest.skipUnless(os.name=='nt','Explorer drop requires Windows')
     def test_windows_drop_delivers_unicode_paths_to_direct_generation(self):
         import ctypes as ct

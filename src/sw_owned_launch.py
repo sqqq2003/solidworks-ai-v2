@@ -1002,3 +1002,13 @@ def attached_solidworks(executable, *, timeout=30, require_empty=False):
         raise
     finally:
         _finish_attached(lease, binding, lifetime, body_failed=body_failed)
+
+
+def sheet_batch_session(executable):
+    """Select a single session on the task STA, without clearing existing documents."""
+    running = _snapshot_sldworks_pids()
+    if len(running) > 1:
+        raise SessionOwnershipError('检测到多个 SolidWorks 实例，请保留一个空窗口后重试。')
+    if running:
+        return attached_solidworks(executable, require_empty=True)
+    return owned_solidworks(executable)

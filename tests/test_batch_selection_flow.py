@@ -1,8 +1,10 @@
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from subprocess import CompletedProcess
 from dataclasses import replace
 from unittest.mock import patch
 import ezdxf
@@ -20,6 +22,27 @@ def fixture(path):
 
 
 class BatchSelectionFlowTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'workbench runs native batch on Windows')
+    def test_model_only_batch_result_exposes_actual_output(self):
+        from project_workbench import execute_job
+        from ui.desktop import discover_result_entries, explain_task_result
+
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            model = output / '01×1 4mm.SLDPRT'
+            model.write_bytes(b'nonempty fixture')
+            done = dict(event='done', kind='sheet_batch', status='passed', ok=1,
+                        selected_labels=['first'], excluded_labels=['second'],
+                        parts=[dict(status='passed', path=str(model))])
+            job = dict(kind='sheet', action='batch', output_dir=folder)
+            receipt = CompletedProcess([], 0, json.dumps(done), '')
+            with patch('project_workbench.build_command', return_value=[]):
+                row = execute_job(job, runner=lambda *args, **kwargs: receipt)
+            self.assertEqual(row['output_dir'], str(output.resolve()))
+            self.assertEqual(discover_result_entries(row)['model'], str(model.resolve()))
+            self.assertIn('已生成 1/1 件', explain_task_result(row))
+            self.assertIn('另有 1 件未选择', explain_task_result(row))
+
     def test_selection_reaches_cli_export_and_exclusions_are_not_failures(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);source=root/'parts.dxf';fixture(source);exe=root/'SLDWORKS.exe';exe.touch()

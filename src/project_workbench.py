@@ -640,6 +640,23 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
             from batch_sheet_delivery import summarize_batch_delivery
             result.update(output_dir=str(Path(job['output_dir']).resolve()),**summarize_batch_delivery(done,job))
             if not result['batch_delivery_verified']:result['status']=status='review_required'
+        elif job.get('action')=='batch' and status!='failed' and done.get('kind')=='sheet_batch':
+            folder=Path(job['output_dir']).resolve()
+            models=[]
+            for part in done.get('parts',[]):
+                if part.get('status') not in {'passed','degraded'} or not part.get('path'):
+                    continue
+                model=Path(part['path']).resolve()
+                if model.parent==folder and model.suffix.lower()=='.sldprt' and model.is_file() and model.stat().st_size:
+                    models.append(str(model))
+            reported_ok=done.get('ok',0)
+            if reported_ok and not models:
+                raise RuntimeError('报告已生成模型，但找不到可打开的零件文件')
+            if reported_ok > len(models):result['status']=status='review_required'
+            result.update(batch_model_paths=models,
+                          batch_selected_parts=len(done.get('selected_labels',[])),
+                          batch_excluded_parts=len(done.get('excluded_labels',[])))
+            if models:result['output_dir']=str(folder)
         if job.get('action') == 'generate' and job.get('kind') in MODES and status != 'failed':
             output = Path(job['output']).resolve()
             if not output.is_file() or output.stat().st_size == 0:

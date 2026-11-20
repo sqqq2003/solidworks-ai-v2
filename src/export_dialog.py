@@ -7,7 +7,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Sequence
+from typing import Callable, Sequence
 
 # 清单里最多一次显示多少行；再多就只给全选/全不选（真有一张图几十件也够用）。
 MAX_LISTED_PARTS = 400
@@ -37,6 +37,7 @@ class PartRow:
     quantity: int
     default_checked: bool = True
     thickness_mm: float | None = None
+    needs_line_review: bool = False
 
 
 def list_part_rows(
@@ -61,15 +62,17 @@ def list_part_rows(
             text = f"{default_thickness:g} mm（默认）" if default_thickness else "未识别"
         else:
             text = f"{float(thickness):g} mm（{source or '图纸标注'}）"
+        needs_line_review = bool(getattr(job, "line_role_pending", ()))
         rows.append(
             PartRow(
                 label=label,
-                size_text=str(getattr(job, "size_hint", "") or "")+('（特殊注记待核对）' if getattr(job,'line_role_pending',()) else ''),
+                size_text=str(getattr(job, "size_hint", "") or ""),
                 thickness_text=text.strip(),
                 bend_count=bend_count,
                 quantity=quantity,
-                default_checked=not bool(getattr(job,'line_role_pending',())),
+                default_checked=not needs_line_review,
                 thickness_mm=thickness,
+                needs_line_review=needs_line_review,
             )
         )
     return rows
@@ -99,6 +102,7 @@ def ask_export_all_options(
     angle: str,
     parts: Sequence[PartRow] = (),
     quick: bool = False,
+    on_review: Callable[[tk.Misc], bool] | None = None,
 ) -> ExportAllOptions | None:
     """弹出导出确认窗。取消或关闭窗口时返回 None。
 
@@ -126,6 +130,7 @@ def ask_export_all_options(
     checked: dict[str, tk.BooleanVar] = {}
     listed = list(parts)[:MAX_LISTED_PARTS]
     hidden = list(parts)[MAX_LISTED_PARTS:]
+    review_count = sum(row.needs_line_review for row in listed)
     fallback_widgets: tuple[tk.Widget, ...] = ()
 
     def refresh_summary() -> None:
@@ -140,6 +145,8 @@ def ask_export_all_options(
             note = f"图顶分区大字等图纸标注已识别 {labeled_count} 件的板厚。"
             if missing:
                 note += f"已选件中有 {missing} 件需要补填板厚。"
+            if review_count:
+                note += f"\n另有 {review_count} 件要先核对焊接、打码或反刀等线条。"
             for widget in fallback_widgets:
                 if missing:
                     widget.grid()
@@ -161,15 +168,20 @@ def ask_export_all_options(
     if listed:
         tools = ttk.Frame(body)
         tools.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 4))
-        ttk.Label(tools, text="要导出的件（取消勾选就不要）").pack(side=tk.LEFT)
+        if on_review and review_count:
+            def review_lines() -> None:
+                if on_review(dialog):
+                    close_with(None)
+
+            ttk.Button(tools, text="核对待确认线条…", command=review_lines).pack(side=tk.LEFT)
+        else:
+            ttk.Label(tools, text="勾选要生成的零件").pack(side=tk.LEFT)
 
         list_frame = ttk.Frame(body)
         list_frame.grid(row=2, column=0, columnspan=3, sticky="nsew")
         body.rowconfigure(2, weight=1)
 
-        canvas = tk.Canvas(
-            list_frame, height=min(320, 24 + 22 * len(listed)), highlightthickness=0
-        )
+        canvas = tk.Canvas(list_frame, highlightthickness=0)
         scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=canvas.yview)
         inner = ttk.Frame(canvas)
         inner.bind(
@@ -198,32 +210,39 @@ def ask_export_all_options(
         ):
             ttk.Label(header, text=text, width=width).pack(side=tk.LEFT, padx=(0, 4))
 
+        eligible = {row.label for row in listed if not (on_review and row.needs_line_review)}
         for position, row in enumerate(listed, start=1):
             variable = tk.BooleanVar(value=row.default_checked)
             checked[row.label] = variable
             line = ttk.Frame(inner)
             line.grid(row=position, column=0, sticky="ew")
-            ttk.Checkbutton(
+            check = ttk.Checkbutton(
                 line, variable=variable, command=refresh_summary, width=4
-            ).pack(side=tk.LEFT)
+            )
+            check.pack(side=tk.LEFT)
+            if row.label not in eligible:
+                check.state(["disabled"])
             for text, width in (
                 (row.label, 16),
-                (row.size_text, 22),
+                (row.size_text + (" · 待核对" if row.needs_line_review else ""), 22),
                 (row.thickness_text, 25),
                 (str(row.bend_count), 6),
                 (str(max(row.quantity, 1)), 6),
             ):
                 ttk.Label(line, text=text, width=width).pack(side=tk.LEFT, padx=(0, 4))
 
+        inner.update_idletasks()
+        canvas.configure(height=min(320, inner.winfo_reqheight()))
+
         def set_all(value: bool) -> None:
-            for variable in checked.values():
-                variable.set(value)
+            for label, variable in checked.items():
+                variable.set(value and label in eligible)
             refresh_summary()
 
         def keep_bent_only() -> None:
             bent = {row.label for row in listed if row.bend_count}
             for label, variable in checked.items():
-                variable.set(label in bent)
+                variable.set(label in bent and label in eligible)
             refresh_summary()
 
         ttk.Button(tools, text="全选", command=lambda: set_all(True)).pack(
@@ -341,5 +360,10 @@ def ask_export_all_options(
     directory_entry.focus_set()
     directory_entry.selection_range(0, tk.END)
     dialog.update_idletasks()
+    if quick:
+        width, height = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+        x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
+        y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 2)
+        dialog.wm_geometry(f"+{x}+{y}")
     dialog.wait_window()
     return result["value"]

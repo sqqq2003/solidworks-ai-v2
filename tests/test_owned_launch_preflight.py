@@ -43,6 +43,22 @@ class LaunchPreflight(unittest.TestCase):
         self.client.Dispatch.assert_called_once_with(own)
         self.assertEqual(self.user.mock_calls, [])
 
+    def test_sheet_batch_starts_only_when_no_instances_exist(self):
+        with patch.object(launch, '_snapshot_sldworks_pids') as snapshots, \
+                patch.object(launch, 'owned_solidworks') as launch_new, \
+                patch.object(launch, 'attached_solidworks') as reuse:
+            snapshots.return_value = []
+            launch.sheet_batch_session('SLDWORKS.exe')
+            launch_new.assert_called_once_with('SLDWORKS.exe')
+            snapshots.return_value = [123]
+            launch.sheet_batch_session('SLDWORKS.exe')
+            reuse.assert_called_once_with('SLDWORKS.exe', require_empty=True)
+            snapshots.return_value = [123, 456]
+            with self.assertRaises(sw_session.SessionOwnershipError):
+                launch.sheet_batch_session('SLDWORKS.exe')
+            launch_new.assert_called_once()
+            reuse.assert_called_once()
+
     def test_no_target_returns_none_without_attaching_to_existing_instance(self):
         modules, rot = self.modules([self.moniker('SolidWorks_PID_999', self.user)])
         with patch.dict(sys.modules, modules):

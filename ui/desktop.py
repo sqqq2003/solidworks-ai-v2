@@ -212,10 +212,12 @@ def discover_result_entries(row, report_path=None):
     art_path = (row.get('artifact') or {}).get('path')
     if art_path and Path(art_path).is_file():
         entries['model'] = str(Path(art_path).resolve())
+    if 'batch_model_paths' in row:
+        entries['model'] = next((path for path in row['batch_model_paths'] if Path(path).is_file()),None)
     out_dir = row.get('output_dir')
     if out_dir and Path(out_dir).is_dir():
         folder = Path(out_dir).resolve()
-        if entries['model'] is None:
+        if entries['model'] is None and 'batch_model_paths' not in row:
             models = sorted(folder.rglob('*.SLDPRT')) + sorted(folder.rglob('*.sldprt'))
             if models:
                 entries['model'] = str(models[0].resolve())
@@ -256,6 +258,13 @@ def explain_task_result(row):
         return (title+'\n模型完成：'+str(models_ok)+'/'+str(selected)+' 件；资料完整：'+str(docs_ok)+' 件。'
                 +'\n孔槽匹配：'+str(hole_ok)+' 件；待确认：'+str(hole_pending)+' 件；失败：'+str(failed_total)+' 件；未运行：'+str(not_run_total)+' 件。'
                 +'\n结果目录：'+str(row.get('output_dir',''))+'\n每件包含下料DXF、适用的折弯参考及尺寸/工艺说明；仍需工程验收。')
+    if 'batch_model_paths' in row:
+        count=len(row['batch_model_paths'])
+        selected=row['batch_selected_parts']
+        skipped=row['batch_excluded_parts']
+        summary=f'\n已生成 {count}/{selected} 件已选零件。'
+        if skipped:summary+=f'另有 {skipped} 件未选择。'
+        return title+summary
     if row.get('kind')=='plate_variant' and status=='reopen_geometry_verified':
         return title+'\n已核对保存重开、原生方程和实际孔位。\n结果目录：'+str(row.get('output_dir',''))+'\n目录含模型、下料DXF及尺寸说明；仍需工程验收。'
     if row.get('kind')=='tube_parametric' and status=='reopen_geometry_verified':
@@ -2117,15 +2126,16 @@ class Workbench:
                 self.button(bar,'逐件线用途核对…',lambda:self.open_batch_line_review(source,win)).pack(side='right',padx=8)
         threading.Thread(target=inspect,daemon=True).start();win.after(150,poll_result)
 
-    def open_batch_line_review(self,source,parent=None):
+    def open_batch_line_review(self,source,parent=None,*,on_applied=None):
         from ui.batch_line_roles import BatchLineRoleWindow
         binding=self.batch_line_review_binding
         entries=binding['entries'] if binding and binding['source']==str(Path(source).resolve()) else []
         def apply(data):
-            if self.state['busy']:return False
+            if self.state['busy'] and on_applied is None:return False
             self.batch_line_review_binding=data;self.confirmed.set(False)
             self.journal.record('batch_line_reviews_bound',**data)
             self.add_message('批量逐件审核已绑定',Path(source).name+f" · {len(data['entries'])} 件；仍需选择导出件并核对工艺。")
+            if on_applied is not None:on_applied()
             return True
         return BatchLineRoleWindow(parent or self.root,source,apply,entries)
 
@@ -2228,25 +2238,56 @@ class Workbench:
         from project_workbench import confirm_job
         from export_dialog import ask_export_all_options,list_part_rows
 
-        source_sha,entries,jobs=prepared
-        real=[job for job in jobs if not job.text_frame]
-        if not real:
-            messagebox.showinfo('没有零件','这张图里没有可导出的钣金零件（候选均为疑似文字框）。',parent=parent_win or self.root)
-            return
-        rows=list_part_rows(real)
-        options=ask_export_all_options(
-            parent_win or self.root,
-            part_count=len(real),
-            bent_count=sum(1 for j in real if j.bend_indices),
-            labeled_count=sum(1 for j in real if j.thickness_mm is not None),
-            initial_dir=(str(Path.home()/'Desktop'/'text'/'图纸转模型'/
-                             f'{Path(source).stem}-{uuid.uuid4().hex[:8]}') if direct else str(Path(source).parent)),
-            thickness='' if direct else self.values['thickness'].get().strip(),
-            radius='1' if direct else self.values['radius'].get().strip(),
-            angle='90' if direct else self.values['angle'].get().strip(),
-            parts=rows,
-            quick=direct,
-        )
+        parent=parent_win or self.root
+        initial_dir=(str(Path.home()/'Desktop'/'text'/'图纸转模型'/
+                         f'{Path(source).stem}-{uuid.uuid4().hex[:8]}') if direct else str(Path(source).parent))
+        review_applied=False
+
+        def review_lines(dialog):
+            def applied():
+                nonlocal review_applied
+                review_applied=True
+                reviewer.window.after_idle(reviewer.close)
+
+            try:
+                reviewer=self.open_batch_line_review(source,dialog,on_applied=applied)
+                reviewer.window.transient(dialog)
+                reviewer.window.grab_set()
+                dialog.wait_window(reviewer.window)
+                return review_applied
+            except (OSError, ValueError) as error:
+                messagebox.showerror('无法打开线条核对',str(error),parent=dialog)
+                return False
+            finally:
+                if dialog.winfo_exists():dialog.grab_set()
+
+        while True:
+            source_sha,entries,jobs=prepared
+            real=[job for job in jobs if not job.text_frame]
+            if not real:
+                messagebox.showinfo('没有零件','这张图里没有可导出的钣金零件（候选均为疑似文字框）。',parent=parent)
+                return
+            review_applied=False
+            options=ask_export_all_options(
+                parent,
+                part_count=len(real),
+                bent_count=sum(1 for j in real if j.bend_indices),
+                labeled_count=sum(1 for j in real if j.thickness_mm is not None),
+                initial_dir=initial_dir,
+                thickness='' if direct else self.values['thickness'].get().strip(),
+                radius='1' if direct else self.values['radius'].get().strip(),
+                angle='90' if direct else self.values['angle'].get().strip(),
+                parts=list_part_rows(real),
+                quick=direct,
+                on_review=review_lines if direct else None,
+            )
+            if not review_applied:break
+            try:
+                prepared=self._read_sheet_batch(source,self.batch_line_review_binding)
+            except (OSError, ValueError) as error:
+                self.journal.exception('sheet_batch_export_analyze_failed',error,source=source)
+                messagebox.showerror('无法更新零件清单',str(error),parent=parent)
+                return
         if options is None:
             return
         if options.select_hidden:
