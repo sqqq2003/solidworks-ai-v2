@@ -679,7 +679,7 @@ class Workbench:
         wordmark=tk.Frame(brand,bg=NAV);wordmark.pack(side='left')
         tk.Label(wordmark,text='SolidWorks',bg=NAV,fg=INK,font=(self.display_family,14,'bold')).pack(anchor='w')
         self.label(wordmark,'AI 设计工作台 · v2',size=9,bg=NAV,color=MUTED).pack(anchor='w',pady=(2,0))
-        self.new_task_button=self.button(nav,'＋  新建设计任务',self.new_task,primary=True)
+        self.new_task_button=self.button(nav,'开始新设计',self.new_task,primary=True)
         self.new_task_button.configure(pady=7)
         self.new_task_button.pack(fill='x',padx=16,pady=(0,12))
         self.label(nav,'① 接单与预检',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(0,4))
@@ -703,7 +703,7 @@ class Workbench:
         self.nav_buttons['resize_workbench']=workbench_button
         self.label(nav,'③ 核验与交付',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(10,4))
         for title,command in (('尺寸试改预检',self.native_review),('三视图 / BOM',self.open_drawing),
-                              ('任务队列',self.show_queue),('项目交付 / 验收',self.open_delivery)):
+                              ('项目交付 / 验收',self.open_delivery)):
             button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=5)
             button.pack(fill='x',padx=15,pady=1)
         tk.Frame(nav,bg=LINE,height=1).pack(fill='x',padx=25,pady=8)
@@ -736,7 +736,6 @@ class Workbench:
         self.theme_button.pack(side='right',padx=(8,0))
         self.button(bar,'历史对话',self.open_chat_history).pack(side='right',padx=6)
         self.settings_button=self.button(bar,'任务参数',self.toggle_settings);self.settings_button.pack(side='right')
-        self.queue_button=self.button(bar,'任务队列',self.show_queue);self.queue_button.pack(side='right',padx=8)
         self.ai_chip=self.button(bar,self._ai_chip_text(),self.configure_ai)
         self.ai_chip.configure(padx=12,pady=6);self.ai_chip.pack(side='right',padx=(0,6))
         self.ai_status.trace_add('write',self._sync_ai_chip)
@@ -775,12 +774,12 @@ class Workbench:
         hero=tk.Frame(self.welcome,bg=WHITE,highlightbackground=LINE,highlightthickness=1)
         hero.pack(fill='x');hero.columnconfigure(0,weight=1)
         intro=tk.Frame(hero,bg=SURFACE,padx=28,pady=28);intro.grid(row=0,column=0,sticky='nsew')
-        tk.Label(intro,text='//  SOLIDWORKS AI WORKBENCH',bg=SURFACE,fg=ACCENT,font=(self.utility_family,9)).pack(anchor='w',pady=(0,14))
-        self.title=self.label(intro,'图纸里的想法，\n在这里成形。',size=31,bold=True,justify='left',anchor='w')
+        self.title=self.label(intro,'拖入文件，直接生成',size=31,bold=True,justify='left',anchor='w')
         self.title.pack(anchor='w')
-        self.description=self.label(intro,'选一份图纸，先看清轮廓，再开始设计。',color=INK2,wraplength=460,justify='left')
-        self.description.pack(anchor='w',pady=(15,20))
-        self.welcome_action=self.button(intro,'选择 DXF 并检查  →',self.start_dxf_review,primary=True)
+        self.description=self.label(intro,'DXF / DWG 转钣金模型 · SolidWorks 模型出三视图与 BOM',
+                                    color=INK2,wraplength=460,justify='left')
+        self.description.pack(anchor='w',pady=(14,16))
+        self.welcome_action=self.button(intro,'选择文件…',self.choose_generation_files,primary=True)
         self.welcome_action.pack(anchor='w')
         self.fold_study=tk.Canvas(hero,width=230,height=230,bg=WHITE,highlightthickness=0)
         self.fold_study.grid(row=0,column=1,padx=(0,20),pady=22);self._draw_fold_study(self.fold_study)
@@ -797,14 +796,6 @@ class Workbench:
             self._button_palette(button,SURFACE,INK,SURFACE2,SURFACE3,LINE_STRONG)
             button.grid(row=0,column=column,sticky='ew',padx=(0,10) if column<2 else 0)
             self.quick_buttons.append((button,title,description))
-        prompt_frame=tk.Frame(self.welcome,bg=BG);prompt_frame.pack(fill='x',pady=(20,0))
-        self.label(prompt_frame,'💡 常用设计指令（点击即刻填入）：',size=9,bg=BG,color=INK3).pack(anchor='w',pady=(0,8))
-        prompt_chips=tk.Frame(prompt_frame,bg=BG);prompt_chips.pack(fill='x')
-        for text_opt in ('分析图纸折弯线与孔位公差','将滚筒总长改成800 mm并保护轴径','按 QL-5050PX 规格进行尺寸改型'):
-            chip=self.button(prompt_chips,text_opt,lambda t=text_opt:self._apply_prompt(t))
-            chip.configure(pady=6,padx=13,font=(self.family,9))
-            chip.pack(side='left',padx=(0,8))
-        self.label(self.welcome,'选图纸  →  核对参数  →  查看结果',size=9,bg=BG,color=INK3).pack(anchor='w',pady=(20,8))
         composer_wrap=tk.Frame(center,bg=BG,padx=6,pady=8);composer_wrap.grid(row=1,column=0,sticky='ew')
         self.composer_panel=tk.Frame(composer_wrap,bg=SURFACE,highlightbackground=LINE_STRONG,highlightthickness=1,padx=18,pady=14)
         self.composer_panel.pack(fill='x')
@@ -827,7 +818,9 @@ class Workbench:
         self.send_button=self.button(tools,'发送  ↑',self.send_instruction,primary=True)
         self.send_button.configure(padx=16,pady=6);self.send_button.pack(side='right')
         self.label(tools,'↵ 发送 · ⇧↵ 换行',size=9,bg=WHITE,color=INK3).pack(side='right',padx=(0,12))
-        attach=self.button(tools,'＋ 添加文件',lambda:self.choose('source'));attach.configure(padx=10,pady=6);attach.pack(side='left')
+        attach=self.button(tools,'＋ 添加到对话',lambda:self.choose('source'));attach.configure(padx=10,pady=6);attach.pack(side='left')
+        self.generate_button=self.button(tools,'选择文件生成',self.choose_generation_files)
+        self.generate_button.pack(side='left',padx=(8,0))
         self.attachment=tk.StringVar(value='')
         self.attachment_label=tk.Label(tools,textvariable=self.attachment,bg=WHITE,fg=MUTED,font=(self.family,9),width=1,anchor='w')
         self.attachment_label.pack(side='left',padx=8,fill='x',expand=True)
@@ -843,6 +836,16 @@ class Workbench:
         self.detail_window=None;self.log_widget=None
         self._queue_layout()
         self._sync_buttons()
+        from ui.file_drop import enable_file_drop
+        try:
+            self.file_drop = enable_file_drop(self.root,
+                (intro,self.title,self.description,self.welcome_action,self.fold_study,self.feed_canvas,self.generate_button),
+                self.accept_generation_files)
+        except (OSError,self.tk.TclError) as error:
+            self.journal.exception('file_drop_unavailable',error)
+            self.file_drop = None
+        if self.file_drop is None:
+            self.title.configure(text='选择文件生成')
 
     def _settings_layout(self,parent):
         tk,ttk=self.tk,self.ttk
@@ -918,8 +921,12 @@ class Workbench:
         # 分隔线提示上方表单是可滚动区，避免半露的字段看起来像被裁坏。
         tk.Frame(controls,bg=LINE,height=1).pack(fill='x',pady=(0,12))
         self.label(controls,'参数仅用于本次任务，请逐项核对。',size=9,color=MUTED).pack(anchor='w',pady=(0,10))
-        self.add_button=self.button(controls,'加入任务队列',self.append,primary=True);self.add_button.pack(fill='x')
-        self.run_current_button=self.button(controls,'立即运行当前任务',self.run_current);self.run_current_button.pack(fill='x',pady=(6,0))
+        self.run_current_button=self.button(controls,'开始处理',self.run_current,primary=True)
+        self.run_current_button.pack(fill='x')
+        self.add_button=self.button(self.advanced,'存入批处理',self.append)
+        self.add_button.pack(anchor='w',pady=(6,0))
+        self.queue_button=self.button(self.advanced,'批处理记录',self.show_queue)
+        self.queue_button.pack(anchor='w',pady=(6,0))
         self.native_button=self.button(controls,'尺寸试改预检',self.native_review)
 
     def _queue_layout(self):
@@ -1063,12 +1070,18 @@ class Workbench:
         if path:
             self.values[key].set(path);self.journal.record('input_selected',field=key,path=path,kind=kind)
 
+    def _job_from_current_form(self):
+        return build_desktop_job({k:v.get() for k,v in self.values.items()},ACTIONS.get(self.action.get(),'plan'),
+            confirmed=self.confirmed.get(),flip=self.flip.get(),allow_inferred=self.inferred.get(),
+            preserve_circle_holes=self.preserve_circle_holes.get(),
+            flat_only=self.flat_only.get() and self.values['kind'].get()=='sheet',
+            sheet_delivery=self.sheet_delivery.get(),part_delivery=self.part_delivery.get())
+
     def append(self):
         if self.state['busy']:return False
         from tkinter import messagebox
         try:
-            job=build_desktop_job({k:v.get() for k,v in self.values.items()},ACTIONS.get(self.action.get(),'plan'),
-                 confirmed=self.confirmed.get(),flip=self.flip.get(),allow_inferred=self.inferred.get(),preserve_circle_holes=self.preserve_circle_holes.get(),flat_only=self.flat_only.get() and self.values['kind'].get()=='sheet',sheet_delivery=self.sheet_delivery.get(),part_delivery=self.part_delivery.get())
+            job=self._job_from_current_form()
             if not self.state['jobs']:
                 for item in self.table.get_children():self.table.delete(item)
                 self.row_ids=[]
@@ -1094,15 +1107,22 @@ class Workbench:
     def run_current(self):
         from tkinter import messagebox
         if self.state['busy']:return
-        if self.state['jobs']:
-            messagebox.showinfo('队列中有待运行任务','请先在任务队列中运行或清空已有任务，再运行当前任务。',parent=self.root)
-            return
-        if self.append():self.start()
+        try:
+            self.start([self._job_from_current_form()])
+        except (OSError,ValueError,KeyError) as error:
+            self.journal.exception('job_validation_failed',error)
+            missing=next((key for key,label in {'thickness':'板厚','radius':'内半径','angle':'折弯角度'}.items()
+                          if str(error)=='请填写本次任务的'+label),None)
+            if missing and not self.settings_open:self.toggle_settings()
+            messagebox.showerror('请检查文件和参数',str(error),parent=self.root)
+            if missing:self.parameter_entries[missing].focus_set()
 
     def _sync_buttons(self):
         busy=self.state['busy'];has_jobs=bool(self.state['jobs'])
         self.sheet_preview_button.configure(state='disabled' if busy or self.sheet_preview_running else 'normal')
-        self.queue_button.configure(text=f'任务队列 · {len(self.state["jobs"])}' if has_jobs else '任务队列')
+        self.queue_button.configure(text=f'批处理记录 · {len(self.state["jobs"])}' if has_jobs else '批处理记录')
+        self.generate_button.configure(state='disabled' if busy else 'normal')
+        self.welcome_action.configure(state='disabled' if busy else 'normal')
         self.send_button.configure(state='disabled' if busy else 'normal',text='停止回复  ■' if self.ai_busy else '发送  ↑')
         self.add_button.configure(state='disabled' if busy else 'normal')
         self.run_current_button.configure(state='disabled' if busy else 'normal')
@@ -1117,15 +1137,20 @@ class Workbench:
             self.parameter_entries[key].configure(state='disabled' if busy or flat else 'normal')
         self.flip_check.configure(state='disabled' if busy or flat else 'normal')
 
-    def start(self):
-        if self.state['busy'] or not self.state['jobs']:return
+    def start(self, jobs=None):
+        from_queue=jobs is None
+        jobs=list(self.state['jobs'] if from_queue else jobs)
+        if self.state['busy'] or not jobs:return
         from project_workbench import run_batch,write_report
-        jobs=list(self.state['jobs']);self.running_jobs=jobs;self.running_rows=list(self.row_ids);self.queue_running=True
+        self.running_jobs=jobs
+        self.running_rows=list(self.row_ids) if from_queue else []
+        self.queue_running=from_queue
         self.state['busy']=True;self.stop.clear();self._sync_buttons()
-        self.journal.record('queue_started',jobs=len(jobs))
-        self.add_message('开始执行',f'{len(jobs)} 项任务将按顺序处理，完成后在这里查看结果。')
-        self.status.set(f'运行中 · 0/{len(jobs)} 完成');self.summary.set(f'正在串行处理（共 {len(jobs)} 项），可随时查看进度或请求在当前项后停止。');self.progress.place(relx=0,rely=0,relwidth=1,height=2);self.progress.start(12)
-        for item in self.row_ids:self.table.set(item,'state','排队中')
+        self.journal.record('queue_started' if from_queue else 'generation_started',jobs=len(jobs))
+        self.add_message('正在处理',f'{len(jobs)} 份输入，完成后在这里打开结果。')
+        self.status.set(f'正在处理 · 0/{len(jobs)}');self.summary.set('正在生成，可在结果区查看进度。')
+        self.progress.place(relx=0,rely=0,relwidth=1,height=2);self.progress.start(12)
+        for item in self.running_rows:self.table.set(item,'state','待处理')
         def on_progress(idx,total,phase,payload):
             self.progress_events.put((idx,total,phase,payload))
         def worker():
@@ -1145,16 +1170,16 @@ class Workbench:
         try:
             while True:
                 idx,total,phase,payload=self.progress_events.get_nowait()
-                if self.queue_running and 1<=idx<=len(self.running_rows):
-                    row_item=self.running_rows[idx-1]
+                if 1<=idx<=len(self.running_jobs):
+                    row_item=self.running_rows[idx-1] if self.queue_running else None
                     if phase=='starting':
                         name=Path(payload.get('source',payload.get('config',payload.get('kind','任务')))).name if isinstance(payload,dict) else '任务'
-                        self.table.set(row_item,'state',f'运行中 ({idx}/{total})')
+                        if row_item:self.table.set(row_item,'state',f'运行中 ({idx}/{total})')
                         self.status.set(f'运行中 ({idx}/{total}) · {name}')
                         self.summary.set(f'当前阶段：第 {idx}/{total} 项执行中（已完成 {idx-1} 项，待执行 {total-idx} 项）。')
                     elif phase in {'finished','skipped'} and isinstance(payload,dict):
                         st=payload.get('status','review_required')
-                        self.table.set(row_item,'state',STATUS_LABELS.get(st,st))
+                        if row_item:self.table.set(row_item,'state',STATUS_LABELS.get(st,st))
                         self.status.set(f'已完成 {idx}/{total} · 下一阶段准备中' if idx<total else f'收尾核验 ({total}/{total})')
         except queue.Empty:pass
         if getattr(self,'poll_id',None):
@@ -1163,7 +1188,8 @@ class Workbench:
         try:
             while True:
                 report,path=self.messages.get_nowait()
-                self.journal.record('queue_finished',status=report.get('status'),report=path,error=report.get('error'))
+                self.journal.record('queue_finished' if self.queue_running else 'generation_finished',
+                                    status=report.get('status'),report=path,error=report.get('error'))
                 self.report_text+=json.dumps(report,ensure_ascii=False,indent=2)+'\n\n'
                 rows=report.get('results',[])
                 if self.queue_running:
@@ -1191,7 +1217,8 @@ class Workbench:
                 else:
                     summary_msg='任务未完成，请查看运行详情。'
                 self.status.set(translated);self.summary.set(summary_msg)
-                content='\n\n'.join(explain_task_result(row) for row in rows)
+                content=('\n\n'.join(explain_task_result(row) for row in rows)
+                         if len(rows)<=1 else f'已处理 {len(rows)} 份输入，结果见下方。')
                 overview_source=None
                 for job,row in zip(self.running_jobs,rows):
                     source=job.get('source','')
@@ -1224,9 +1251,18 @@ class Workbench:
                         frame_review={'source':src,'cutting':flat_dxf,'profile':prof}
                 self.running_jobs=[]
                 output_dir=rows[0].get('output_dir') if len(rows)==1 and ((rows[0].get('kind') in {'plate_variant','tube_parametric','roller_turned_parametric'} and rows[0].get('cad_verified') is True) or rows[0].get('sheet_delivery_verified') is True or rows[0].get('part_delivery_verified') is True or rows[0].get('batch_delivery_verified') is True) else None
+                if len(rows)==1 and rows[0].get('output_dir') and Path(rows[0]['output_dir']).is_dir():
+                    output_dir=rows[0]['output_dir']
                 model_path=(rows[0].get('artifact') or {}).get('path') if len(rows)==1 else None
                 result_entries=discover_result_entries(rows[0],report_path=path) if len(rows)==1 else None
                 self.add_message('执行结果 · '+translated,content or str(report.get('error','请在运行详情中查看完整记录。')),overview_source=overview_source,next_task=next_task,output_dir=output_dir,model_path=model_path,result_entries=result_entries,tube_handoff=tube_handoff,rt_handoff=rt_handoff,frame_review=frame_review)
+                if len(rows)>1:
+                    for row in rows:
+                        entries=discover_result_entries(row,report_path=path)
+                        folder=row.get('output_dir')
+                        title=row.get('name') or '生成结果'
+                        self.add_message(title,explain_task_result(row),result_entries=entries,
+                                         output_dir=folder if folder and Path(folder).is_dir() else None)
                 if path:self.report_text+='报告位置：'+path+'\n'
                 self._update_log();self._sync_buttons()
         except queue.Empty:pass
@@ -1340,6 +1376,7 @@ class Workbench:
                 ('inspection_record','检查记录'),
             ):
                 target_file=result_entries.get(key_id)
+                if not target_file:continue
                 btn=self.button(entry_bar,btn_label,lambda p=target_file:self.open_result_file(p))
                 btn.configure(padx=11,pady=5,font=(self.family,9),state='normal' if target_file else 'disabled')
                 btn.pack(side='left',padx=(0,6))
@@ -2150,32 +2187,107 @@ class Workbench:
             return True
         return BatchLineRoleWindow(parent or self.root,source,apply,entries)
 
-    def start_sheet_batch_export(self, source, parent_win=None):
-        """弹确认窗 → 构造批量导出任务 → 加入队列串行执行。"""
-        from tkinter import messagebox
-        from project_workbench import confirm_job
-        from export_dialog import ask_export_all_options, list_part_rows
-        from batch_export import discover_sheet_parts
-        from cad_analyzer import analyze_cad_file
-        import hashlib
+    def choose_generation_files(self):
+        from tkinter import filedialog
+        if self.state['busy']:
+            return
+        paths=filedialog.askopenfilenames(parent=self.root,title='选择图纸或 SolidWorks 模型',
+            filetypes=[('图纸和模型','*.dxf *.dwg *.sldprt *.sldasm'),('所有文件','*.*')])
+        if paths:self.accept_generation_files(paths)
 
-        sw_exe=self.values['sw_exe'].get().strip()
-        if not sw_exe:
-            messagebox.showwarning('缺少 SolidWorks','请在左侧「SolidWorks 程序」里指定 SLDWORKS.exe，再开始导出。',parent=parent_win or self.root)
+    def accept_generation_files(self, files):
+        from tkinter import filedialog,messagebox
+        from ui.direct_generation import generation_inputs,installed_solidworks
+        if self.state['busy']:
+            self.status.set('正在处理当前文件，请稍候再添加')
             return
         try:
-            source_sha=hashlib.sha256(Path(source).read_bytes()).hexdigest()
-            analysis=analyze_cad_file(source)
-            binding=self.batch_line_review_binding
-            entries=binding['entries'] if binding and binding['source']==str(Path(source).resolve()) else []
-            from batch_line_reviews import load_batch_line_reviews
-            reviews=load_batch_line_reviews(analysis,entries)
-            jobs=discover_sheet_parts(analysis,line_role_reviews=reviews)
-            real=[j for j in jobs if not j.text_frame]
-        except Exception as exc:
-            self.journal.exception('sheet_batch_export_analyze_failed',exc,source=source)
-            messagebox.showerror('识别失败',str(exc),parent=parent_win or self.root)
+            kind,paths=generation_inputs(files)
+        except (OSError,ValueError) as error:
+            messagebox.showerror('无法打开文件',str(error),parent=self.root)
             return
+        exe=self.values['sw_exe'].get().strip()
+        if not exe or not Path(exe).is_file() or Path(exe).name.casefold()!='sldworks.exe':
+            exe=installed_solidworks() or filedialog.askopenfilename(parent=self.root,title='首次使用，选择 SLDWORKS.exe',
+                                                                      filetypes=[('SolidWorks','SLDWORKS.exe')])
+            if not exe:return
+            self.values['sw_exe'].set(exe)
+        if kind=='drawing':
+            from drawing_setup import open_drawing_setup
+            try:
+                open_drawing_setup(self.root,ROOT,self.add_message,context={
+                    'assembly':str(paths[0]),'model_paths':[str(path) for path in paths],
+                    'sw_exe':exe,'quick':True})
+            except (OSError,ValueError) as error:
+                messagebox.showerror('无法准备出图',str(error),parent=self.root)
+            return
+        self._prepare_direct_sheets(paths,exe)
+
+    def _read_sheet_batch(self, source, binding):
+        import hashlib
+        from cad_analyzer import analyze_cad_file
+        from batch_line_reviews import load_batch_line_reviews
+        from batch_export import discover_sheet_parts
+
+        checksum=hashlib.sha256(Path(source).read_bytes()).hexdigest()
+        analysis=analyze_cad_file(source)
+        entries=binding['entries'] if binding and binding['source']==str(Path(source).resolve()) else []
+        jobs=discover_sheet_parts(analysis,line_role_reviews=load_batch_line_reviews(analysis,entries))
+        return checksum,entries,jobs
+
+    def _prepare_direct_sheets(self, paths, executable, parent=None):
+        from tkinter import messagebox
+        if self.state['busy']:return
+        binding=self.batch_line_review_binding
+        event=queue.Queue()
+        self.state['busy']=True
+        self.status.set(f'正在识别 {len(paths)} 份图纸')
+        self._sync_buttons()
+
+        def read():
+            rows=[]
+            for path in paths:
+                try:
+                    rows.append((str(path),self._read_sheet_batch(str(path),binding),None))
+                except Exception as error:
+                    rows.append((str(path),None,error))
+            event.put(rows)
+
+        def finish():
+            try:
+                rows=event.get_nowait()
+            except queue.Empty:
+                self.root.after(100,finish)
+                return
+            jobs=[]
+            try:
+                for source,prepared,error in rows:
+                    if error is not None:
+                        self.journal.exception('sheet_batch_export_analyze_failed',error,source=source)
+                        messagebox.showerror('无法识别 '+Path(source).name,str(error),parent=self.root)
+                        continue
+                    job=self._confirm_sheet_batch(source,executable,prepared,parent_win=parent,direct=True)
+                    if job:jobs.append(job)
+            finally:
+                self.state['busy']=False
+                self._sync_buttons()
+                self.status.set('就绪')
+            if jobs:
+                if parent is not None and parent.winfo_exists():parent.destroy()
+                self.start(jobs)
+
+        threading.Thread(target=read,daemon=True).start()
+        self.root.after(100,finish)
+
+    def _confirm_sheet_batch(self,source,sw_exe,prepared,*,parent_win=None,direct=False):
+        import hashlib
+        import uuid
+        from tkinter import messagebox
+        from project_workbench import confirm_job
+        from export_dialog import ask_export_all_options,list_part_rows
+
+        source_sha,entries,jobs=prepared
+        real=[job for job in jobs if not job.text_frame]
         if not real:
             messagebox.showinfo('没有零件','这张图里没有可导出的钣金零件（候选均为疑似文字框）。',parent=parent_win or self.root)
             return
@@ -2185,11 +2297,13 @@ class Workbench:
             part_count=len(real),
             bent_count=sum(1 for j in real if j.bend_indices),
             labeled_count=sum(1 for j in real if j.thickness_mm is not None),
-            initial_dir=str(Path(source).parent),
+            initial_dir=(str(Path.home()/'Desktop'/'text'/'图纸转模型'/
+                             f'{Path(source).stem}-{uuid.uuid4().hex[:8]}') if direct else str(Path(source).parent)),
             thickness=self.values['thickness'].get().strip(),
-            radius=self.values['radius'].get().strip(),
-            angle=self.values['angle'].get().strip(),
+            radius='1' if direct else self.values['radius'].get().strip(),
+            angle='90' if direct else self.values['angle'].get().strip(),
             parts=rows,
+            quick=direct,
         )
         if options is None:
             return
@@ -2222,10 +2336,30 @@ class Workbench:
             })
             if job['source_sha256']!=source_sha:raise ValueError('图纸在确认期间发生变化，请重新预检')
             self.journal.record('sheet_batch_process_preview',parts=process_plan)
+            return job
         except Exception as exc:
             self.journal.exception('sheet_batch_export_confirm_failed',exc)
             messagebox.showerror('参数错误',str(exc),parent=parent_win or self.root)
             return
+
+    def start_sheet_batch_export(self, source, parent_win=None):
+        from tkinter import messagebox
+
+        sw_exe=self.values['sw_exe'].get().strip()
+        if not sw_exe:
+            messagebox.showwarning('缺少 SolidWorks','请先选择 SLDWORKS.exe。',parent=parent_win or self.root)
+            return
+        if parent_win is not None:
+            self._prepare_direct_sheets((Path(source),),sw_exe,parent_win)
+            return
+        try:
+            prepared=self._read_sheet_batch(source,self.batch_line_review_binding)
+        except Exception as error:
+            self.journal.exception('sheet_batch_export_analyze_failed',error,source=source)
+            messagebox.showerror('识别失败',str(error),parent=self.root)
+            return
+        job=self._confirm_sheet_batch(source,sw_exe,prepared)
+        if job is None:return
         if not self.state['jobs']:
             for item in self.table.get_children():self.table.delete(item)
             self.row_ids=[]
@@ -2233,14 +2367,9 @@ class Workbench:
         item=self.table.insert('','end',values=(MODES['sheet'][0],Path(source).name+'（批量）','待运行'))
         self.row_ids.append(item)
         self.queue_count.set(f"{len(self.state['jobs'])} 项待运行");self.status.set('就绪');self._sync_buttons()
-        self.journal.record('sheet_batch_export_queued',source=source,output_dir=str(options.output_dir))
-        process_text='\n'.join(row['label']+'：t='+f"{row['thickness_mm']:g}"+' mm；'+
-            ('每弯BD='+f"{row['factory_selection']['deduction_mm']:g}"+' mm（本厂表）' if row['factory_selection'] else '无折弯，不应用扣除')
-            for row in process_plan)
-        self.add_message('批量导出已加入队列','钣金批量导出 · '+Path(source).name+'\n输出目录：'+str(options.output_dir)+'\n'+process_text+('\n逐件生成后导出下料DXF、适用的折弯参考和尺寸/工艺说明。' if options.sheet_delivery else '')+'\n请在任务队列中运行。')
-        if parent_win is not None:
-            try:parent_win.destroy()
-            except self.tk.TclError:pass
+        self.journal.record('sheet_batch_export_queued',source=source,output_dir=str(job['output_dir']))
+        self.add_message('已存入批处理','钣金生成 · '+Path(source).name
+                         + ('\n逐件生成后导出下料 DXF、折弯参考和尺寸说明。' if job.get('sheet_delivery') else ''))
 
     def start_dxf_review(self):
         if self.state['busy']:return

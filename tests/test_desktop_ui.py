@@ -62,7 +62,9 @@ class DesktopUITests(unittest.TestCase):
     def test_small_window_keeps_actions_and_hover_feedback(self):
         self.root.geometry('1000x700');self.root.update()
         self.view.toggle_settings();self.root.update()
-        for widget in (self.view.add_button,self.view.run_current_button,self.view.send_button,self.view.composer):
+        self.assertFalse(self.view.add_button.winfo_ismapped())
+        self.assertFalse(self.view.queue_button.winfo_ismapped())
+        for widget in (self.view.run_current_button,self.view.generate_button,self.view.send_button,self.view.composer):
             self.assertTrue(widget.winfo_ismapped())
             self.assertLessEqual(widget.winfo_rooty()+widget.winfo_height(),self.root.winfo_rooty()+700)
         button,_,_=self.view.quick_buttons[0]
@@ -130,17 +132,71 @@ class DesktopUITests(unittest.TestCase):
         self.assertFalse(self.view.confirmed.get())
 
     def test_direct_run_preserves_existing_queue(self):
-        pending={'kind':'sheet'};self.view.state['jobs']=[pending]
-        with patch('tkinter.messagebox.showinfo') as info, patch.object(self.view,'start') as start:
+        pending={'kind':'sheet'}
+        direct={'kind':'tube','name':'current'}
+        self.view.state['jobs']=[pending]
+        with patch.object(self.view,'_job_from_current_form',return_value=direct), patch.object(self.view,'start') as start:
             self.view.run_current()
-        info.assert_called_once();start.assert_not_called()
+        start.assert_called_once_with([direct])
         self.assertEqual(self.view.state['jobs'],[pending])
 
     def test_direct_run_only_starts_after_successful_validation(self):
-        with patch.object(self.view,'append',return_value=False), patch.object(self.view,'start') as start:
-            self.view.run_current();start.assert_not_called()
-        with patch.object(self.view,'append',return_value=True), patch.object(self.view,'start') as start:
-            self.view.run_current();start.assert_called_once()
+        with patch.object(self.view,'_job_from_current_form',side_effect=ValueError('invalid')), \
+                patch.object(self.view,'start') as start, patch('tkinter.messagebox.showerror'):
+            self.view.run_current()
+        start.assert_not_called()
+
+    def test_file_intake_routes_without_enqueuing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            source=root/'中文钣金.dxf'
+            model=root/'总装.SLDASM'
+            exe=root/'SLDWORKS.exe'
+            for item in (source,model,exe):item.write_bytes(b'fixture')
+            self.view.values['sw_exe'].set(str(exe))
+            with patch.object(self.view,'_prepare_direct_sheets') as sheets, \
+                    patch('drawing_setup.open_drawing_setup') as drawing:
+                self.view.accept_generation_files((str(source),))
+                sheets.assert_called_once_with((source.resolve(),),str(exe))
+                self.view.accept_generation_files((str(model),))
+                self.assertTrue(drawing.call_args.kwargs['context']['quick'])
+                self.assertEqual(drawing.call_args.kwargs['context']['model_paths'],[str(model.resolve())])
+            self.assertEqual(self.view.state['jobs'],[])
+
+    @unittest.skipUnless(os.name=='nt','Explorer drop requires Windows')
+    def test_windows_drop_delivers_unicode_paths_to_direct_generation(self):
+        import ctypes as ct
+        from ctypes import wintypes as wt
+        import struct
+
+        self.assertIsNotNone(self.view.file_drop)
+        kernel=ct.windll.kernel32
+        kernel.GlobalAlloc.argtypes=(wt.UINT,ct.c_size_t)
+        kernel.GlobalAlloc.restype=wt.HGLOBAL
+        kernel.GlobalLock.argtypes=(wt.HGLOBAL,)
+        kernel.GlobalLock.restype=ct.c_void_p
+        kernel.GlobalUnlock.argtypes=(wt.HGLOBAL,)
+        user=ct.windll.user32
+        user.SendMessageW.argtypes=(wt.HWND,wt.UINT,wt.WPARAM,wt.LPARAM)
+        user.SendMessageW.restype=ct.c_ssize_t
+        with tempfile.TemporaryDirectory() as temp:
+            folder=Path(temp)
+            files=[folder/'钣金 1.dxf',folder/'钣金 2.dxf']
+            exe=folder/'SLDWORKS.exe'
+            for item in files+[exe]:item.write_bytes(b'fixture')
+            self.view.values['sw_exe'].set(str(exe))
+            names=('\0'.join(str(path) for path in files)+'\0\0').encode('utf-16-le')
+            data=struct.pack('<IiiII',20,0,0,0,1)+names
+            handle=kernel.GlobalAlloc(0x42,len(data))
+            self.assertTrue(handle)
+            memory=kernel.GlobalLock(handle)
+            self.assertTrue(memory)
+            ct.memmove(memory,data,len(data))
+            kernel.GlobalUnlock(handle)
+            with patch.object(self.view,'_prepare_direct_sheets') as start:
+                user.SendMessageW(self.view.welcome_action.winfo_id(),0x0233,handle,0)
+                self.root.update()
+            start.assert_called_once_with(tuple(path.resolve() for path in files),str(exe))
 
     def test_analysis_summary_exposes_limits(self):
         from desktop_ui import explain_task_result

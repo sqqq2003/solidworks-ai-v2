@@ -36,6 +36,7 @@ class PartRow:
     bend_count: int
     quantity: int
     default_checked: bool = True
+    thickness_mm: float | None = None
 
 
 def list_part_rows(
@@ -68,6 +69,7 @@ def list_part_rows(
                 bend_count=bend_count,
                 quantity=quantity,
                 default_checked=not bool(getattr(job,'line_role_pending',())),
+                thickness_mm=thickness,
             )
         )
     return rows
@@ -96,6 +98,7 @@ def ask_export_all_options(
     radius: str,
     angle: str,
     parts: Sequence[PartRow] = (),
+    quick: bool = False,
 ) -> ExportAllOptions | None:
     """弹出导出确认窗。取消或关闭窗口时返回 None。
 
@@ -103,7 +106,7 @@ def ask_export_all_options(
     """
 
     dialog = tk.Toplevel(parent)
-    dialog.title("一键全部导出")
+    dialog.title("生成 SolidWorks 钣金" if quick else "一键全部导出")
     dialog.transient(parent)
     dialog.resizable(True, True)
     dialog.grab_set()
@@ -131,6 +134,9 @@ def ask_export_all_options(
         extra = ""
         if hidden:
             extra = f"（另有 {len(hidden)} 件未显示，本次不导出，请分批核对）"
+        if quick:
+            summary_label.configure(text=f"识别到 {total} 件，已选 {picked} 件。核对后直接生成。{extra}")
+            return
         summary_label.configure(
             text=(
                 f"识别到 {total} 块钣金件，其中 {bent_count} 块带折弯线{extra}。\n"
@@ -248,9 +254,11 @@ def ask_export_all_options(
     thickness_var = tk.StringVar(value=thickness)
     radius_var = tk.StringVar(value=radius)
     angle_var = tk.StringVar(value=angle)
-    add_number(next_row + 1, "默认板厚", thickness_var, "mm")
-    add_number(next_row + 2, "折弯半径", radius_var, "mm")
-    add_number(next_row + 3, "折弯角度", angle_var, "°")
+    if not quick or any(row.thickness_mm is None for row in listed):
+        add_number(next_row + 1, "缺失件的板厚", thickness_var, "mm")
+    if not quick or bent_count:
+        add_number(next_row + 2, "折弯半径", radius_var, "mm")
+        add_number(next_row + 3, "折弯角度", angle_var, "°")
     delivery_var=tk.BooleanVar(value=False)
     ttk.Checkbutton(body,text='逐件导出展开下料DXF、折弯参考和尺寸/工艺说明',variable=delivery_var).grid(
         row=next_row+4,column=0,columnspan=3,sticky='w',pady=(8,0))
@@ -277,11 +285,19 @@ def ask_export_all_options(
         if not folder:
             messagebox.showwarning("缺少目录", "请填写输出目录。", parent=dialog)
             return
+        selected = [row for row in listed if checked[row.label].get()]
+        fallback = thickness_var.get()
+        if quick and selected and all(row.thickness_mm is not None for row in selected):
+            # The backend requires a fallback value, even when every piece has its own thickness.
+            fallback = str(selected[0].thickness_mm)
+        if quick and not selected:
+            messagebox.showwarning("没有选择零件", "请至少选择一个要生成的零件。", parent=dialog)
+            return
         try:
             options = ExportAllOptions(
                 sheet_delivery=delivery_var.get(),
                 output_dir=Path(folder),
-                thickness_mm=_parse_positive(thickness_var.get(), "默认板厚"),
+                thickness_mm=_parse_positive(fallback, "缺失件的板厚"),
                 radius_mm=_parse_positive(radius_var.get(), "折弯半径"),
                 angle_degrees=_parse_positive(angle_var.get(), "折弯角度", upper=180),
                 selected_labels=tuple(
@@ -305,7 +321,7 @@ def ask_export_all_options(
     ttk.Button(buttons, text="取消", command=lambda: close_with(None)).pack(
         side=tk.RIGHT, padx=(8, 0)
     )
-    start = ttk.Button(buttons, text="开始导出", command=confirm)
+    start = ttk.Button(buttons, text="生成模型" if quick else "开始导出", command=confirm)
     start.pack(side=tk.RIGHT)
 
     dialog.protocol("WM_DELETE_WINDOW", lambda: close_with(None))

@@ -372,15 +372,26 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
     from tkinter import ttk,filedialog,messagebox
     from user_settings import load_settings,save_settings
     stored=load_settings().get('drawing');stored=stored if isinstance(stored,dict) else {}
+    context = context or {}
+    quick = bool(context.get('quick'))
     defaults=drawing_defaults(stored,context)
-    root=Path(project_root);win=tk.Toplevel(parent);win.title('三视图 / BOM');win.geometry('860x600')
+    input_models=[Path(value).resolve() for value in context.get('model_paths', ())]
+    if quick and (not input_models or len({path.parent for path in input_models}) != 1):
+        raise ValueError('一起出图的模型请选择同一文件夹内的文件。')
+    if quick:defaults['models']=str(input_models[0].parent)
+    root=Path(project_root);win=tk.Toplevel(parent);win.title('三视图 / BOM')
+    win.geometry('710x340' if quick else '860x600')
+    if quick:
+        win.transient(parent)
+        win.grab_set()
     body=ttk.Frame(win,padding=22);body.pack(fill='both',expand=True)
     ttk.Label(body,text='从零件或总装工作副本生成测试图纸',font=('Microsoft YaHei UI',15)).pack(anchor='w',pady=(0,12))
     fields={key:tk.StringVar(value=defaults[key]) for key in ('assembly','models','output','sw_exe')}
     fields['details_file']=tk.StringVar(value='')
     fields['preset']=tk.StringVar(value=stored.get('preset') or '')
-    extra_models=[]
-    multi_info=tk.StringVar(value='')
+    extra_models=[str(path) for path in input_models]
+    multi_info=tk.StringVar(value=(str(len(input_models))+' 件' if len(input_models)>1 else
+                                  input_models[0].name if input_models else ''))
     labels={'models':'模型工作副本目录','assembly':'零件或总装文件','output':'新建输出目录','sw_exe':'SolidWorks 程序','details_file':'尺寸 / 标题栏方案（可选）','preset':'工厂出图模板（可选）'}
     form=ttk.Frame(body);form.pack(fill='x');form.columnconfigure(1,weight=1)
     def choose(key):
@@ -412,7 +423,7 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
         fields['models'].set(str(Path(common if Path(common).is_dir() else Path(extra_models[0]).parent).resolve()))
         fields['details_file'].set('')
         multi_info.set(f'已选批量模型 {len(extra_models)} 件')
-    for row,key in enumerate(fields):
+    for row,key in enumerate(('output',) if quick else fields):
         ttk.Label(form,text=labels[key]).grid(row=row,column=0,sticky='w',pady=6)
         ttk.Entry(form,textvariable=fields[key]).grid(row=row,column=1,sticky='ew',padx=8)
         ttk.Button(form,text='选择',command=lambda k=key:choose(k)).grid(row=row,column=2)
@@ -421,7 +432,7 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
     options=ttk.Frame(body);options.pack(fill='x',pady=8)
     ttk.Label(options,text='图幅').pack(side='left');ttk.Combobox(options,textvariable=paper,values=('A2','A3'),state='readonly',width=8).pack(side='left',padx=8)
     ttk.Label(options,text='比例').pack(side='left');ttk.Combobox(options,textvariable=ratio,values=('1:2','1:5','1:10','1:20'),state='readonly',width=8).pack(side='left',padx=8)
-    ttk.Button(options,text='选择多件批量清单…',command=choose_multiple_models).pack(side='left',padx=12)
+    if not quick:ttk.Button(options,text='选择多件批量清单…',command=choose_multiple_models).pack(side='left',padx=12)
     ttk.Label(options,textvariable=multi_info).pack(side='left')
 
     def save_preset():
@@ -443,7 +454,16 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
         except (OSError, ValueError) as error:
             messagebox.showerror('无法保存出图模板',str(error),parent=win)
 
-    ttk.Button(options,text='保存工厂图框与 BOM…',command=save_preset).pack(side='right')
+    if not quick:
+        ttk.Button(options,text='保存工厂图框与 BOM…',command=save_preset).pack(side='right')
+    elif fields['preset'].get():
+        try:
+            preset=read_drawing_preset(fields['preset'].get())
+            paper.set(preset['sheet'])
+            ratio.set(f"1:{preset['denominator']}")
+        except (OSError,ValueError) as error:
+            fields['preset'].set('')
+            messagebox.showwarning('工厂模板暂不可用',str(error),parent=win)
     ttk.Label(body,text='模型目录与新输出目录自动填写，程序路径可沿用上次设置。\n单件：三视图 + PDF；装配：另含顶层 BOM。保持所选比例，不自动缩小。\n当前为测试出图，尚未完成生产验收。原件只读；生成后需复核。').pack(anchor='w',pady=12)
     def start():
         try:
@@ -501,5 +521,6 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
             win.destroy()
         except (OSError,ValueError) as error:messagebox.showerror('请检查出图设置',str(error),parent=win)
     actions=ttk.Frame(body);actions.pack(fill='x')
-    ttk.Button(actions,text='进入出图核对',command=start).pack(side='right')
-    ttk.Button(actions,text='一键批量出图（PDF+BOM）',command=start_batch).pack(side='right',padx=8)
+    if not quick:ttk.Button(actions,text='进入出图核对',command=start).pack(side='right')
+    ttk.Button(actions,text='生成三视图 / BOM' if quick else '一键批量出图（PDF+BOM）',
+               command=start_batch).pack(side='right',padx=8)
