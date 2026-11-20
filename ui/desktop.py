@@ -2241,7 +2241,7 @@ class Workbench:
             labeled_count=sum(1 for j in real if j.thickness_mm is not None),
             initial_dir=(str(Path.home()/'Desktop'/'text'/'图纸转模型'/
                              f'{Path(source).stem}-{uuid.uuid4().hex[:8]}') if direct else str(Path(source).parent)),
-            thickness=self.values['thickness'].get().strip(),
+            thickness='' if direct else self.values['thickness'].get().strip(),
             radius='1' if direct else self.values['radius'].get().strip(),
             angle='90' if direct else self.values['angle'].get().strip(),
             parts=rows,

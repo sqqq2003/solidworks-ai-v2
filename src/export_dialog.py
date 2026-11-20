@@ -58,9 +58,9 @@ def list_part_rows(
         thickness = getattr(job, "thickness_mm", None)
         source = str(getattr(job, "thickness_source", "") or "")
         if thickness is None:
-            text = f"{default_thickness:g}（默认）" if default_thickness else "默认"
+            text = f"{default_thickness:g} mm（默认）" if default_thickness else "未识别"
         else:
-            text = f"{float(thickness):g}  {source}" if source else f"{float(thickness):g}"
+            text = f"{float(thickness):g} mm（{source or '图纸标注'}）"
         rows.append(
             PartRow(
                 label=label,
@@ -119,7 +119,6 @@ def ask_export_all_options(
     dialog.rowconfigure(0, weight=1)
     body.columnconfigure(1, weight=1)
 
-    selected_var = tk.StringVar(value="")
     summary_label = ttk.Label(body, justify=tk.LEFT, wraplength=440)
     summary_label.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
 
@@ -127,15 +126,26 @@ def ask_export_all_options(
     checked: dict[str, tk.BooleanVar] = {}
     listed = list(parts)[:MAX_LISTED_PARTS]
     hidden = list(parts)[MAX_LISTED_PARTS:]
+    fallback_widgets: tuple[tk.Widget, ...] = ()
 
     def refresh_summary() -> None:
-        picked = sum(1 for row in listed if checked[row.label].get())
+        selected = [row for row in listed if checked[row.label].get()]
+        picked = len(selected)
         total = part_count
         extra = ""
         if hidden:
             extra = f"（另有 {len(hidden)} 件未显示，本次不导出，请分批核对）"
         if quick:
-            summary_label.configure(text=f"识别到 {total} 件，已选 {picked} 件。核对后直接生成。{extra}")
+            missing = sum(row.thickness_mm is None for row in selected)
+            note = f"图顶分区大字等图纸标注已识别 {labeled_count} 件的板厚。"
+            if missing:
+                note += f"已选件中有 {missing} 件需要补填板厚。"
+            for widget in fallback_widgets:
+                if missing:
+                    widget.grid()
+                else:
+                    widget.grid_remove()
+            summary_label.configure(text=f"找到 {total} 件，已选 {picked} 件。{extra}\n{note}")
             return
         summary_label.configure(
             text=(
@@ -182,7 +192,7 @@ def ask_export_all_options(
             ("导出", 6),
             ("编号", 16),
             ("尺寸 mm", 22),
-            ("板厚", 16),
+            ("板厚及原注记", 25),
             ("折弯", 6),
             ("件数", 6),
         ):
@@ -199,7 +209,7 @@ def ask_export_all_options(
             for text, width in (
                 (row.label, 16),
                 (row.size_text, 22),
-                (row.thickness_text, 16),
+                (row.thickness_text, 25),
                 (str(row.bend_count), 6),
                 (str(max(row.quantity, 1)), 6),
             ):
@@ -244,18 +254,20 @@ def ask_export_all_options(
 
     ttk.Button(body, text="浏览…", command=browse).grid(row=next_row, column=2, pady=4)
 
-    def add_number(row: int, caption: str, variable: tk.StringVar, unit: str) -> None:
-        ttk.Label(body, text=caption).grid(row=row, column=0, sticky="w", pady=4)
-        ttk.Entry(body, textvariable=variable, width=12).grid(
-            row=row, column=1, sticky="w", padx=(8, 8), pady=4
-        )
-        ttk.Label(body, text=unit).grid(row=row, column=2, sticky="w", pady=4)
+    def add_number(row: int, caption: str, variable: tk.StringVar, unit: str) -> tuple[tk.Widget, ...]:
+        label = ttk.Label(body, text=caption)
+        entry = ttk.Entry(body, textvariable=variable, width=12)
+        unit_label = ttk.Label(body, text=unit)
+        label.grid(row=row, column=0, sticky="w", pady=4)
+        entry.grid(row=row, column=1, sticky="w", padx=(8, 8), pady=4)
+        unit_label.grid(row=row, column=2, sticky="w", pady=4)
+        return label, entry, unit_label
 
     thickness_var = tk.StringVar(value=thickness)
     radius_var = tk.StringVar(value=radius)
     angle_var = tk.StringVar(value=angle)
     if not quick or any(row.thickness_mm is None for row in listed):
-        add_number(next_row + 1, "缺失件的板厚", thickness_var, "mm")
+        fallback_widgets = add_number(next_row + 1, "未识别件板厚", thickness_var, "mm")
     if not quick or bent_count:
         add_number(next_row + 2, "折弯半径", radius_var, "mm")
         add_number(next_row + 3, "折弯角度", angle_var, "°")
@@ -297,7 +309,7 @@ def ask_export_all_options(
             options = ExportAllOptions(
                 sheet_delivery=delivery_var.get(),
                 output_dir=Path(folder),
-                thickness_mm=_parse_positive(fallback, "缺失件的板厚"),
+                thickness_mm=_parse_positive(fallback, "未识别件板厚"),
                 radius_mm=_parse_positive(radius_var.get(), "折弯半径"),
                 angle_degrees=_parse_positive(angle_var.get(), "折弯角度", upper=180),
                 selected_labels=tuple(

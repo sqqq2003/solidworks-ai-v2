@@ -63,6 +63,61 @@ class BatchSelectionFlowTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name=='nt' or os.environ.get('DISPLAY'),'desktop unavailable')
 class BatchSelectionUITests(unittest.TestCase):
+    def test_quick_dialog_uses_each_banner_thickness_and_only_prompts_for_selected_missing_rows(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from batch_export import batch_process_plan
+        from export_dialog import ask_export_all_options, list_part_rows
+
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+
+        def check_dialog(dialog):
+            def descendants(widget):
+                for child in widget.winfo_children():
+                    yield child
+                    yield from descendants(child)
+
+            widgets = list(descendants(dialog))
+            labels = [widget for widget in widgets if isinstance(widget, ttk.Label)]
+            summary = next(widget for widget in labels if '找到 3 件' in widget['text'])
+            fallback = next(widget for widget in labels if widget['text'] == '未识别件板厚')
+            self.assertIn('图顶分区大字', summary['text'])
+            self.assertIn('已识别 2 件', summary['text'])
+            self.assertIn('有 1 件需要补填板厚', summary['text'])
+            self.assertIn('2 mm（2）', [widget['text'] for widget in labels])
+            self.assertIn('4 mm（碳钢板4mm）', [widget['text'] for widget in labels])
+            self.assertEqual(fallback.winfo_manager(), 'grid')
+
+            missing = next(row for row in rows if row.thickness_mm is None)
+            row_label = next(widget for widget in labels if widget['text'] == missing.label)
+            checkbox = next(child for child in row_label.master.winfo_children() if isinstance(child, ttk.Checkbutton))
+            checkbox.invoke()
+            self.assertNotIn('需要补填板厚', summary['text'])
+            self.assertEqual(fallback.winfo_manager(), '')
+            next(widget for widget in widgets if isinstance(widget, ttk.Button) and widget['text'] == '生成模型').invoke()
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'headers.dxf'
+            document = ezdxf.new()
+            document.units = 4
+            model = document.modelspace()
+            for x, y in ((0, 0), (150, 0), (300, 350)):
+                model.add_lwpolyline([(x, y), (x+80, y), (x+80, y+50), (x, y+50)], close=True)
+            model.add_text('2', dxfattribs={'insert': (40, 100), 'height': 20})
+            model.add_text('碳钢板4mm', dxfattribs={'insert': (190, 100), 'height': 20})
+            document.saveas(path)
+            jobs = discover_sheet_parts(analyze_cad_file(path))
+            rows = list_part_rows(jobs)
+
+            with patch.object(tk.Toplevel, 'wait_window', check_dialog):
+                options = ask_export_all_options(root, part_count=3, bent_count=0, labeled_count=2,
+                    initial_dir=folder, thickness='', radius='1', angle='90', parts=rows, quick=True)
+
+        selected = selected_sheet_jobs(jobs, options.selected_labels)
+        plan = batch_process_plan(selected, options.thickness_mm, options.radius_mm, options.angle_degrees)
+        self.assertEqual([part['thickness_mm'] for part in plan], [2, 4])
+
     def test_rows_beyond_visible_limit_are_not_implicitly_selected(self):
         import tkinter as tk
         from export_dialog import ask_export_all_options,PartRow
