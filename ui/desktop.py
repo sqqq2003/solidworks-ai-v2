@@ -363,7 +363,7 @@ class Workbench:
         self.progress_events=queue.Queue()
         self.batch_line_review_binding=None
         self.native_open=False;self.advanced_open=False;self.detail_open=False
-        self.report_text='';self.inputs=[];self.nav_buttons={};self.row_ids=[];self.parameter_entries={}
+        self.report_text='';self.inputs=[];self.row_ids=[];self.parameter_entries={}
         self.running_rows=[];self.running_jobs=[];self.queue_running=False;self.last_request=None
         self.settings_open=False;self.chat_cards=[];self.tool_panels=[];self.composer_focused=False
         self.ai_session=None;self.ai_connections={};self.ai_local_review=False;self.ai_busy=False;self.ai_generation=0
@@ -388,7 +388,7 @@ class Workbench:
             root.iconphoto(True, self._empty_icon)
         except Exception:
             pass
-        root.title('');root.geometry('1240x840');root.minsize(1000,700);root.configure(bg=BG)
+        root.title('SolidWorks AI');root.geometry('1120x780');root.minsize(800,590);root.configure(bg=BG)
         families=set(font.families(root))
         self.family=next((f for f in ('Microsoft YaHei UI','Microsoft YaHei','PingFang SC','Noto Sans CJK SC','Segoe UI') if f in families),font.nametofont('TkDefaultFont').actual('family'))
         self.display_family=next((f for f in ('Microsoft YaHei UI','Microsoft YaHei','Segoe UI Semibold','Segoe UI','PingFang SC') if f in families),self.family)
@@ -401,7 +401,6 @@ class Workbench:
         self.style=ttk.Style(root);self.style.theme_use('clam')
         self._apply_ttk_styles()
         self._layout()
-        self._sync_theme_button()
         for var in self.values.values():var.trace_add('write',self._invalidate)
         self.flip.trace_add('write',self._invalidate);self.inferred.trace_add('write',self._invalidate)
         self.preserve_circle_holes.trace_add('write',self._invalidate)
@@ -493,10 +492,6 @@ class Workbench:
                         if str(widget.cget(option))==SURFACE:widget.configure(**{option:BTN_INK})
                     except (self.tk.TclError,ValueError):pass
 
-    def _sync_theme_button(self):
-        if hasattr(self,'theme_button'):
-            self.theme_button.configure(text='切换到浅色' if self.theme=='dark' else '切换到深色')
-
     def toggle_theme(self):
         self.set_theme('light' if self.theme=='dark' else 'dark')
 
@@ -510,7 +505,7 @@ class Workbench:
         self._retint(mapping);self._fix_primary_ink()
         if hasattr(self,'table'):
             self.table.tag_configure('failed',foreground=DANGER);self.table.tag_configure('review',foreground=WARN)
-        self._sync_theme_button();self._status_tone();remember_theme(name)
+        self._status_tone();remember_theme(name)
 
     def label(self,parent,text,*,size=10,color=None,bg=None,bold=False,**kw):
         # 默认值在调用时解析，主题才能切换（Python 默认参数会在定义时冻结旧色值）。
@@ -567,7 +562,7 @@ class Workbench:
 
     def _bubble_wrap(self,feed_width):
         """消息正文换行宽度：随窗口变化，但最宽 720px，保证阅读行长。"""
-        return max(220,min(feed_width-100,720))
+        return max(180,min(feed_width-145,675))
 
     def _copy_menu(self,event,text):
         """右键消息 → 复制全文（Label 本身不可选中）。菜单只建一次，主题切换时随控件树重染。"""
@@ -637,215 +632,148 @@ class Workbench:
         try:dot.itemconfigure(self._status_dot_item,fill=color)
         except self.tk.TclError:pass
 
-    def _draw_fold_study(self,canvas):
-        """纯线框折板示意：1px 细线、灰阶分层、单一墨绿强调，去掉彩色填充块。"""
-        canvas.create_polygon(30,110,121,60,212,110,212,160,121,210,30,160,
-                              fill=SURFACE,outline=LINE_STRONG,width=1)
-        canvas.create_line(30,110,121,160,212,110,fill=LINE_STRONG,width=1)
-        canvas.create_line(121,160,121,210,fill=LINE_STRONG,width=1)
-        canvas.create_line(30,110,30,160,fill=LINE,width=1,dash=(3,4))
-        canvas.create_line(121,60,121,110,fill=LINE,width=1,dash=(3,4))
-        canvas.create_line(212,110,212,160,fill=LINE,width=1,dash=(3,4))
-        canvas.create_line(62,128,121,94,180,128,fill=ACCENT,width=1,dash=(5,4))
-        for x,y in ((62,128),(121,94),(180,128)):
-            canvas.create_oval(x-3,y-3,x+3,y+3,fill=ACCENT,outline='')
-        canvas.create_text(121,224,text='折板示意 · 非 CAD 结果',fill=INK3,font=(self.family,8))
-
     def _fit_workspace(self,width):
-        compact=width<650
-        self.welcome_compact=compact
-        self.title.configure(font=(self.family,24 if compact else 31,'bold'))
-        self.description.configure(wraplength=max(240,width-(50 if compact else 280)))
-        if compact:self.fold_study.grid_remove()
-        else:self.fold_study.grid()
-        for button,title,description in self.quick_buttons:
-            button.configure(text=title if compact else title+'\n'+description,
-                             pady=16 if compact else 20,font=(self.family,10),padx=8 if compact else 16)
-        self.welcome_action.configure(pady=8 if compact else 10)
+        self.description.configure(wraplength=max(180,width-48))
         for card in self.chat_cards:
             for widget in card.winfo_children():
                 if isinstance(widget,self.tk.Label):widget.configure(wraplength=self._bubble_wrap(width))
+        self._resize_composer()
+
+    def _open_tool(self,command):
+        if self.state['busy']:
+            self.status.set('正在处理当前文件，请稍候')
+            return
+        return command()
+
+    def _popup_menu(self,button,menu):
+        try:menu.tk_popup(button.winfo_rootx(),button.winfo_rooty()+button.winfo_height())
+        finally:menu.grab_release()
 
     def _layout(self):
         tk,ttk=self.tk,self.ttk
-        self.root.configure(bg=BG)
-        nav=tk.Frame(self.root,bg=NAV,width=216);nav.pack(side='left',fill='y');nav.pack_propagate(False)
-        brand=tk.Frame(nav,bg=NAV);brand.pack(fill='x',padx=20,pady=(18,14))
-        mark=tk.Canvas(brand,width=32,height=38,bg=NAV,highlightthickness=0);mark.pack(side='left',padx=(0,9))
-        mark.create_polygon(16,4,28,11,16,18,4,11,fill=SURFACE,outline=INK,width=1)
-        mark.create_polygon(4,11,16,18,16,32,4,25,fill=SURFACE2,outline=INK,width=1)
-        mark.create_polygon(16,18,28,11,28,25,16,32,fill=SURFACE3,outline=INK,width=1)
-        mark.create_line(16,18,16,32,fill=ACCENT,width=2)
-        wordmark=tk.Frame(brand,bg=NAV);wordmark.pack(side='left')
-        tk.Label(wordmark,text='SolidWorks',bg=NAV,fg=INK,font=(self.display_family,14,'bold')).pack(anchor='w')
-        self.label(wordmark,'AI 设计工作台 · v2',size=9,bg=NAV,color=MUTED).pack(anchor='w',pady=(2,0))
-        self.new_task_button=self.button(nav,'开始新设计',self.new_task,primary=True)
-        self.new_task_button.configure(pady=7)
-        self.new_task_button.pack(fill='x',padx=16,pady=(0,12))
-        self.label(nav,'① 接单与预检',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(0,4))
-        for title,command in (('整单预检',self.open_order_preflight),('DXF 图纸概览',self.open_dxf_overview),('钣金批量预检',self.open_sheet_batch_review)):
-            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=5)
-            button.pack(fill='x',padx=15,pady=1)
-        self.label(nav,'② 建模与改型',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(10,4))
-        for key,(title,_) in MODES.items():
-            if key in {'roller','turned','tube'}:continue
-            title={'sheet':'图纸转模型','ql5050px':'整机改型','parametric':'参数化建模'}.get(key,title)
-            command=self.open_parametric_modeling if key=='parametric' else lambda k=key:self.switch_mode(k)
-            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',pady=5,padx=15)
-            button.pack(fill='x',padx=15,pady=1);self.nav_buttons[key]=button
-        resize_button=self.button(nav,'原件改型',self.open_existing_part_resize,dark=True)
-        resize_button.configure(anchor='w',pady=5,padx=15)
-        resize_button.pack(fill='x',padx=15,pady=1)
-        self.nav_buttons['existing_part_resize']=resize_button
-        workbench_button=self.button(nav,'改型闭环核验',self.open_resize_workbench,dark=True)
-        workbench_button.configure(anchor='w',pady=5,padx=15)
-        workbench_button.pack(fill='x',padx=15,pady=1)
-        self.nav_buttons['resize_workbench']=workbench_button
-        self.label(nav,'③ 核验与交付',size=9,bg=NAV,color=INK3).pack(anchor='w',padx=25,pady=(10,4))
-        for title,command in (('尺寸试改预检',self.native_review),('三视图 / BOM',self.open_drawing),
-                              ('项目交付 / 验收',self.open_delivery)):
-            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=5)
-            button.pack(fill='x',padx=15,pady=1)
-        tk.Frame(nav,bg=LINE,height=1).pack(fill='x',padx=25,pady=8)
-        for title,command in (('AI 连接',self.configure_ai),('设置',self.show_environment),('运行记录',self.show_logs)):
-            button=self.button(nav,title,command,dark=True);button.configure(anchor='w',padx=15,pady=5)
-            button.pack(fill='x',padx=15,pady=1)
-        self.label(nav,'V2 · 本地工作副本',size=9,bg=NAV,color=INK3).pack(side='bottom',anchor='w',padx=25,pady=10)
-        # At 125% Windows scaling the fixed-height navigation used to push
-        # settings/logs below the minimum window. Compact spacing is local to
-        # the sidebar; the content workspace and stored window size stay intact.
-        nav_spacing=[(widget,widget.pack_info()['pady'],
-                      widget.cget('pady') if isinstance(widget,tk.Button) else None)
-                     for widget in nav.winfo_children()]
-        nav_compact=[None]
-        def fit_navigation(event):
-            compact=event.height<980
-            if nav_compact[0] is compact:return
-            nav_compact[0]=compact
-            for widget,padding,button_padding in nav_spacing:
-                raw=padding if isinstance(padding,(tuple,list)) else self.root.tk.splitlist(str(padding))
-                values=[int(float(value)) for value in raw]
-                widget.pack_configure(pady=tuple(max(1,round(value*.3)) if value else 0 for value in values)
-                                      if compact else padding)
-                if button_padding is not None:widget.configure(pady=1 if compact else button_padding)
-        nav.bind('<Configure>',fit_navigation)
-        shell=tk.Frame(self.root,bg=BG);shell.pack(side='left',fill='both',expand=True)
-        bar=tk.Frame(shell,bg=WHITE,padx=24,pady=12);bar.pack(fill='x')
-        self.theme_button=self.button(bar,'切换到深色',self.toggle_theme)
-        self.theme_button.configure(padx=12,pady=6)
-        self.theme_button.pack(side='right',padx=(8,0))
-        self.button(bar,'历史对话',self.open_chat_history).pack(side='right',padx=6)
-        self.settings_button=self.button(bar,'任务参数',self.toggle_settings);self.settings_button.pack(side='right')
-        self.ai_chip=self.button(bar,self._ai_chip_text(),self.configure_ai)
-        self.ai_chip.configure(padx=12,pady=6);self.ai_chip.pack(side='right',padx=(0,6))
+        shell=tk.Frame(self.root,bg=BG);shell.pack(fill='both',expand=True)
+        bar=tk.Frame(shell,bg=BG,padx=22,pady=14);bar.pack(fill='x')
+        self.label(bar,'SolidWorks AI',size=13,bold=True,bg=BG).pack(side='left')
+        self.context=tk.StringVar(value='')
+        self.context_label=tk.Label(bar,textvariable=self.context,bg=BG,fg=MUTED,font=(self.family,9),anchor='w',width=1)
+        self.context_label.pack(side='left',padx=(12,6),fill='x',expand=True)
+        tools_menu=tk.Menu(bar,tearoff=False)
+        menu_button=self.button(bar,'工具 ▾',lambda:self._popup_menu(menu_button,tools_menu))
+        menu_button.pack(side='right')
+        self.button(bar,'历史',self.open_chat_history).pack(side='right',padx=6)
+        self.new_task_button=self.button(bar,'新对话',self.new_task)
+        self.new_task_button.pack(side='right',padx=(0,6))
         self.ai_status.trace_add('write',self._sync_ai_chip)
-        context_group=tk.Frame(bar,bg=WHITE);context_group.pack(side='left',fill='x',expand=True)
-        self.breadcrumb=self.label(context_group,'设计空间  /  图纸转模型',size=9,color=INK3)
-        self.breadcrumb.pack(anchor='w')
-        self.context=tk.StringVar(value='新设计任务')
-        self.context_label=tk.Label(context_group,textvariable=self.context,bg=WHITE,fg=INK,font=(self.family,11,'bold'),anchor='w',width=1)
-        self.context_label.pack(fill='x',pady=(2,0))
-        tk.Frame(shell,bg=LINE,height=1).pack(fill='x')
+        tools_menu.add_command(label='模型连接',command=self.configure_ai)
+        tools_menu.add_command(label='将图纸加入对话',command=lambda:self.choose('source'))
+        tools_menu.add_separator()
+        for group,commands in (
+            ('建模与改型',(
+                ('手动建模参数',self.toggle_settings),('钣金建模',lambda:self.quick_task('sheet')),
+                ('滚筒建模',lambda:self.quick_task('roller')),('车件建模',lambda:self.quick_task('turned')),
+                ('方管建模',lambda:self.quick_task('tube')),('整机改型',lambda:self.quick_task('ql5050px')),
+                ('统一项目',lambda:self.quick_task('unified')),('参数化建模',self.open_parametric_modeling),
+                ('原件改型',self.open_existing_part_resize),
+            )),
+            ('核对与交付',(
+                ('整单预检',self.open_order_preflight),('图纸概览',self.open_dxf_overview),
+                ('钣金批量预检',self.open_sheet_batch_review),('改型闭环核验',self.open_resize_workbench),
+                ('尺寸试改预检',self.native_review),('三视图 / BOM',self.open_drawing),
+                ('项目交付 / 验收',self.open_delivery),
+            )),
+        ):
+            submenu=tk.Menu(tools_menu,tearoff=False)
+            for label,command in commands:
+                submenu.add_command(label=label,command=lambda fn=command: self._open_tool(fn))
+            tools_menu.add_cascade(label=group,menu=submenu)
+        tools_menu.add_separator()
+        for label,command in (('切换浅色或深色',self.toggle_theme),('设置',self.show_environment),
+                              ('运行记录',self.show_logs),('运行详情',self.toggle_details)):
+            tools_menu.add_command(label=label,command=command)
+
         workspace=tk.Frame(shell,bg=BG);workspace.pack(fill='both',expand=True)
         self.settings=tk.Frame(workspace,bg=WHITE,width=330,highlightbackground=LINE,highlightthickness=1)
         self.settings.pack_propagate(False)
         self._settings_layout(self.settings)
-        center=tk.Frame(workspace,bg=BG);center.pack(side='left',fill='both',expand=True,padx=20)
+        center=tk.Frame(workspace,bg=BG);center.pack(side='left',fill='both',expand=True)
         center.columnconfigure(0,weight=1);center.rowconfigure(0,weight=1)
         feed=tk.Frame(center,bg=BG);feed.grid(row=0,column=0,sticky='nsew')
         self.feed_canvas=tk.Canvas(feed,bg=BG,highlightthickness=0)
         self.feed_canvas.pack(side='left',fill='both',expand=True)
         scrollbar=ttk.Scrollbar(feed,orient='vertical',command=self.feed_canvas.yview)
         scrollbar.pack(side='right',fill='y')
-        def scroll_changed(first,last):
-            scrollbar.set(first,last)
-            if float(first)<=0 and float(last)>=1:scrollbar.pack_forget()
-            elif not scrollbar.winfo_manager():scrollbar.pack(side='right',fill='y')
-        self.feed_canvas.configure(yscrollcommand=scroll_changed)
-        self.conversation=tk.Frame(self.feed_canvas,bg=BG,padx=6,pady=24)
+        self.feed_canvas.configure(yscrollcommand=scrollbar.set)
+        self.conversation=tk.Frame(self.feed_canvas,bg=BG,padx=4,pady=12)
         feed_window=self.feed_canvas.create_window((0,0),window=self.conversation,anchor='nw')
-        def resize_feed(event):
-            self.feed_canvas.itemconfigure(feed_window,width=event.width)
-            if hasattr(self,'quick_buttons'):self._fit_workspace(event.width)
-        self.feed_canvas.bind('<Configure>',resize_feed)
-        self.conversation.bind('<Configure>',lambda e:self.feed_canvas.configure(scrollregion=self.feed_canvas.bbox('all')))
         self.welcome=tk.Frame(self.conversation,bg=BG)
-        self.welcome.pack(fill='x')
-        hero=tk.Frame(self.welcome,bg=WHITE,highlightbackground=LINE,highlightthickness=1)
-        hero.pack(fill='x');hero.columnconfigure(0,weight=1)
-        intro=tk.Frame(hero,bg=SURFACE,padx=28,pady=28);intro.grid(row=0,column=0,sticky='nsew')
-        self.title=self.label(intro,'拖入文件，直接生成',size=31,bold=True,justify='left',anchor='w')
-        self.title.pack(anchor='w')
-        self.description=self.label(intro,'DXF / DWG 转钣金模型 · SolidWorks 模型出三视图与 BOM',
-                                    color=INK2,wraplength=460,justify='left')
-        self.description.pack(anchor='w',pady=(14,16))
-        self.welcome_action=self.button(intro,'选择文件…',self.choose_generation_files,primary=True)
-        self.welcome_action.pack(anchor='w')
-        self.fold_study=tk.Canvas(hero,width=230,height=230,bg=WHITE,highlightthickness=0)
-        self.fold_study.grid(row=0,column=1,padx=(0,20),pady=22);self._draw_fold_study(self.fold_study)
-        self.label(self.welcome,'也可以从一项设计开始',size=10,bg=BG,color=INK3).pack(anchor='w',pady=(26,12))
-        quick=tk.Frame(self.welcome,bg=BG);quick.pack(fill='x');self.quick_buttons=[]
-        for column,(title,description,kind) in enumerate((
-                ('钣金建模  →','轮廓 · 孔 · 折弯','sheet'),
-                ('滚筒改型  →','总长 · 安装接口','roller'),
-                ('整机改型  →','参数 · 结构方案','ql5050px'))):
-            quick.columnconfigure(column,weight=1,uniform='quick')
-            button=self.button(quick,title+'\n'+description,lambda k=kind:self.quick_task(k))
-            button.configure(anchor='w',justify='left',pady=20,padx=16,highlightthickness=1)
-            # 彩色糖果卡改成灰阶分层：白底、1px 细线、悬停只升一级灰。
-            self._button_palette(button,SURFACE,INK,SURFACE2,SURFACE3,LINE_STRONG)
-            button.grid(row=0,column=column,sticky='ew',padx=(0,10) if column<2 else 0)
-            self.quick_buttons.append((button,title,description))
-        composer_wrap=tk.Frame(center,bg=BG,padx=6,pady=8);composer_wrap.grid(row=1,column=0,sticky='ew')
-        self.composer_panel=tk.Frame(composer_wrap,bg=SURFACE,highlightbackground=LINE_STRONG,highlightthickness=1,padx=18,pady=14)
-        self.composer_panel.pack(fill='x')
-        head=tk.Frame(self.composer_panel,bg=SURFACE);head.pack(fill='x',pady=(0,6))
-        self.label(head,'和设计助手聊聊',size=10,bold=True,color=INK).pack(side='left')
-        self.composer_mode_chip=self.label(head,'● 钣金建模',size=9,color=ACCENT,bg=SURFACE);self.composer_mode_chip.pack(side='right')
-        self.composer=tk.Text(self.composer_panel,height=3,width=1,wrap='word',relief='flat',bd=0,highlightthickness=0,
-              bg=WHITE,fg=INK,insertbackground=ACCENT,font=(self.family,10),padx=0,pady=4,undo=True,
-              spacing1=2,spacing2=2,spacing3=2)
+        self.welcome.pack(fill='x',pady=(108,28))
+        self.title=self.label(self.welcome,'今天想做什么？',size=27,bold=True,bg=BG)
+        self.title.pack()
+        self.description=self.label(self.welcome,'拖入图纸或 SolidWorks 模型，也可以直接描述你的设计需求。',
+                                    color=MUTED,bg=BG,wraplength=620,justify='center')
+        self.description.pack(pady=(12,0))
+        composer_wrap=tk.Frame(center,bg=BG,pady=8);composer_wrap.grid(row=1,column=0,sticky='ew')
+        self.composer_panel=tk.Frame(composer_wrap,bg=SURFACE,highlightbackground=LINE_STRONG,highlightthickness=1,padx=14,pady=9)
+        self.composer_panel.pack(fill='x',padx=20)
+        self.attachment=tk.StringVar(value='')
+        self.attachment_row=tk.Frame(self.composer_panel,bg=SURFACE)
+        self.attachment_label=self.label(self.attachment_row,'',textvariable=self.attachment,bg=SURFACE,color=INK2,
+                                         anchor='w',size=9)
+        self.attachment_label.pack(side='left')
+        remove=self.button(self.attachment_row,'移除',lambda:self.values['source'].set(''))
+        remove.configure(padx=7,pady=2)
+        remove.pack(side='left',padx=(6,0))
+        self.composer=tk.Text(self.composer_panel,height=2,width=1,wrap='word',relief='flat',bd=0,highlightthickness=0,
+              bg=SURFACE,fg=INK,insertbackground=ACCENT,font=(self.family,11),padx=2,pady=5,undo=True,
+              spacing1=1,spacing2=1,spacing3=2)
         self.composer.pack(fill='x')
-        self.placeholder='输入问题或设计需求，例如：分析这张图纸，帮我规划钣金建模。'
+        self.placeholder='说说你的需求，或把文件拖到这里'
         self.composer.insert('1.0',self.placeholder);self.composer.configure(fg=MUTED);self.placeholder_visible=True
+        self.composer.edit_modified(False)
         self.composer.bind('<FocusIn>',self._composer_focus);self.composer.bind('<FocusOut>',self._composer_blur)
         self.composer.bind('<Key>',self._composer_key)
-        self.composer.bind('<Return>',lambda e:self.send_instruction())
+        self.composer.bind('<<Modified>>',self._composer_changed)
+        self.composer.bind('<Return>',self._send_on_return)
         self.composer.bind('<Shift-Return>',lambda e:None)
-        self.composer.bind('<Control-Return>',lambda e:self.send_instruction())
-        self.composer.bind('<Command-Return>',lambda e:self.send_instruction())
-        tools=tk.Frame(self.composer_panel,bg=WHITE);tools.pack(fill='x',pady=(10,0))
-        self.send_button=self.button(tools,'发送  ↑',self.send_instruction,primary=True)
-        self.send_button.configure(padx=16,pady=6);self.send_button.pack(side='right')
-        self.label(tools,'↵ 发送 · ⇧↵ 换行',size=9,bg=WHITE,color=INK3).pack(side='right',padx=(0,12))
-        attach=self.button(tools,'＋ 添加到对话',lambda:self.choose('source'));attach.configure(padx=10,pady=6);attach.pack(side='left')
-        self.generate_button=self.button(tools,'选择文件生成',self.choose_generation_files)
-        self.generate_button.pack(side='left',padx=(8,0))
-        self.attachment=tk.StringVar(value='')
-        self.attachment_label=tk.Label(tools,textvariable=self.attachment,bg=WHITE,fg=MUTED,font=(self.family,9),width=1,anchor='w')
-        self.attachment_label.pack(side='left',padx=8,fill='x',expand=True)
-        footer=tk.Frame(composer_wrap,bg=BG);footer.pack(fill='x',pady=(9,0))
-        self.label(footer,'先审核方案，再执行模型修改。',size=9,bg=BG,color=MUTED).pack(side='left')
-        self.label(footer,'Enter 发送 · Shift + Enter 换行',size=9,bg=BG,color=INK3).pack(side='right')
-        state_line=tk.Frame(center,bg=BG,padx=6,pady=5);state_line.grid(row=2,column=0,sticky='ew')
-        self.detail_button=self.button(state_line,'运行详情',self.toggle_details);self.detail_button.configure(pady=5);self.detail_button.pack(side='right')
-        self.status_dot=tk.Canvas(state_line,width=10,height=10,bg=BG,highlightthickness=0)
-        self.status_dot.pack(side='left',padx=(0,8));self._status_dot_item=self.status_dot.create_oval(1,1,9,9,fill=OK,outline='')
-        tk.Label(state_line,textvariable=self.status,bg=BG,fg=MUTED,font=(self.family,9),width=1,anchor='w').pack(side='left',fill='x',expand=True)
+        self.composer.bind('<Control-Return>',self._send_on_return)
+        self.composer.bind('<Command-Return>',self._send_on_return)
+        tools=tk.Frame(self.composer_panel,bg=SURFACE);tools.pack(fill='x',pady=(4,0))
+        self.send_button=self.button(tools,'发送 ↑',self.send_instruction,primary=True)
+        self.send_button.configure(padx=14,pady=5);self.send_button.pack(side='right')
+        self.generate_button=self.button(tools,'＋ 文件',self.choose_generation_files)
+        self.generate_button.configure(padx=12,pady=5);self.generate_button.pack(side='left')
+        self.ai_chip=self.label(tools,self._ai_chip_text(),size=9,color=MUTED,bg=SURFACE)
+        self.ai_chip.pack(side='left',padx=(10,0))
+        state_line=tk.Frame(composer_wrap,bg=BG);state_line.pack(fill='x',padx=20,pady=(5,0))
+        self.status_dot=tk.Canvas(state_line,width=7,height=7,bg=BG,highlightthickness=0)
+        self.status_dot.pack(side='left',padx=(0,6));self._status_dot_item=self.status_dot.create_oval(0,0,6,6,fill=OK,outline='')
+        self.label(state_line,'',textvariable=self.status,bg=BG,color=MUTED,size=9,anchor='w').pack(side='left')
+        self.label(state_line,'Enter 发送 · Shift+Enter 换行',bg=BG,color=MUTED,size=9).pack(side='right')
         self.progress=ttk.Progressbar(center,mode='indeterminate')
         self.detail_window=None;self.log_widget=None
         self._queue_layout()
         self._sync_buttons()
+
+        def resize_feed(event):
+            width=max(1,min(780,event.width-48))
+            pad=max(12,(event.width-width)//2)
+            self.feed_canvas.coords(feed_window,pad,0)
+            self.feed_canvas.itemconfigure(feed_window,width=width)
+            self.composer_panel.pack_configure(padx=pad)
+            state_line.pack_configure(padx=pad)
+            self._fit_workspace(width)
+        self.feed_canvas.bind('<Configure>',resize_feed)
+        self.conversation.bind('<Configure>',lambda e:self.feed_canvas.configure(scrollregion=self.feed_canvas.bbox('all')))
         from ui.file_drop import enable_file_drop
         try:
             self.file_drop = enable_file_drop(self.root,
-                (intro,self.title,self.description,self.welcome_action,self.fold_study,self.feed_canvas,self.generate_button),
+                (self.welcome,self.title,self.description,self.feed_canvas,self.composer_panel,self.composer,self.generate_button),
                 self.accept_generation_files)
         except (OSError,self.tk.TclError) as error:
             self.journal.exception('file_drop_unavailable',error)
-            self.file_drop = None
+            self.file_drop=None
         if self.file_drop is None:
-            self.title.configure(text='选择文件生成')
+            self.description.configure(text='用「＋ 文件」选择图纸或模型，也可以直接描述你的设计需求。')
 
     def _settings_layout(self,parent):
         tk,ttk=self.tk,self.ttk
@@ -983,24 +911,16 @@ class Workbench:
         if hasattr(self,'attachment'):
             name=Path(self.values['source'].get()).name
             self.attachment.set(name if len(name)<28 else name[:25]+'…')
-            self.context.set(name or '新设计任务')
+            self.context.set(name)
+            if name and not self.attachment_row.winfo_manager():
+                self.attachment_row.pack(fill='x',before=self.composer,pady=(0,4))
+            elif not name:self.attachment_row.pack_forget()
 
     def switch_mode(self,kind):
         if self.state['busy']:return
-        self.values['kind'].set(kind);self.form_title.configure(text=MODES[kind][0]);self.description.configure(text=MODES[kind][1])
-        if hasattr(self,'breadcrumb'):self.breadcrumb.configure(text=f'设计空间  /  {MODES[kind][0]}')
-        if hasattr(self,'composer_mode_chip'):self.composer_mode_chip.configure(text=f'● {MODES[kind][0]}')
+        self.values['kind'].set(kind);self.form_title.configure(text=MODES[kind][0])
         self.part_selector.grid_remove() if kind=='ql5050px' else self.part_selector.grid()
         if kind!='ql5050px':self.part_selector.set({'sheet':'钣金零件','roller':'滚筒零件','turned':'车削零件','tube':'方管零件','parametric':'目标包络'}[kind])
-        active='sheet' if kind in {'roller','turned','tube'} else kind
-        for key,button in self.nav_buttons.items():
-            on=key==active;button._sw_marker=on
-            self._button_palette(button,ACCENT_SOFT if on else NAV,
-                                 ACCENT if on else INK2,
-                                 ACCENT_SOFT if on else NAV_ACTIVE,
-                                 ACCENT_SOFT if on else SURFACE3,
-                                 ACCENT_SOFT if on else NAV)
-            button.configure(font=(self.family,10,'bold' if key==active else 'normal'))
         geometry=kind in {'sheet','roller','turned','tube'}
         self.source_label.configure(text='图纸工作副本' if geometry else '项目配置 · JSON')
         self.output_label.configure(text='新零件 · SLDPRT' if geometry else '新输出目录')
@@ -1122,15 +1042,14 @@ class Workbench:
         self.sheet_preview_button.configure(state='disabled' if busy or self.sheet_preview_running else 'normal')
         self.queue_button.configure(text=f'批处理记录 · {len(self.state["jobs"])}' if has_jobs else '批处理记录')
         self.generate_button.configure(state='disabled' if busy else 'normal')
-        self.welcome_action.configure(state='disabled' if busy else 'normal')
-        self.send_button.configure(state='disabled' if busy else 'normal',text='停止回复  ■' if self.ai_busy else '发送  ↑')
+        self.new_task_button.configure(state='disabled' if busy else 'normal')
+        self._sync_send_button()
         self.add_button.configure(state='disabled' if busy else 'normal')
         self.run_current_button.configure(state='disabled' if busy else 'normal')
         self.start_button.configure(state='normal' if has_jobs and not busy else 'disabled')
         self.clear_button.configure(state='disabled' if busy or not self.table.get_children() else 'normal')
         self.stop_button.configure(state='normal' if busy else 'disabled')
         self.native_button.configure(state='disabled' if busy else 'normal')
-        for button in self.nav_buttons.values():button.configure(state='disabled' if busy else 'normal')
         for widget,normal in self.inputs:widget.configure(state='disabled' if busy else normal)
         flat=self.flat_only.get() and self.values['kind'].get()=='sheet'
         for key in ('radius','angle','k_factor'):
@@ -1280,7 +1199,6 @@ class Workbench:
         self.settings_open=not self.settings_open
         if self.settings_open:self.settings.pack(side='right',fill='y',before=self.settings.master.winfo_children()[-1])
         else:self.settings.pack_forget()
-        self.settings_button.configure(text='收起参数' if self.settings_open else '任务参数')
 
     def show_queue(self):
         self.queue_window.deiconify();self.queue_window.lift()
@@ -1309,7 +1227,30 @@ class Workbench:
         self.chat_cards=[];self.saved_messages=[];self.restored_history=[];self.ai_pending_card=None;self.last_request=None
         for key in ('source','output','thickness','radius','angle','k_factor'):self.values[key].set('')
         self.composer.delete('1.0','end');self.placeholder_visible=False;self._composer_blur()
-        self.welcome.pack(fill='x');self.feed_canvas.yview_moveto(0);self.status.set('就绪');self._save_workspace()
+        self.welcome.pack(fill='x',pady=(108,28));self.feed_canvas.yview_moveto(0);self.status.set('就绪');self._save_workspace()
+
+    def _send_on_return(self,_event=None):
+        from ui.windows_ime import is_composing
+        if self.ai_busy or is_composing(self.composer.winfo_id()):
+            return 'break'
+        return self.send_instruction()
+
+    def _sync_send_button(self):
+        has_text=not self.placeholder_visible and bool(self.composer.get('1.0','end-1c').strip())
+        self.send_button.configure(
+            state='normal' if not self.state['busy'] and (has_text or self.ai_busy) else 'disabled',
+            text='停止 ■' if self.ai_busy else '发送 ↑')
+
+    def _composer_changed(self,_event=None):
+        if not self.composer.edit_modified():return
+        self.composer.edit_modified(False)
+        self._resize_composer()
+        self._sync_send_button()
+
+    def _resize_composer(self):
+        lines=self.composer.count('1.0','end-1c','displaylines')
+        height=max(2,min(6,1+(lines[0] if lines else 0)))
+        if int(self.composer.cget('height'))!=height:self.composer.configure(height=height)
 
     def _composer_focus(self,event=None):
         self.composer_panel.configure(highlightbackground=ACCENT)
@@ -1342,15 +1283,15 @@ class Workbench:
         self.status.set('请填写本次建模参数 · 尚未生成模型')
 
     def add_message(self,title,body,*,request=None,overview_source=None,next_task=None,output_dir=None,model_path=None,result_entries=None,tube_handoff=None,rt_handoff=None,frame_review=None):
+        stick_to_end=self.feed_canvas.yview()[-1]>=.98 or title=='你'
         self.welcome.pack_forget()
         mine=title=='你'
-        background=ACCENT_SOFT if mine else SURFACE
-        card=self.tk.Frame(self.conversation,bg=background,padx=22,pady=16,highlightbackground=LINE_STRONG if mine else LINE,highlightthickness=1)
-        card.pack(anchor='e' if mine else 'w',pady=(0,14),padx=(60,6) if mine else (6,60));self.chat_cards.append(card)
-        icon = '👤 ' if mine else ('✦ ' if title in {'设计助手','AI 回复未完成'} else ('✓ ' if '完成' in title else ('⏳ ' if '待审核' in title else '📋 ')))
-        display_title = title if title.startswith(('👤','✦','✓','⏳','⚠️','📋')) else (icon + title)
-        title_label=self.label(card,display_title,size=10,bold=True,color=ACCENT,bg=background)
-        title_label.pack(anchor='w',pady=(0,6))
+        background=ACCENT_SOFT if mine else BG
+        card=self.tk.Frame(self.conversation,bg=background,padx=14,pady=10,highlightthickness=0)
+        card.pack(anchor='e' if mine else 'w',pady=(0,13),padx=(62,3) if mine else (3,26))
+        self.chat_cards.append(card)
+        title_label=self.label(card,title,size=9,bold=True,color=ACCENT,bg=background)
+        if not mine:title_label.pack(anchor='w',pady=(0,5))
         width=self._bubble_wrap(self.feed_canvas.winfo_width())
         body_label=self.label(card,body,size=10,bg=background,justify='left',anchor='w',wraplength=width,cursor='xterm')
         body_label.pack(anchor='w',fill='x',pady=(2,0))
@@ -1387,7 +1328,8 @@ class Workbench:
             self.button(card,'转入滚筒/车件定长改型',lambda h=dict(rt_handoff):self.handoff_roller_turned_to_parametric(**h)).pack(anchor='w',pady=(8,0))
         if isinstance(frame_review,dict):
             self.button(card,'核对对称件孔位方向',lambda f=dict(frame_review):self.open_sheet_frame_review(**f)).pack(anchor='w',pady=(8,0))
-        self.root.update_idletasks();self.feed_canvas.yview_moveto(1)
+        self.root.update_idletasks()
+        if stick_to_end:self.feed_canvas.yview_moveto(1)
         if body=='正在思考，请稍候…':
             self._ai_pending_label=body_label
         else:
@@ -2533,7 +2475,6 @@ def run(initial_config=None):
     root=None
     try:
         root=tk.Tk();view=Workbench(root)
-        root.title('')
         view.restore_workspace(WorkspaceStore())
         if initial_config is not None:
             from ai_assistant import AssistantSession

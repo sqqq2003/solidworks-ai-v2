@@ -67,13 +67,34 @@ class DesktopUITests(unittest.TestCase):
         for widget in (self.view.run_current_button,self.view.generate_button,self.view.send_button,self.view.composer):
             self.assertTrue(widget.winfo_ismapped())
             self.assertLessEqual(widget.winfo_rooty()+widget.winfo_height(),self.root.winfo_rooty()+700)
-        button,_,_=self.view.quick_buttons[0]
+        button=self.view.generate_button
         button.event_generate('<Enter>');self.root.update()
         self.assertEqual(button.cget('bg'),button.hover_bg)
         button.event_generate('<Leave>');self.root.update()
         self.assertEqual(button.cget('bg'),button.idle_bg)
         button.configure(state='disabled');button.event_generate('<Enter>');self.root.update()
         self.assertEqual(button.cget('bg'),button.idle_bg)
+
+    def test_composer_grows_and_keeps_enter_for_ime(self):
+        self.assertEqual(str(self.view.send_button.cget('state')),'disabled')
+        self.view._composer_focus()
+        self.view.composer.insert('1.0','第一行\n第二行\n第三行\n第四行')
+        self.root.update()
+        self.assertEqual(str(self.view.send_button.cget('state')),'normal')
+        self.assertGreaterEqual(int(self.view.composer.cget('height')),4)
+        with patch('ui.windows_ime.is_composing',return_value=True), patch.object(self.view,'send_instruction') as send:
+            self.assertEqual(self.view._send_on_return(),'break')
+            send.assert_not_called()
+        with patch('ui.windows_ime.is_composing',return_value=False), patch.object(self.view,'send_instruction') as send:
+            self.view._send_on_return()
+            send.assert_called_once()
+            send.reset_mock()
+            self.view.ai_busy=True
+            try:
+                self.assertEqual(self.view._send_on_return(),'break')
+                send.assert_not_called()
+            finally:
+                self.view.ai_busy=False
 
     def test_default_chat_uses_magpie_and_keeps_conversation_session(self):
         import time
@@ -194,7 +215,7 @@ class DesktopUITests(unittest.TestCase):
             ct.memmove(memory,data,len(data))
             kernel.GlobalUnlock(handle)
             with patch.object(self.view,'_prepare_direct_sheets') as start:
-                user.SendMessageW(self.view.welcome_action.winfo_id(),0x0233,handle,0)
+                user.SendMessageW(self.view.composer.winfo_id(),0x0233,handle,0)
                 self.root.update()
             start.assert_called_once_with(tuple(path.resolve() for path in files),str(exe))
 
