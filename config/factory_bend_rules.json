@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "units": "mm",
+  "selection_material": "本厂固定工艺（材料牌号待确认）",
+  "selection_process": "本厂-R1-90度-每弯扣除",
+  "material_grade_confirmed": false,
+  "rules": [
+    {"id":"factory-t2-r1-a90","material":"本厂固定工艺（材料牌号待确认）","process":"本厂-R1-90度-每弯扣除","thickness_mm":2,"radius_mm":1,"angle_degrees":90,"deduction_mm":3.3,"direction":"both","position":"centerline","per_bend":true,"source":"用户2026-11-12本会话确认的本厂固定扣除表；材料牌号未提供","confirmed":true,"ba_crosscheck_mm":2.7,"k_crosscheck_approx":0.36},
+    {"id":"factory-t3-r1-a90","material":"本厂固定工艺（材料牌号待确认）","process":"本厂-R1-90度-每弯扣除","thickness_mm":3,"radius_mm":1,"angle_degrees":90,"deduction_mm":5.0,"direction":"both","position":"centerline","per_bend":true,"source":"用户2026-11-12本会话确认的本厂固定扣除表；材料牌号未提供","confirmed":true,"ba_crosscheck_mm":3.0,"k_crosscheck_approx":0.30},
+    {"id":"factory-t4-r1-a90","material":"本厂固定工艺（材料牌号待确认）","process":"本厂-R1-90度-每弯扣除","thickness_mm":4,"radius_mm":1,"angle_degrees":90,"deduction_mm":6.8,"direction":"both","position":"centerline","per_bend":true,"source":"用户2026-11-12本会话确认的本厂固定扣除表；材料牌号未提供","confirmed":true,"ba_crosscheck_mm":3.2,"k_crosscheck_approx":0.26}
+  ]
+}
