@@ -49,6 +49,7 @@ results/*
 
 runtime/
 reports/
+out/
 
 # Generated local CLI logs
 src/logs/
