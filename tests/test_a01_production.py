@@ -183,11 +183,12 @@ class ProductionTests(unittest.TestCase):
 
     def test_native_mate_uses_mark_one_and_equal_distance_limits(self):
         driver=A01ProductionDriver(None,self.root);driver.guard=MagicMock()
-        model=MagicMock();model.FeatureByName.return_value=None
+        assembly=MagicMock();feature=MagicMock()
+        model=MagicMock();model.FeatureByName.side_effect=[None,feature]
+        model.ConfigurationManager=NS(ActiveConfiguration=NS(Name='Default'))
         model.Extension.GetObjectByPersistReference3.return_value=MagicMock()
         driver.open_document=MagicMock(return_value=model);driver.close_document=MagicMock()
         driver.verify_references=MagicMock();driver._save=MagicMock()
-        assembly=MagicMock();feature=MagicMock()
         registry={'references':[dict(id=n,entity_type='face',persistent_reference_base64=t)
                                 for n,t in [('a','AQID'),('b','BAUG')]]}
         mate=dict(id='distance1',type='distance',alignment=0,references=['a','b'],distance_mm=10)
@@ -204,6 +205,7 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(len(args),15)
         self.assertEqual(feature.Name,'distance1')
         self.assertEqual(result[0]['feature_error'],0)
+        self.assertTrue(result[0]['found_after_reopen'])
         driver._save.assert_called_once_with(model)
 
     def test_native_feature_warning_return_is_not_error_code(self):

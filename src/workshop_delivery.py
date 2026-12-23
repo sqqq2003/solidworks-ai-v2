@@ -17,7 +17,7 @@ FOLDERS = {
 }
 ROLES = {
     'cutting': {'.dxf'}, 'bend_reference': {'.dxf'},
-    'drawing': {'.pdf', '.slddrw'}, 'bom': {'.csv', '.xlsx'},
+    'drawing': {'.pdf', '.slddrw', '.dxf'}, 'bom': {'.csv', '.xlsx'},
     'cut_list': {'.csv', '.xlsx', '.pdf'}, 'notes': {'.pdf', '.txt'},
     'model': {'.sldprt', '.sldasm'},
 }
@@ -123,6 +123,13 @@ def build_workshop_package(manifest, source_root, destination):
             lines.extend(['', '待补充'])
             lines.extend(f"{row.get('part_id') or row.get('path') or ''}  {row.get('missing') or row.get('code')}"
                          for row in issues)
+        folder_counts: dict[str, int] = {}
+        for _, target, _ in entries:
+            top_folder = target.parts[0] if target.parts else ''
+            folder_counts[top_folder] = folder_counts.get(top_folder, 0) + 1
+        lines.extend(['', '工序目录归档汇总'])
+        for folder_name, cnt in sorted(folder_counts.items()):
+            lines.append(f'{folder_name}  {cnt} 份文件')
         (staging / '车间交付说明.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8-sig')
         # Reserve the operator-selected name so a concurrent job cannot replace it.
         output.mkdir(exist_ok=False)

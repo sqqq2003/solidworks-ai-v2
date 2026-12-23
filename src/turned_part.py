@@ -711,6 +711,9 @@ def generate_turned_part(
     saved = False
     model = None
     post_save_error = None
+    body_error = None
+    result_path = None
+    release_error = None
     try:
         # The task STA already owns the apartment. A nested CoUninitialize
         # drops that count and the next call sees a dead proxy.
@@ -1056,10 +1059,10 @@ def generate_turned_part(
         ):
             lease.rename_owned(document_title, rebound_title)
         document_title = rebound_title
-        return str(output)
+        result_path = str(output)
+    except Exception as error:
+        body_error = error
     finally:
-        import sys
-        release_error = None
         keep_previous = False
         try:
             if lease is not None:
@@ -1089,25 +1092,35 @@ def generate_turned_part(
                 lease.keep_application_open = keep_previous
             if com_initialized:
                 pythoncom.CoUninitialize()
-        kept = finish_turned_generation(
-            output,
-            saved=saved,
-            lease=lease,
-            post_save_error=post_save_error,
-            release_error=release_error,
+    from owned_document_lifetime import cleanup_mentions_foreign_documents
+
+    kept = finish_turned_generation(
+        output,
+        saved=saved,
+        lease=lease,
+        post_save_error=post_save_error,
+        release_error=release_error,
+    )
+    foreign_err = (
+        body_error if cleanup_mentions_foreign_documents(body_error)
+        else release_error if cleanup_mentions_foreign_documents(release_error)
+        else None
+    )
+    if foreign_err is not None:
+        raise foreign_err
+    if kept is not None and (body_error is not None or post_save_error is not None or release_error is not None):
+        import logging
+        logging.getLogger(__name__).warning(
+            "turned part kept after post-save COM failure; "
+            "ExitApp was not called: %s",
+            post_save_error or release_error or body_error,
         )
-        pending = sys.exc_info()[1]
-        if kept is not None and (pending is not None or post_save_error is not None or release_error is not None):
-            import logging
-            logging.getLogger(__name__).warning(
-                "turned part kept after post-save COM failure; "
-                "ExitApp was not called: %s",
-                post_save_error or release_error or pending,
-            )
-        if kept is not None and pending is not None:
-            return kept
-        if release_error is not None and pending is None and kept is None:
-            raise release_error
+        return kept
+    if body_error is not None:
+        raise body_error
+    if release_error is not None and kept is None:
+        raise release_error
+    return result_path or str(output)
 
 
 def _front_plane(planes):

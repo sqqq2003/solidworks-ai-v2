@@ -9,10 +9,12 @@ def run_batch(sw_exe,repeat,directory,*,timeout=330,popen=subprocess.Popen):
     results=[]
     for index in range(repeat):
         attempt=root/f'attempt-{index+1:03d}';attempt.mkdir()
-        command=[sys.executable,'-X','utf8',str(Path(__file__).with_name('run_recovery.py')),
+        from runtime_env_selector import resolve_cli_python,subprocess_hidden_kwargs
+        command=[resolve_cli_python(sys.executable),'-X','utf8',str(Path(__file__).with_name('run_recovery.py')),
                  '--sw-exe',str(sw_exe),'--repeat','1']
         with (attempt/'stdout.json').open('w',encoding='utf-8') as out,(attempt/'stderr.log').open('w',encoding='utf-8') as err:
-            process=popen(command,stdout=out,stderr=err,shell=False)
+            popen_kw = subprocess_hidden_kwargs() if popen is subprocess.Popen else {}
+            process=popen(command,stdout=out,stderr=err,shell=False,**popen_kw)
             try:code=process.wait(timeout=timeout);running=False
             except subprocess.TimeoutExpired:code=None;running=True
         row={'index':index+1,'worker_pid':process.pid,'returncode':code,'worker_may_be_running':running,

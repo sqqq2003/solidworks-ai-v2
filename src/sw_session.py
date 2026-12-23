@@ -632,6 +632,45 @@ def _win_mutex_release(resource: Any) -> None:
     kernel32.CloseHandle(handle)
 
 
+def is_os_writer_lock_held() -> bool:
+    """Non-blocking probe of whether another thread/process holds the SolidWorks OS writer mutex."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenMutexW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel32.OpenMutexW.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+    kernel32.ReleaseMutex.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    _SYNCHRONIZE = 0x00100000
+    _SYNCHRONIZE_MODIFY = 0x00100001
+    _WAIT_OBJECT_0 = 0x00000000
+    _WAIT_ABANDONED = 0x00000080
+    _WAIT_TIMEOUT = 0x00000102
+
+    handle = kernel32.OpenMutexW(_SYNCHRONIZE_MODIFY, False, _WRITER_MUTEX_NAME)
+    if not handle:
+        handle = kernel32.OpenMutexW(_SYNCHRONIZE, False, _WRITER_MUTEX_NAME)
+    if not handle:
+        return False
+    try:
+        result = int(kernel32.WaitForSingleObject(handle, 0))
+        if result == _WAIT_TIMEOUT:
+            return True
+        if result in (_WAIT_OBJECT_0, _WAIT_ABANDONED):
+            kernel32.ReleaseMutex(handle)
+        return False
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def run_on_task_sta(fn: Callable, *, timeout: float, task_name: str = "sw-task",
                     durable_attempt: tuple | None = None) -> Any:
     """Run ``fn`` on the single task STA. The caller waits at most ``timeout``.

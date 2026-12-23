@@ -6,8 +6,12 @@ def generation_inputs(files):
     paths = tuple(dict.fromkeys(Path(value).expanduser().resolve(strict=True) for value in files))
     if not paths:
         raise ValueError('请选择要生成的文件。')
+    if len(paths) == 1 and paths[0].is_dir():
+        return 'order_folder', paths
+    if any(path.is_dir() for path in paths):
+        raise ValueError('一次仅支持拖入一个订单文件夹，或拖入同类型图纸/模型文件。')
     if any(not path.is_file() for path in paths):
-        raise ValueError('请拖入图纸或模型文件。文件夹可以在「整单预检」里打开。')
+        raise ValueError('请拖入图纸、模型文件或订单文件夹。')
     suffixes = {path.suffix.casefold() for path in paths}
     if suffixes <= {'.dxf', '.dwg'}:
         return 'sheet', paths

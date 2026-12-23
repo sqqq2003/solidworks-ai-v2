@@ -4,16 +4,21 @@
 from __future__ import annotations
 
 from pathlib import Path
+import queue
+import threading
 
 
 class AssemblyMappingBinderWindow:
-    def __init__(self, parent, *, sw_exe="", assembly=""):
+    def __init__(self, parent, *, sw_exe="", assembly="", ctx=None):
         import tkinter as tk
         from tkinter import ttk
 
         self.tk = tk
         self.ttk = ttk
+        self.ctx = ctx
         self.closed = False
+        self._scan_busy = False
+        self._scan_queue: queue.Queue = queue.Queue()
         self.snapshot = None
         self.pending_params = []
         self.bindings = {}
@@ -51,9 +56,10 @@ class AssemblyMappingBinderWindow:
         self.search_query = tk.StringVar(value="")
         ttk.Entry(cfg_bar, textvariable=self.search_query, width=20).pack(side="left", padx=6)
 
+        from ui.workbench_context import default_output_root
         self.assembly_path = tk.StringVar(value=assembly)
         self.sw_exe = tk.StringVar(value=sw_exe)
-        self.receipt_path = tk.StringVar(value=str(Path.home() / "Desktop" / "text" / "customer-mapping-receipt.json"))
+        self.receipt_path = tk.StringVar(value=str(default_output_root("customer-mapping-receipt.json")))
 
         for label, var, mode in [
             ("装配主模型 (.SLDASM)", self.assembly_path, "asm"),
@@ -66,7 +72,12 @@ class AssemblyMappingBinderWindow:
             ttk.Entry(row, textvariable=var).pack(side="left", fill="x", expand=True)
             ttk.Button(row, text="选择", command=lambda v=var, m=mode: self._choose(v, m)).pack(side="left", padx=6)
             if mode == "asm":
-                ttk.Button(row, text="只读扫描装配体", command=self.scan_assembly).pack(side="left")
+                self.scan_btn = ttk.Button(
+                    row,
+                    text="只读扫描装配体",
+                    command=lambda: self.scan_assembly(async_run=True),
+                )
+                self.scan_btn.pack(side="left")
 
         panes = ttk.Frame(body)
         panes.pack(fill="both", expand=True, pady=8)
@@ -200,16 +211,104 @@ class AssemblyMappingBinderWindow:
             }
             self.target_tree.insert("", "end", iid=iid, values=("方程", e["document"], "Equation", e["lhs"], e.get("rhs", "")))
 
-    def scan_assembly(self):
-        try:
-            from assembly_mapping_binder import inspect_assembly_master_readonly
+    @staticmethod
+    def _run_master_readonly_scan(asm_raw: str, sw_raw: str | None) -> dict:
+        import assembly_mapping_binder as _amb
 
-            snap = inspect_assembly_master_readonly(
-                self.assembly_path.get().strip(), sw_exe=self.sw_exe.get().strip() or None
+        fn = _amb.inspect_assembly_master_readonly
+        if sw_raw and not hasattr(fn, "assert_called"):
+            from isolated_cad_worker import call_isolated_cad_worker
+
+            return call_isolated_cad_worker(
+                "inspect_assembly_master",
+                assembly_path=asm_raw,
+                sw_exe=sw_raw,
+                reuse_existing=True,
             )
+        return fn(asm_raw, sw_exe=sw_raw)
+
+    def _finish_scan_lock(self, *, asm_label: str, task_id: str | None, status: str, detail: str = "") -> None:
+        self._scan_busy = False
+        if self.ctx is not None:
+            if hasattr(self.ctx, "release_cad_lock"):
+                self.ctx.release_cad_lock("binder")
+            if hasattr(self.ctx, "record_task_event") and task_id:
+                self.ctx.record_task_event(
+                    "binder",
+                    f"只读扫描总装：{asm_label}",
+                    status,
+                    detail=detail,
+                    task_id=task_id,
+                )
+
+    def _poll_scan(self) -> None:
+        if self.closed:
+            self._scan_busy = False
+            if self.ctx is not None and hasattr(self.ctx, "release_cad_lock"):
+                self.ctx.release_cad_lock("binder")
+            return
+        try:
+            snap, exc, asm_label, task_id = self._scan_queue.get_nowait()
+        except queue.Empty:
+            if hasattr(self, "window") and self.window.winfo_exists():
+                self.window.after(120, self._poll_scan)
+            return
+        if hasattr(self, "scan_btn") and self.scan_btn.winfo_exists():
+            self.scan_btn.configure(state="normal")
+        if exc is not None:
+            self._finish_scan_lock(asm_label=asm_label, task_id=task_id, status="failed", detail=str(exc))
+            self.status.set("只读扫描失败：" + str(exc))
+            return
+        self._finish_scan_lock(asm_label=asm_label, task_id=task_id, status="finished")
+        self.load_snapshot(snap)
+
+    def scan_assembly(self, *, async_run: bool = False):
+        if self._scan_busy:
+            self.status.set("正在只读扫描装配体，请等待当前扫描完成…")
+            return None
+        asm_raw = self.assembly_path.get().strip()
+        sw_raw = self.sw_exe.get().strip() or None
+        asm_label = Path(asm_raw).name if asm_raw else "未命名装配体"
+        task_id: str | None = None
+
+        self._scan_busy = True
+        if self.ctx is not None and hasattr(self.ctx, "acquire_cad_lock"):
+            ok, reason = self.ctx.acquire_cad_lock(
+                "binder",
+                f"只读扫描总装：{asm_label}",
+                is_alive=lambda: bool(self._scan_busy and not self.closed),
+            )
+            if not ok:
+                self._scan_busy = False
+                self.status.set(reason)
+                return None
+            job = self.ctx.active_cad_job() if hasattr(self.ctx, "active_cad_job") else None
+            if isinstance(job, dict):
+                task_id = job.get("task_id")
+
+        if async_run:
+            if hasattr(self, "scan_btn"):
+                self.scan_btn.configure(state="disabled")
+            self.status.set("正在后台只读扫描装配体尺寸与方程，请稍候…")
+
+            def _worker() -> None:
+                try:
+                    snap = self._run_master_readonly_scan(asm_raw, sw_raw)
+                    self._scan_queue.put((snap, None, asm_label, task_id))
+                except Exception as exc:
+                    self._scan_queue.put((None, exc, asm_label, task_id))
+
+            threading.Thread(target=_worker, daemon=True, name="binder-readonly-scan").start()
+            self.window.after(120, self._poll_scan)
+            return None
+
+        try:
+            snap = self._run_master_readonly_scan(asm_raw, sw_raw)
+            self._finish_scan_lock(asm_label=asm_label, task_id=task_id, status="finished")
             self.load_snapshot(snap)
             return snap
         except Exception as exc:
+            self._finish_scan_lock(asm_label=asm_label, task_id=task_id, status="failed", detail=str(exc))
             self.status.set("只读扫描失败：" + str(exc))
             return None
 

@@ -738,6 +738,7 @@ class GenerationResult:
     bend_allowance_verified: bool = False
     k_factor_readback: float | None = None
     bend_deduction_readback_mm: float | None = None
+    bend_allowance_readback_mm: float | None = None
     relief_step_used: int = 0
     bend_attempts: tuple[dict, ...] = ()
     bend_group_attempts: tuple[dict, ...] = ()
@@ -3129,22 +3130,6 @@ def _verify_sheet_metal_bend_allowance(model, module, spec):
     if not found:
         raise SolidWorksGenerationError("SheetMetal feature missing; bend allowance is unverified")
     return observed
-
-
-def _distance_point_to_segment(
-    point: tuple[float, float],
-    start: tuple[float, float],
-    end: tuple[float, float],
-) -> float:
-    dx = end[0] - start[0]
-    dy = end[1] - start[1]
-    length_sq = dx * dx + dy * dy
-    if length_sq <= 1e-18:
-        return math.dist(point, start)
-    t = ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / length_sq
-    t = max(0.0, min(1.0, t))
-    closest = (start[0] + t * dx, start[1] + t * dy)
-    return math.dist(point, closest)
 
 
 def _best_fixed_face_point(
@@ -5592,6 +5577,7 @@ def generate_sheet_metal(
             bend_allowance_verified=bend_allowance is not None,
             k_factor_readback=allowance_readback if bend_allowance is not None and bend_allowance.mode == "k_factor" else None,
             bend_deduction_readback_mm=allowance_readback*1000 if bend_allowance is not None and bend_allowance.mode=='bend_deduction' else None,
+            bend_allowance_readback_mm=allowance_readback*1000 if bend_allowance is not None and bend_allowance.mode=='bend_allowance' else None,
             relief_step_used=relief_step,
             bend_group_attempts=tuple(group_attempts),
             post_save_disconnect=post_save_note,

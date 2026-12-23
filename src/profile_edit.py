@@ -496,6 +496,47 @@ def _primitive_inside_outer(
     return hits and distance <= max(pad, 0.25)
 
 
+def _hole_clear_of_bends(
+    orig_hole: Primitive,
+    new_hole: Primitive,
+    bend_pairs: list[tuple[Primitive, Primitive]],
+) -> bool:
+    """确认保持孔径后孔/槽未接触或跨过折弯线。"""
+    capsule = _hole_capsule(new_hole)
+    if capsule is None:
+        return False
+    a, b, radius = capsule
+    orig_ref = _hole_reference_point(orig_hole)
+    new_ref = _hole_reference_point(new_hole)
+    if orig_ref is None or new_ref is None:
+        return False
+    tol = 1e-6
+    for orig_bend, new_bend in bend_pairs:
+        if len(orig_bend.points) < 2 or len(new_bend.points) < 2:
+            continue
+        nb0 = (float(new_bend.points[0][0]), float(new_bend.points[0][1]))
+        nb1 = (float(new_bend.points[-1][0]), float(new_bend.points[-1][1]))
+        if _segment_distance(a, b, nb0, nb1) <= radius + tol:
+            return False
+        ob0 = (float(orig_bend.points[0][0]), float(orig_bend.points[0][1]))
+        ob1 = (float(orig_bend.points[-1][0]), float(orig_bend.points[-1][1]))
+        norm_o = math.hypot(ob1[0] - ob0[0], ob1[1] - ob0[1])
+        norm_n = math.hypot(nb1[0] - nb0[0], nb1[1] - nb0[1])
+        if norm_o > 1e-9 and norm_n > 1e-9:
+            d_orig = ((ob1[0] - ob0[0]) * (orig_ref[1] - ob0[1]) - (ob1[1] - ob0[1]) * (orig_ref[0] - ob0[0])) / norm_o
+            d_new = ((nb1[0] - nb0[0]) * (new_ref[1] - nb0[1]) - (nb1[1] - nb0[1]) * (new_ref[0] - nb0[0])) / norm_n
+            if abs(d_orig) > tol and abs(d_new) > tol and d_orig * d_new < 0:
+                return False
+    return True
+
+
+VALID_HOLE_POLICIES = frozenset({
+    "proportional_keep_size",
+    "keep_position_keep_size",
+    "scale_with_profile",
+})
+
+
 def resize_profile_dimensions(
     analysis: DrawingAnalysis,
     profile_index: int,
@@ -503,6 +544,8 @@ def resize_profile_dimensions(
     width_mm: float | None = None,
     height_mm: float | None = None,
     preserve_circle_holes: bool = False,
+    hole_policy: str | None = None,
+    allow_bent_preserved_holes: bool = False,
 ) -> DrawingAnalysis:
     """按包围盒一键改所选轮廓的长度（X）或宽度（Y）。
 
@@ -515,6 +558,18 @@ def resize_profile_dimensions(
         raise ValueError("轮廓编号无效。")
     if width_mm is None and height_mm is None:
         raise ValueError("请至少填写新的长度或宽度。")
+    if hole_policy is None:
+        effective_hole_policy = (
+            "proportional_keep_size" if preserve_circle_holes else "scale_with_profile"
+        )
+    else:
+        if hole_policy not in VALID_HOLE_POLICIES:
+            raise ValueError(f"不支持的孔位规则：{hole_policy}")
+        effective_hole_policy = hole_policy
+    keep_hole_size = effective_hole_policy in {
+        "proportional_keep_size",
+        "keep_position_keep_size",
+    }
 
     profile = analysis.profiles[profile_index]
     # 离散副本仅用于量包围盒，不写回结果。
@@ -548,8 +603,8 @@ def resize_profile_dimensions(
     bend_indices = set(
         _bend_indices_for_profile(densified_outer, analysis.bend_lines)
     )
-    if preserve_circle_holes:
-        if bend_indices:
+    if keep_hole_size:
+        if bend_indices and not allow_bent_preserved_holes:
             raise ValueError('孔径保持不变暂不支持带折弯线的零件')
         unsupported = [
             i
@@ -615,21 +670,29 @@ def resize_profile_dimensions(
         scale_y *= corr_y
 
     transformed_profiles = _apply_scales(scale_x, scale_y, prepared_profiles)
-    if preserve_circle_holes:
-        # 保持孔/槽规格：只把孔心（圆孔圆心 / 长圆孔槽心）按比例移动到新位置，
-        # 孔/槽本身的尺寸（孔径、槽宽、槽长）保持不变。
-        def translate_hole(index):
-            hole = analysis.profiles[index]
-            ref = _hole_reference_point(hole)
-            new_ref = _transform_point(
-                ref, center=center, scale_x=scale_x, scale_y=scale_y
-            )
-            dx, dy = new_ref[0] - ref[0], new_ref[1] - ref[1]
-            return _translate_primitive(hole, dx, dy)
+    transformed_bends = _apply_scales(scale_x, scale_y, prepared_bends)
+    if keep_hole_size:
+        if effective_hole_policy == "proportional_keep_size":
+            # 保持孔/槽规格：只把孔心（圆孔圆心 / 长圆孔槽心）按比例移动到新位置，
+            # 孔/槽本身的尺寸（孔径、槽宽、槽长）保持不变。
+            def translate_hole(index):
+                hole = analysis.profiles[index]
+                ref = _hole_reference_point(hole)
+                new_ref = _transform_point(
+                    ref, center=center, scale_x=scale_x, scale_y=scale_y
+                )
+                dx, dy = new_ref[0] - ref[0], new_ref[1] - ref[1]
+                return _translate_primitive(hole, dx, dy)
 
-        transformed_profiles.update(
-            {i: translate_hole(i) for i in hole_indices}
-        )
+            transformed_profiles.update(
+                {i: translate_hole(i) for i in hole_indices}
+            )
+        else:
+            # 保持孔位及孔径：轮廓向两端对称增减，内部孔槽原位不动。
+            transformed_profiles.update(
+                {i: analysis.profiles[i] for i in hole_indices}
+            )
+
         outer = transformed_profiles[profile_index]
         kept_holes = [transformed_profiles[i] for i in hole_indices]
         for hole in kept_holes:
@@ -639,7 +702,16 @@ def resize_profile_dimensions(
             for b in kept_holes[i + 1:]:
                 if _holes_overlap(a, b):
                     raise ValueError('保持孔规格后孔发生重叠，禁止生成')
-    transformed_bends = _apply_scales(scale_x, scale_y, prepared_bends)
+        if transformed_bends:
+            bend_pairs = [
+                (prepared_bends[bi], transformed_bends[bi])
+                for bi in sorted(transformed_bends)
+            ]
+            for hi in sorted(hole_indices):
+                if not _hole_clear_of_bends(
+                    analysis.profiles[hi], transformed_profiles[hi], bend_pairs
+                ):
+                    raise ValueError('改尺寸后孔位与折弯线冲突或跨过折弯线，禁止生成')
 
     new_profiles = tuple(
         transformed_profiles.get(index, profile_item)

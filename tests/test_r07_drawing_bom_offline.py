@@ -779,6 +779,127 @@ class R07DrawingAndBomOfflineTests(unittest.TestCase):
         self.assertEqual(updated_bom[2][2], "方管")
         self.assertEqual(desc_rep["missing_descriptions"], [])
 
+    def test_8_cross_view_balloon_supplement_and_reopen_verify(self):
+        # 模拟俯视图 AutoBalloon5 遗漏底层底座板 "4"（仅标 1, 2），主视图 front 可见组件 "4"
+        def _top_autoballoon(view_obj):
+            b1 = _FakeNote("TopB1", "1", (0.31, 0.12, 0.0))
+            b2 = _FakeNote("TopB2", "2", (0.35, 0.12, 0.0))
+            view_obj._annotations.extend([b1.GetAnnotation(), b2.GetAnnotation()])
+            return [b1, b2]
+
+        ent_plate4 = SimpleNamespace(_item_no="4")
+        comp_plate4 = SimpleNamespace(
+            GetPathName=lambda: r"C:\isolated\4.SLDPRT",
+            Name2="4-1",
+            _edges=[ent_plate4],
+        )
+        v_top = _FakeView("工程图视图2", [0.30, 0.10, 0.40, 0.20], on_autoballoon=_top_autoballoon)
+        v_front = _FakeView("工程图视图1", [0.30, 0.25, 0.40, 0.35], components=[comp_plate4])
+        v_right = _FakeView("工程图视图3", [0.18, 0.25, 0.28, 0.35])
+        sheet_view = _FakeView("图纸1", [0, 0, 0.594, 0.420])
+        sheet_view.GetNextView = lambda: v_front
+        v_front.GetNextView = lambda: v_top
+        v_top.GetNextView = lambda: v_right
+        v_right.GetNextView = lambda: None
+        views = {"front": v_front, "top": v_top, "right": v_right}
+        drawing = _FakeDrawing(sheet_view, views)
+        driver = SimpleNamespace(app=SimpleNamespace())
+        bom_cells = [
+            ["项目号", "零件号", "说明", "数量"],
+            ["1", "装配体1", "侧架", "2"],
+            ["2", "720琨管", "滚筒", "10"],
+            ["4", "4", "底座板", "4"],
+        ]
+        ev_data = {"annotations": [], "requested": {"annotation_count": 0}}
+        sync = insert_auto_bom_balloons(
+            driver,
+            drawing,
+            v_top,
+            "top",
+            {"cells": bom_cells},
+            ev_data,
+            fallback_views=[("front", v_front), ("right", v_right)],
+        )
+        self.assertTrue(sync["in_sync"])
+        self.assertEqual(sync["matched_items"], ["1", "2", "4"])
+        self.assertEqual(sync["missing_items"], [])
+        self.assertEqual(sync["supplemented_views"], ["front"])
+        self.assertEqual(sync["supplemented_count"], 1)
+        self.assertEqual(ev_data["requested"]["annotation_count"], 3)
+        verified = verify_annotation_evidence(drawing, ev_data["annotations"])
+        self.assertEqual(len(verified), 3)
+        supp_row = next(r for r in verified if r["text"] == "4")
+        self.assertEqual(supp_row["requested"]["view"], "front")
+        self.assertTrue(supp_row["requested"]["supplemented"])
+
+    def test_9_overall_height_picks_circle_foot_and_silhouette_roller_extremes(self):
+        # 直边仅覆盖 y ∈ [0.0, 0.558223]，地脚底圆环在 y=-0.051277，顶部滚筒切线轮廓边在 y=0.6095 -> 全高 660.777 mm
+        scale = 0.1
+        v_xform = SimpleNamespace(ArrayData=[scale, 0, 0, 0, scale, 0, 0, 0, scale, 0.35, 0.30, 0, 1.0, 0, 0, 0])
+        top_xform = SimpleNamespace(ArrayData=[scale, 0, 0, 0, scale, 0, 0, 0, scale, 0.35, 0.16, 0, 1.0, 0, 0, 0])
+
+        class _CircleCurve:
+            def IsLine(self):
+                return False
+
+            def IsCircle(self):
+                return True
+
+            def CircleParams(self):
+                return [0.0, -0.051277, 0.0, 0.0, -1.0, 0.0, 0.05]
+
+        class _FakeCircleEdge:
+            def __init__(self):
+                self._params = [0.0, -0.051277, 0.0, 0.05, -0.051277, 0.0, 0.0, 1.0]
+                self._curve = _CircleCurve()
+
+            def GetCurve(self):
+                return self._curve
+
+            def GetCurveParams2(self):
+                return list(self._params)
+
+        class _SilhouetteView(_FakeView):
+            def __init__(self, name, outline_m, edges=(), silhouettes=(), model_to_view=None):
+                super().__init__(name, outline_m, edges=edges, model_to_view=model_to_view)
+                self._silhouettes = list(silhouettes)
+                self.ScaleDecimal = scale
+
+            def GetVisibleEntities2(self, comp, entity_type):
+                if entity_type == 3 and comp is None:
+                    return list(self._silhouettes)
+                return super().GetVisibleEntities2(comp, entity_type)
+
+        front_edges = [
+            _FakeEdge((-0.50, 0.0, 0.0), (-0.50, 0.558223, 0.0)),
+            _FakeEdge((0.50, 0.0, 0.0), (0.50, 0.558223, 0.0)),
+            _FakeEdge((-0.50, 0.0, 0.0), (0.50, 0.0, 0.0)),
+            _FakeEdge((-0.50, 0.558223, 0.0), (0.50, 0.558223, 0.0)),
+            _FakeCircleEdge(),
+        ]
+        roller_silhouette = [
+            _FakeEdge((-0.45, 0.6095, 0.0), (0.45, 0.6095, 0.0)),
+        ]
+        top_edges = [
+            _FakeEdge((-0.50, 0.0, 0.0), (0.50, 0.0, 0.0)),
+            _FakeEdge((-0.50, 0.819215, 0.0), (0.50, 0.819215, 0.0)),
+        ]
+        v_front = _SilhouetteView("工程图视图1", [0.30, 0.29487, 0.40, 0.36095], edges=front_edges, silhouettes=roller_silhouette, model_to_view=v_xform)
+        v_top = _FakeView("工程图视图2", [0.30, 0.12, 0.40, 0.2019], edges=top_edges, model_to_view=top_xform)
+        v_right = _FakeView("工程图视图3", [0.16, 0.29487, 0.24, 0.36095], edges=[], model_to_view=v_xform)
+        sheet_view = _FakeView("图纸1", [0, 0, 0.594, 0.420])
+        views = {"front": v_front, "top": v_top, "right": v_right}
+        ev = {"annotations": [], "requested": {"annotation_count": 0}}
+        res = insert_overall_envelope_dimensions(
+            SimpleNamespace(app=SimpleNamespace()),
+            _FakeDrawing(sheet_view, views),
+            None,
+            views,
+            ev,
+        )
+        self.assertEqual(res["inserted_count"], 3)
+        self.assertAlmostEqual(res["values_mm"]["overall_height"], 660.777, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -121,7 +121,7 @@ print(snapshot['analysis_sha256'])
         hashes=[]
         for seed in ('1','2','3'):
             run=subprocess.run([sys.executable,'-X','utf8','-c',script,str(source),str(review),'save' if seed=='1' else 'check'],
-                cwd=Path(__file__).resolve().parents[1],env=dict(os.environ,PYTHONHASHSEED=seed),capture_output=True,text=True,encoding='utf-8',timeout=25)
+                cwd=Path(__file__).resolve().parents[1],env=dict(os.environ,PYTHONHASHSEED=seed),stdin=subprocess.DEVNULL,capture_output=True,text=True,encoding='utf-8',timeout=25)
             self.assertEqual(run.returncode,0,run.stderr);hashes.append(run.stdout.strip())
         self.assertEqual(len(set(hashes)),1)
 

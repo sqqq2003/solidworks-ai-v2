@@ -61,7 +61,7 @@ def export_acceptance(batch_root,destination):
     root=Path(destination).resolve();root.mkdir(parents=True,exist_ok=False)
     path=root/'acceptance.json';path.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
     digest=hashlib.sha256(path.read_bytes()).hexdigest()
-    (root/'SHA256.json').write_text(json.dumps({'acceptance.json':digest},indent=2))
+    (root/'SHA256.json').write_text(json.dumps({'acceptance.json':digest},indent=2),encoding='utf-8')
     with zipfile.ZipFile(root/'gork-acceptance.zip','x',zipfile.ZIP_DEFLATED) as z:
         z.write(path,path.name);z.write(root/'SHA256.json','SHA256.json')
     return {'status':'review_required','package':str(root/'gork-acceptance.zip'),'evidence_consistent':report['evidence_consistent'],'execution_complete':report['execution_complete'],'record_consistent':report['record_consistent'],'counts':report['counts'],'native_acceptance':report['native_acceptance']}

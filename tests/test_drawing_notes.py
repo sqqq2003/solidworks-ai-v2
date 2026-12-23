@@ -189,6 +189,37 @@ class ZoneBannerTests(unittest.TestCase):
         self.assertAlmostEqual(annotations[2].thickness_mm, 2.5)
         self.assertAlmostEqual(annotations[3].thickness_mm, 2.5)
 
+    def test_inside_bbox_notes_isolated_and_english_qty_parsed(self) -> None:
+        from drawing_notes import annotate_sheet_parts, parse_quantity_value
+
+        class T:
+            def __init__(self, text, x, y, height=10.0):
+                self.text = text
+                self.x = x
+                self.y = y
+                self.height = height
+
+        # P01/P02 各自凹槽内自带 PART t=4mm，P03 自带 t=1.5mm，绝不能被下方零件抢走或串成 4mm
+        items = [
+            (0, (0.0, 770.0, 1000.0, 1081.4)),
+            (1, (0.0, 320.0, 1000.0, 631.4)),
+            (2, (0.0, 45.0, 1000.0, 239.8)),
+        ]
+        texts = [
+            T("PART 1: DRIVE SIDE FRAME (t=4mm Q235B, QTY=1)", 15.0, 905.0, 12.0),
+            T("PART 2: EXIT SIDE FRAME (t=4mm Q235B, QTY=2)", 15.0, 455.0, 12.0),
+            T("PART 8: 06B CHAIN GUARD FLAT (t=1.5mm Q235B, QTY: 3)", 360.0, 133.0, 12.0),
+        ]
+        ann = annotate_sheet_parts(items, texts)
+        self.assertAlmostEqual(ann[0].thickness_mm, 4.0)
+        self.assertEqual(ann[0].quantity, 1)
+        self.assertAlmostEqual(ann[1].thickness_mm, 4.0)
+        self.assertEqual(ann[1].quantity, 2)
+        self.assertAlmostEqual(ann[2].thickness_mm, 1.5)
+        self.assertEqual(ann[2].quantity, 3)
+        self.assertEqual(parse_quantity_value("PART 4 (t=8, QTY=2)")[0], 2)
+        self.assertEqual(parse_quantity_value("QTY: 4")[0], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

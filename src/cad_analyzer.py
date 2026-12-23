@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import logging
+import re
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -295,6 +296,74 @@ _CENTER_LINETYPE_HINTS = (
     "中心",
     "点划",
 )
+# 永远不参与零件切割轮廓（外轮廓/孔槽）构建的参考/辅助图层：
+# 中心线、轴线、点划线、AutoCAD 非打印定义点层等。
+# 开放中心线仍保留在 analysis.primitives 中供车件轴线识别使用，但不进入 profiles/_line_contours。
+_REFERENCE_PROFILE_LAYER_HINTS = (
+    "defpoints",
+    "center",
+    "centre",
+    "axis",
+    "phantom",
+    "中心",
+    "轴线",
+    "点划",
+)
+# 明确的尺寸/标注/文字/注释/引线/剖面图层（其几何线段不作为零件切割轮廓；
+# 图层上的 TEXT/MTEXT 仍由 collect_texts / collect_text_entities 正常提取）。
+_STRICT_ANNOTATION_LAYER_RE = re.compile(
+    r"(?:^|[^a-z])(?:dims?|text|texts|txt|note|notes|callout|leader|hatch)(?:[^a-z]|$)"
+    r"|dimension|dimtext|dimline|annot",
+    re.IGNORECASE,
+)
+_STRICT_ANNOTATION_CN_HINTS = (
+    "尺寸",
+    "注释",
+    "文字",
+    "说明",
+    "图注",
+    "引线",
+    "公差",
+    "剖面",
+)
+# SolidWorks 中文样板偶发把全图（含零件外轮廓与文字框）一起导出到「标注」兜底层：
+# 若图中存在任意常规图层（非参考、非标注）的非折弯图元，则「标注」层也作为标注层排除；
+# 仅当全图没有任何常规图层几何时，才回退允许「标注」层参与轮廓构建。
+_FALLBACK_ANNOTATION_CN_HINTS = ("标注",)
+
+
+def _is_center_linetype(linetype: str) -> bool:
+    name = (linetype or "").upper()
+    return any(hint in name for hint in _CENTER_LINETYPE_HINTS)
+
+
+def _is_reference_layer(layer_name: str) -> bool:
+    folded = (layer_name or "").casefold()
+    return any(hint in folded for hint in _REFERENCE_PROFILE_LAYER_HINTS)
+
+
+def _is_strict_annotation_layer(layer_name: str) -> bool:
+    raw = layer_name or ""
+    if any(hint in raw for hint in _STRICT_ANNOTATION_CN_HINTS):
+        return True
+    return _STRICT_ANNOTATION_LAYER_RE.search(raw) is not None
+
+
+def _is_fallback_annotation_layer(layer_name: str) -> bool:
+    raw = layer_name or ""
+    return any(hint in raw for hint in _FALLBACK_ANNOTATION_CN_HINTS)
+
+
+def _is_non_profile_layer(
+    layer_name: str,
+    *,
+    allow_fallback_annotation: bool = False,
+) -> bool:
+    if _is_reference_layer(layer_name) or _is_strict_annotation_layer(layer_name):
+        return True
+    if not allow_fallback_annotation and _is_fallback_annotation_layer(layer_name):
+        return True
+    return False
 
 
 def _polyline_closed(entity: ezdxf.entities.DXFEntity) -> bool:
@@ -1061,9 +1130,24 @@ def _explode_open_polyline(primitive: Primitive) -> list[Primitive]:
 
 
 def _contour_edge_segments(primitives: Iterable[Primitive]) -> list[Primitive]:
+    open_non_bends = [
+        primitive
+        for primitive in primitives
+        if not primitive.is_bend and not primitive.closed
+    ]
+    has_normal_layer = any(
+        not _is_reference_layer(primitive.layer)
+        and not _is_strict_annotation_layer(primitive.layer)
+        and not _is_fallback_annotation_layer(primitive.layer)
+        for primitive in open_non_bends
+    )
+    allow_fallback_annotation = not has_normal_layer
     edges: list[Primitive] = []
-    for primitive in primitives:
-        if primitive.is_bend or primitive.closed:
+    for primitive in open_non_bends:
+        if _is_non_profile_layer(
+            primitive.layer,
+            allow_fallback_annotation=allow_fallback_annotation,
+        ):
             continue
         if primitive.kind in ("LINE", "ARC"):
             edges.append(primitive)
@@ -1267,12 +1351,16 @@ def _walk_closed_loop(
     initial = segments[start_index]
     start, end = initial.points[0], initial.points[-1]
     start_key = key(start)
+    end_key = key(end)
     seed_ordered = [start, end]
     seed_curves = list(initial.curve_segments) or [SketchSegment(start, end)]
+    if start_key == end_key and all(curve.center is None for curve in seed_curves):
+        return None
     seed_used = {start_index}
 
     def search(
         current_key,
+        prev_key,
         ordered: list[Point],
         ordered_curves: list[SketchSegment],
         used: set[int],
@@ -1281,7 +1369,13 @@ def _walk_closed_loop(
             return None
         if len(used) > 400:
             return None
-        if current_key == start_key and len(used) >= 2:
+        if current_key == start_key and (
+            len(used) >= 3
+            or (
+                len(used) == 2
+                and any(curve.center is not None for curve in ordered_curves)
+            )
+        ):
             closed = list(ordered)
             closed[-1] = closed[0]
             return closed, list(ordered_curves), set(used)
@@ -1329,7 +1423,12 @@ def _walk_closed_loop(
             return (straight_on, axis_aligned, branchiness, math.dist(start_pt, end_pt))
 
         candidates.sort(key=_candidate_rank)
+        prev_is_straight = ordered_curves[-1].center is None
         for next_index in candidates:
+            next_prim = segments[next_index]
+            next_is_straight = all(
+                curve.center is None for curve in next_prim.curve_segments
+            )
             next_ordered = list(ordered)
             next_curves = list(ordered_curves)
             next_used = set(used)
@@ -1337,16 +1436,23 @@ def _walk_closed_loop(
             next_key = _append_oriented_edge(
                 next_ordered,
                 next_curves,
-                segments[next_index],
+                next_prim,
                 current_key,
                 key,
             )
-            found = search(next_key, next_ordered, next_curves, next_used)
+            # 禁止零长直线自环或两条直线原地折返（防止产生零宽针刺和退化双线环）。
+            if next_is_straight and next_key == current_key:
+                continue
+            if prev_is_straight and next_is_straight and next_key == prev_key:
+                continue
+            found = search(
+                next_key, current_key, next_ordered, next_curves, next_used
+            )
             if found is not None:
                 return found
         return None
 
-    return search(key(end), seed_ordered, seed_curves, seed_used)
+    return search(end_key, start_key, seed_ordered, seed_curves, seed_used)
 
 
 def _split_lines_at_tjunctions(
@@ -1435,37 +1541,34 @@ def _split_lines_at_tjunctions(
     return rebuilt
 
 
-def _line_contours(primitives: Iterable[Primitive], *, strict: bool = False) -> list[Primitive]:
-    segments = _contour_edge_segments(primitives)
-    if not segments:
-        return []
+def _extract_contours_single_pool(
+    raw_segments: list[Primitive],
+    tolerance: float,
+    snap_tolerance: float,
+    budget: _LoopSearchBudget,
+) -> tuple[list[Primitive], list[Primitive]]:
+    """在单一线段集合内抽闭合轮廓，并返回未被闭合环消费的剩余线段。"""
 
-    all_points = [
-        point
-        for primitive in segments
-        for point in (primitive.points[0], primitive.points[-1])
-    ]
-    extent = max(
-        max(point[0] for point in all_points) - min(point[0] for point in all_points),
-        max(point[1] for point in all_points) - min(point[1] for point in all_points),
-        1.0,
-    )
-    # 精确比较用较小容差；端点吸附只补 DWG 转出后的缝隙（常见 0.2mm 级）。
-    # 旧式上限 2mm 会在大零件上把 1–2mm 释放槽顶点吸成一团，拼环后槽口
-    # 变成对角捷径。上限压到 0.55mm（仍够线-弧 0.5mm 错位），并靠
-    # _cluster_endpoint_snap 禁止把同一条边两端吸塌。
-    tolerance = max(extent * 1e-7, 1e-7)
-    snap_tolerance = max(min(extent * 3e-3, 0.55), 0.15, tolerance)
+    if len(raw_segments) < 2:
+        return [], list(raw_segments)
 
-    overlapping_segments = _overlapping_line_indices(segments, tolerance)
+    overlapping_segments = _overlapping_line_indices(raw_segments, tolerance)
     segments = [
         primitive
-        for index, primitive in enumerate(segments)
+        for index, primitive in enumerate(raw_segments)
         if index not in overlapping_segments
     ]
     segments = _snap_line_arc_junctions(segments, snap_tolerance)
     segments = _cluster_endpoint_snap(segments, snap_tolerance)
     segments = _split_lines_at_tjunctions(segments, snap_tolerance)
+    # T 型拆分会把部分重叠的共线边拆出完全重合的子段，二次去重防止生成零宽针刺或退化双线环。
+    post_split_overlap = _overlapping_line_indices(segments, max(tolerance, 1e-6))
+    if post_split_overlap:
+        segments = [
+            primitive
+            for index, primitive in enumerate(segments)
+            if index not in post_split_overlap
+        ]
 
     def key(point: Point) -> tuple[int, int]:
         # 吸附后用 snap 网格建邻接，避免 1e-7 量级键把已对齐端点拆开。
@@ -1479,8 +1582,8 @@ def _line_contours(primitives: Iterable[Primitive], *, strict: bool = False) -> 
         adjacency.setdefault(key(end), []).append(index)
 
     visited: set[int] = set()
+    consumed: set[int] = set()
     contours: list[Primitive] = []
-    budget = _LoopSearchBudget(20000)
     for initial in range(len(segments)):
         if budget.exhausted:
             logger.warning("Contour search budget exhausted; remaining geometry requires review")
@@ -1517,6 +1620,7 @@ def _line_contours(primitives: Iterable[Primitive], *, strict: bool = False) -> 
 
             ordered, ordered_curves, used = walked
             active -= used
+            consumed.update(used)
             layer = segments[min(used)].layer
             contours.append(
                 Primitive(
@@ -1528,6 +1632,69 @@ def _line_contours(primitives: Iterable[Primitive], *, strict: bool = False) -> 
                     tuple(ordered_curves),
                 )
             )
+
+    if not contours:
+        return [], list(raw_segments)
+    remaining = [
+        primitive
+        for index, primitive in enumerate(segments)
+        if index not in consumed
+    ]
+    return contours, remaining
+
+
+def _line_contours(primitives: Iterable[Primitive], *, strict: bool = False) -> list[Primitive]:
+    segments = _contour_edge_segments(primitives)
+    if not segments:
+        return []
+
+    all_points = [
+        point
+        for primitive in segments
+        for point in (primitive.points[0], primitive.points[-1])
+    ]
+    extent = max(
+        max(point[0] for point in all_points) - min(point[0] for point in all_points),
+        max(point[1] for point in all_points) - min(point[1] for point in all_points),
+        1.0,
+    )
+    # 精确比较用较小容差；端点吸附只补 DWG 转出后的缝隙（常见 0.2mm 级）。
+    # 旧式上限 2mm 会在大零件上把 1–2mm 释放槽顶点吸成一团，拼环后槽口
+    # 变成对角捷径。上限压到 0.55mm（仍够线-弧 0.5mm 错位），并靠
+    # _cluster_endpoint_snap 禁止把同一条边两端吸塌。
+    tolerance = max(extent * 1e-7, 1e-7)
+    snap_tolerance = max(min(extent * 3e-3, 0.55), 0.15, tolerance)
+
+    by_layer: dict[str, list[Primitive]] = {}
+    for seg in segments:
+        by_layer.setdefault(seg.layer.casefold(), []).append(seg)
+
+    contours: list[Primitive] = []
+    budget = _LoopSearchBudget(20000)
+    if len(by_layer) == 1:
+        found, _ = _extract_contours_single_pool(
+            segments, tolerance, snap_tolerance, budget
+        )
+        contours.extend(found)
+    else:
+        # 优先同图层内独立成环，避免其他图层（辅助/标注/自定义层）的搭接线段
+        # 切碎或抢占轮廓边；仅将各层未闭合的残余边汇总做跨层兜底成环。
+        leftovers: list[Primitive] = []
+        for layer_segments in by_layer.values():
+            if budget.exhausted:
+                logger.warning("Contour search budget exhausted; remaining geometry requires review")
+                break
+            found, remaining = _extract_contours_single_pool(
+                layer_segments, tolerance, snap_tolerance, budget
+            )
+            contours.extend(found)
+            leftovers.extend(remaining)
+        if len(leftovers) >= 2 and not budget.exhausted:
+            found_cross, _ = _extract_contours_single_pool(
+                leftovers, tolerance, snap_tolerance, budget
+            )
+            contours.extend(found_cross)
+
     if strict and budget.exhausted:
         raise ValueError("Contour search limit reached; refusing incomplete manufacturing geometry")
     return contours
@@ -1664,61 +1831,91 @@ def analyze_dxf(
             )
         raise ValueError("CAD 文件中没有可识别的二维线条、圆弧或闭合轮廓。")
     ring_red_line_ids = _red_ring_line_ids(doc, drawing_layout)
-    raw_primitives = [
-        primitive
-        for entity in drawing_layout
-        if (
-            primitive := _entity_primitive(
-                doc, entity, ring_red_line_ids=ring_red_line_ids
-            )
+    raw_entries: list[tuple[Primitive, bool]] = []
+    for entity in drawing_layout:
+        primitive = _entity_primitive(
+            doc, entity, ring_red_line_ids=ring_red_line_ids
         )
-        is not None
-    ]
+        if primitive is None:
+            continue
+        is_center_lt = _is_center_linetype(_entity_linetype(doc, entity))
+        raw_entries.append((primitive, is_center_lt))
 
     drawing_units = doc.units
     unit_name = units.unit_name(drawing_units) if drawing_units else "未指定（按毫米显示）"
     scale = units.conversion_factor(drawing_units, units.MM) if drawing_units else 1.0
-    primitives = tuple(
-        Primitive(
-            tuple((x * scale, y * scale) for x, y in primitive.points),
-            primitive.closed,
-            primitive.is_bend,
-            primitive.layer,
-            primitive.kind,
-            tuple(
-                SketchSegment(
-                    (segment.start[0] * scale, segment.start[1] * scale),
-                    (segment.end[0] * scale, segment.end[1] * scale),
-                    (
-                        (segment.center[0] * scale, segment.center[1] * scale)
-                        if segment.center is not None
-                        else None
-                    ),
-                    segment.sweep_angle,
-                )
-                for segment in primitive.curve_segments
-            ),
-            (
+    scaled_entries = tuple(
+        (
+            Primitive(
+                tuple((x * scale, y * scale) for x, y in primitive.points),
+                primitive.closed,
+                primitive.is_bend,
+                primitive.layer,
+                primitive.kind,
+                tuple(
+                    SketchSegment(
+                        (segment.start[0] * scale, segment.start[1] * scale),
+                        (segment.end[0] * scale, segment.end[1] * scale),
+                        (
+                            (segment.center[0] * scale, segment.center[1] * scale)
+                            if segment.center is not None
+                            else None
+                        ),
+                        segment.sweep_angle,
+                    )
+                    for segment in primitive.curve_segments
+                ),
                 (
-                    primitive.circle_center[0] * scale,
-                    primitive.circle_center[1] * scale,
-                )
-                if primitive.circle_center is not None
-                else None
+                    (
+                        primitive.circle_center[0] * scale,
+                        primitive.circle_center[1] * scale,
+                    )
+                    if primitive.circle_center is not None
+                    else None
+                ),
+                (
+                    primitive.circle_radius * scale
+                    if primitive.circle_radius is not None
+                    else None
+                ),
             ),
-            (
-                primitive.circle_radius * scale
-                if primitive.circle_radius is not None
-                else None
-            ),
+            is_center_lt,
         )
-        for primitive in raw_primitives
+        for primitive, is_center_lt in raw_entries
+    )
+    primitives = tuple(primitive for primitive, _ in scaled_entries)
+
+    # 筛选参与零件切割轮廓（外轮廓/内部孔槽）构建的图元：
+    # - 永远排除参考/辅助层（CENTER/AXIS/DEFPOINTS/中心/轴线等）与中心/点划线型（开放中心线仍保留在 primitives 中供车件轴线识别）；
+    # - 永远排除明确的尺寸/文字/注释/引线图层（DIM*/DIMENSION*/DIM_TEXT/TEXT/NOTE/尺寸等），其 TEXT/MTEXT 文字不受影响；
+    # - 若全图存在常规轮廓图层，则「标注」层同样排除；仅当全图无常规图层几何时，兼容 SolidWorks 兜底导出到「标注」层的旧图。
+    has_normal_layer_geometry = any(
+        (not primitive.is_bend)
+        and (not is_center_lt)
+        and (not _is_reference_layer(primitive.layer))
+        and (not _is_strict_annotation_layer(primitive.layer))
+        and (not _is_fallback_annotation_layer(primitive.layer))
+        for primitive, is_center_lt in scaled_entries
+    )
+    allow_fallback_annotation = not has_normal_layer_geometry
+    profile_primitives = tuple(
+        primitive
+        for primitive, is_center_lt in scaled_entries
+        if (not is_center_lt)
+        and (
+            not _is_non_profile_layer(
+                primitive.layer,
+                allow_fallback_annotation=allow_fallback_annotation,
+            )
+        )
     )
 
     explicit_profiles = [
-        primitive for primitive in primitives if primitive.closed and not primitive.is_bend
+        primitive
+        for primitive in profile_primitives
+        if primitive.closed and not primitive.is_bend
     ]
-    connected_profiles = _line_contours(primitives, strict=True)
+    connected_profiles = _line_contours(profile_primitives, strict=True)
     profiles = tuple(explicit_profiles + connected_profiles)
     primitives, bends = merge_collinear_bend_lines(primitives, profiles)
     visible_primitives = primitives + tuple(connected_profiles)

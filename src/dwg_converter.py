@@ -180,6 +180,7 @@ def convert_dwg_with_libredwg(source: str | Path, target: str | Path) -> None:
                 f"{lib_dir}{os.pathsep}{env.get('LD_LIBRARY_PATH', '')}"
             )
         try:
+            from runtime_env_selector import subprocess_hidden_kwargs
             completed = subprocess.run(
                 [str(converter), "-o", str(target_path), str(source_path)],
                 capture_output=True,
@@ -187,6 +188,7 @@ def convert_dwg_with_libredwg(source: str | Path, target: str | Path) -> None:
                 env=env,
                 check=False,
                 timeout=120,
+                **subprocess_hidden_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             last_error = str(error)
@@ -499,3 +501,140 @@ def convert_dwg_to_dxf(source: str | Path, target: str | Path) -> None:
             errors.append(str(error))
 
     raise DwgConversionError("；".join(errors) if errors else "DWG 转换失败。")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def convert_order_dwgs_to_dxf(
+    order_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    sw_exe: str | Path | None = None,
+    reuse_existing: bool = True,
+    max_files: int = 200,
+) -> dict[str, Any]:
+    """批量将订单目录内所有 .dwg 转为隔离 DXF 副本（原 .dwg 全程只读不变）。"""
+    import json
+
+    order_root = Path(order_dir).expanduser().resolve(strict=True)
+    if not order_root.is_dir():
+        raise ValueError(f"订单目录不存在：{order_dir}")
+    out_root = Path(out_dir).expanduser().resolve()
+    if out_root == order_root or out_root.is_relative_to(order_root) or order_root.is_relative_to(out_root):
+        raise ValueError("DWG 转出的 DXF 副本必须放在订单目录之外的新目录，不能混写进原订单。")
+    if max_files < 1:
+        raise ValueError("max_files 必须 >= 1")
+
+    dwg_files = sorted(
+        (p for p in order_root.rglob("*") if p.is_file() and p.suffix.casefold() == ".dwg"),
+        key=lambda p: p.relative_to(order_root).as_posix().casefold(),
+    )
+    truncated = len(dwg_files) > max_files
+    if truncated:
+        dwg_files = dwg_files[:max_files]
+
+    source_hashes = {str(p): _sha256_file(p) for p in dwg_files}
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    converted: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    backend = "none"
+
+    if dwg_files:
+        if has_libredwg():
+            backend = "libredwg"
+            for src in dwg_files:
+                rel = src.relative_to(order_root)
+                dst = (out_root / rel).with_suffix(".dxf")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    convert_dwg_with_libredwg(src, dst)
+                    converted.append({
+                        "source": str(src),
+                        "relative": rel.as_posix(),
+                        "target": str(dst),
+                        "source_sha256": source_hashes[str(src)],
+                        "target_sha256": _sha256_file(dst),
+                    })
+                except Exception as exc:
+                    failed.append({
+                        "source": str(src),
+                        "relative": rel.as_posix(),
+                        "error": str(exc),
+                    })
+        else:
+            if not sw_exe:
+                raise DwgSessionOwnershipError(
+                    "未检测到 LibreDWG，也未指定 SLDWORKS.exe，无法批量转换 DWG。"
+                )
+            sw_path = Path(sw_exe).expanduser().resolve(strict=True)
+            backend = "solidworks"
+            import sw_session
+            from sw_owned_launch import select_sw_session
+
+            def _run_batch_sw() -> None:
+                with select_sw_session(sw_path, reuse_existing=reuse_existing):
+                    for src in dwg_files:
+                        rel = src.relative_to(order_root)
+                        dst = (out_root / rel).with_suffix(".dxf")
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            convert_dwg_with_solidworks(src, dst)
+                            converted.append({
+                                "source": str(src),
+                                "relative": rel.as_posix(),
+                                "target": str(dst),
+                                "source_sha256": source_hashes[str(src)],
+                                "target_sha256": _sha256_file(dst),
+                            })
+                        except Exception as exc:
+                            failed.append({
+                                "source": str(src),
+                                "relative": rel.as_posix(),
+                                "error": str(exc),
+                            })
+
+            sw_session.run_on_task_sta(
+                _run_batch_sw,
+                timeout=max(240.0, float(len(dwg_files)) * 60.0),
+                task_name="convert_order_dwgs_to_dxf",
+            )
+
+    source_unchanged = all(_sha256_file(p) == source_hashes[str(p)] for p in dwg_files)
+    if not source_unchanged:
+        raise DwgConversionError("批量 DWG 转换期间源文件的哈希发生变化，违反只读红线。")
+
+    if not dwg_files:
+        status = "no_dwg_files"
+    elif converted and not failed:
+        status = "ok"
+    elif converted and failed:
+        status = "partial"
+    else:
+        status = "failed"
+
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "status": status,
+        "order_dir": str(order_root),
+        "out_dir": str(out_root),
+        "backend": backend,
+        "total_dwg": len(dwg_files),
+        "converted_count": len(converted),
+        "failed_count": len(failed),
+        "truncated": truncated,
+        "converted": converted,
+        "failed": failed,
+        "source_files_unchanged": source_unchanged,
+        "production_approved": False,
+    }
+    manifest_path = out_root / "dwg_batch_convert_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    manifest["manifest_path"] = str(manifest_path)
+    return manifest

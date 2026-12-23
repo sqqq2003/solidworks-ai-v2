@@ -205,7 +205,8 @@ class TubeVariantWindow:
         self.extra_summary=tk.StringVar(value='独立特征孔：0 处')
         ttk.Label(body,textvariable=self.extra_summary,wraplength=840).pack(anchor='w',pady=2)
         ttk.Label(body,text='top：截面宽方向的上表面；side：截面高方向的侧面。改型保留孔面、孔径、首孔位置及斜切朝向。',wraplength=840).pack(anchor='w',pady=2)
-        self.sw_exe=tk.StringVar(value=sw_exe);self.parent_path=tk.StringVar(value=str(Path.home()/'Desktop'/'text'))
+        from ui.workbench_context import default_output_root
+        self.sw_exe=tk.StringVar(value=sw_exe);self.parent_path=tk.StringVar(value=str(default_output_root()))
         for label,var,is_dir in [('SolidWorks 程序',self.sw_exe,False),('结果父目录',self.parent_path,True)]:
             row=ttk.Frame(body);row.pack(fill='x',pady=3)
             ttk.Label(row,text=label,width=19).pack(side='left');ttk.Entry(row,textvariable=var).pack(side='left',fill='x',expand=True)

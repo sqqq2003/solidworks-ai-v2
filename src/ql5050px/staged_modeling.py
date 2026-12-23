@@ -87,17 +87,17 @@ def modeling_batch(request,output_dir=None):
     root.mkdir(parents=True,exist_ok=resume)
     signature=hashlib.sha256(json.dumps(request.get('jobs',[]),sort_keys=True).encode()).hexdigest()
     spec=root/'request.sha256'
-    if spec.exists() and spec.read_text()!=signature:raise ValueError('changed batch cannot resume')
-    spec.write_text(signature)
+    if spec.exists() and spec.read_text(encoding='utf-8-sig')!=signature:raise ValueError('changed batch cannot resume')
+    spec.write_text(signature,encoding='utf-8')
     rows=[];ids=set()
     for job in request['jobs']:
         name=job['id']
         if not name.replace('-','').replace('_','').isalnum() or name in ids:raise ValueError('unique safe ids required')
         ids.add(name);path=root/(name+'.json')
         if path.exists() and resume:
-            rows.append(json.loads(path.read_text()));continue
+            rows.append(json.loads(path.read_text(encoding='utf-8-sig')));continue
         try:result={'id':name,**MockHost().inspect(job['plan'])}
         except Exception as exc:result={'id':name,'status':'failed','error':str(exc)}
-        with path.open('x') as stream:json.dump(result,stream,indent=2)
+        with path.open('x',encoding='utf-8') as stream:json.dump(result,stream,indent=2)
         rows.append(result)
     return {'results':rows,'status':'review_required','cad_executed':False,'plan':{},'native_acceptance':'pending_windows_validation'}

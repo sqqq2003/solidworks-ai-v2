@@ -27,7 +27,7 @@ def main(argv=None):
         if not required and not (ROOT/'geometry_ir/tests').is_dir():
             suites.append({'id':name,'command':command,'returncode':None,'status':'not_present','run':0,'passed':0,'skipped':0,'logs_sha256':{}})
             continue
-        process=subprocess.run(command,cwd=workdir,capture_output=True,text=True,encoding='utf-8',errors='replace')
+        process=subprocess.run(command,cwd=workdir,stdin=subprocess.DEVNULL,capture_output=True,text=True,encoding='utf-8',errors='replace')
         stdout=root/(name+'.stdout.log');stderr=root/(name+'.stderr.log')
         stdout.write_text(process.stdout,encoding='utf-8');stderr.write_text(process.stderr,encoding='utf-8')
         record={'id':name,'command':command,'returncode':process.returncode,'status':'passed' if process.returncode==0 else 'failed'}

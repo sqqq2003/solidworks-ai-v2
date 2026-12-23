@@ -25,9 +25,9 @@ def run_intelligence(request, output_dir=None):
         files={'structure-database':database,'parameter-mappings':report,'variant-decisions':decision,
                'mechanical-calculations':calculations,'catalogue-selection':selection,'intelligence-result':result,
                'test-matrix':[{'case':name,'status':'not_run'} for name in ('native-readonly-scan','incremental-dedup','classification-ambiguity','mapping-conflicts','protected-components','mechanical-units','catalogue-boundaries','CLI-desktop-integration')]}
-        for name,data in files.items(): (root/(name+'.json')).write_text(json.dumps(data,ensure_ascii=False,indent=2,allow_nan=False))
+        for name,data in files.items(): (root/(name+'.json')).write_text(json.dumps(data,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
         manifest={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in root.iterdir()}
-        (root/'SHA256.json').write_text(json.dumps(manifest,indent=2))
+        (root/'SHA256.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
         with zipfile.ZipFile(root/'gork-intelligence.zip','x',zipfile.ZIP_DEFLATED) as z:
             for p in root.glob('*.json'): z.write(p,p.name)
         result['output_dir']=str(root)

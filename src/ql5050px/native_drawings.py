@@ -372,8 +372,48 @@ def _occurrence_transform(component, module, transforms):
     raise ValueError('drawing occurrence has no unambiguous source-configuration transform: ' + name)
 
 
+def _project_circle_edge_segment(curve, c_xform, v_xform, math_util):
+    """将正交侧视圆弧/圆环边投影为视图极值直线段（如地脚圆盘底面、轴端圆环）。"""
+    try:
+        if not hasattr(curve, 'IsCircle') or not bool(read_member(curve, 'IsCircle')):
+            return None
+        cp = list(read_member(curve, 'CircleParams') or ())
+        if len(cp) < 7:
+            return None
+        cx, cy, cz = float(cp[0]), float(cp[1]), float(cp[2])
+        nx, ny, nz = float(cp[3]), float(cp[4]), float(cp[5])
+        radius = abs(float(cp[6]))
+        n_len = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if n_len <= 1e-9 or radius <= 1e-6 or not all(math.isfinite(v) for v in (cx, cy, cz, nx, ny, nz, radius)):
+            return None
+        ux, uy, uz = nx / n_len, ny / n_len, nz / n_len
+        p_c = _transform_point_m((cx, cy, cz), c_xform, math_util)
+        p_n = _transform_point_m((cx + ux, cy + uy, cz + uz), c_xform, math_util)
+        s_c = _transform_point_m(p_c, v_xform, math_util)
+        s_n = _transform_point_m(p_n, v_xform, math_util)
+        dx, dy, dz = s_n[0] - s_c[0], s_n[1] - s_c[1], s_n[2] - s_c[2]
+        scale = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if scale <= 1e-9 or not math.isfinite(scale):
+            return None
+        vnx, vny, vnz = dx / scale, dy / scale, dz / scale
+        if abs(vnz) >= 0.05:
+            return None
+        tx, ty = -vny, vnx
+        t_len = math.hypot(tx, ty)
+        if t_len <= 1e-9:
+            return None
+        tx, ty = tx / t_len, ty / t_len
+        half = radius * scale
+        return (
+            (s_c[0] - half * tx, s_c[1] - half * ty),
+            (s_c[0] + half * tx, s_c[1] + half * ty),
+        )
+    except Exception:
+        return None
+
+
 def _collect_view_linear_edges(view, module, math_util, occurrence_transforms=None):
-    """提取视图中带模型变换后的可见直线实体边，用于总体外形尺寸极值配对。"""
+    """提取视图中带模型变换后的可见直线、轮廓切线及正交侧视圆边，用于总体外形尺寸极值配对。"""
     v_xform = None
     try:
         v_xform = read_member(view, 'ModelToViewTransform')
@@ -385,46 +425,51 @@ def _collect_view_linear_edges(view, module, math_util, occurrence_transforms=No
     except Exception:
         comps = []
     linear_edges = []
+
+    def _append_from_entity(ent, c_xform, source_kind):
+        edge = _as_iface(module, ent, 'IEdge')
+        curve = _as_iface(module, read_member(edge, 'GetCurve'), 'ICurve')
+        if bool(read_member(curve, 'IsLine')):
+            params = list(read_member(edge, 'GetCurveParams2') or ())
+            if len(params) < 6:
+                return
+            p0 = _transform_point_m(params[:3], c_xform, math_util)
+            p1 = _transform_point_m(params[3:6], c_xform, math_util)
+            s0 = _transform_point_m(p0, v_xform, math_util)
+            s1 = _transform_point_m(p1, v_xform, math_util)
+            linear_edges.append({'entity': ent, 's0': s0[:2], 's1': s1[:2], 'source': source_kind})
+            return
+        if source_kind == 'line':
+            seg = _project_circle_edge_segment(curve, c_xform, v_xform, math_util)
+            if seg is not None:
+                linear_edges.append({'entity': ent, 's0': seg[0], 's1': seg[1], 'source': 'circle'})
+
     for comp in comps or (None,):
         try:
             c_xform = _occurrence_transform(comp, module, occurrence_transforms)
-            ents = view.GetVisibleEntities2(comp, 1) or ()
         except Exception:
             continue
-        for ent in ents:
+        for etype, source_kind in ((1, 'line'), (3, 'silhouette')):
             try:
-                edge = _as_iface(module, ent, 'IEdge')
-                curve = _as_iface(module, read_member(edge, 'GetCurve'), 'ICurve')
-                if not bool(read_member(curve, 'IsLine')):
-                    continue
-                params = list(read_member(edge, 'GetCurveParams2') or ())
-                if len(params) < 6:
-                    continue
-                p0 = _transform_point_m(params[:3], c_xform, math_util)
-                p1 = _transform_point_m(params[3:6], c_xform, math_util)
-                s0 = _transform_point_m(p0, v_xform, math_util)
-                s1 = _transform_point_m(p1, v_xform, math_util)
-                linear_edges.append({'entity': ent, 's0': s0[:2], 's1': s1[:2]})
+                ents = view.GetVisibleEntities2(comp, etype) or ()
             except Exception:
                 continue
-    if not linear_edges and comps and occurrence_transforms is None:
-        try:
-            for ent in view.GetVisibleEntities2(None, 1) or ():
+            for ent in ents:
                 try:
-                    edge = _as_iface(module, ent, 'IEdge')
-                    curve = _as_iface(module, read_member(edge, 'GetCurve'), 'ICurve')
-                    if not bool(read_member(curve, 'IsLine')):
-                        continue
-                    params = list(read_member(edge, 'GetCurveParams2') or ())
-                    if len(params) < 6:
-                        continue
-                    s0 = _transform_point_m(params[:3], v_xform, math_util)
-                    s1 = _transform_point_m(params[3:6], v_xform, math_util)
-                    linear_edges.append({'entity': ent, 's0': s0[:2], 's1': s1[:2]})
+                    _append_from_entity(ent, c_xform, source_kind)
                 except Exception:
                     continue
-        except Exception:
-            pass
+
+    if not linear_edges and comps and occurrence_transforms is None:
+        for etype, source_kind in ((1, 'line'), (3, 'silhouette')):
+            try:
+                for ent in view.GetVisibleEntities2(None, etype) or ():
+                    try:
+                        _append_from_entity(ent, None, source_kind)
+                    except Exception:
+                        continue
+            except Exception:
+                pass
     return linear_edges
 
 
@@ -487,6 +532,32 @@ def _edge_axis_span(edges, axis):
     return max(coords) - min(coords)
 
 
+def _parallel_extreme_pair(edges, kind, ref_span):
+    if kind == 'horizontal':
+        vert_lines = [
+            e for e in edges
+            if abs(e['s0'][0] - e['s1'][0]) < 5e-4 and abs(e['s0'][1] - e['s1'][1]) > 2e-3
+        ]
+        if len(vert_lines) >= 2:
+            left = min(vert_lines, key=lambda e: (round((e['s0'][0] + e['s1'][0]) / 2.0, 4), -abs(e['s0'][1] - e['s1'][1])))
+            right = max(vert_lines, key=lambda e: (round((e['s0'][0] + e['s1'][0]) / 2.0, 4), abs(e['s0'][1] - e['s1'][1])))
+            span = abs((right['s0'][0] + right['s1'][0]) / 2.0 - (left['s0'][0] + left['s1'][0]) / 2.0)
+            if span >= 0.4 * ref_span and span >= 2e-3:
+                return (left['entity'], right['entity']), span, (left.get('source', 'line'), right.get('source', 'line'))
+    else:
+        horiz_lines = [
+            e for e in edges
+            if abs(e['s0'][1] - e['s1'][1]) < 5e-4 and abs(e['s0'][0] - e['s1'][0]) > 2e-3
+        ]
+        if len(horiz_lines) >= 2:
+            bottom = min(horiz_lines, key=lambda e: (round((e['s0'][1] + e['s1'][1]) / 2.0, 4), -abs(e['s0'][0] - e['s1'][0])))
+            top = max(horiz_lines, key=lambda e: (round((e['s0'][1] + e['s1'][1]) / 2.0, 4), abs(e['s0'][0] - e['s1'][0])))
+            span = abs((top['s0'][1] + top['s1'][1]) / 2.0 - (bottom['s0'][1] + bottom['s1'][1]) / 2.0)
+            if span >= 0.4 * ref_span and span >= 2e-3:
+                return (bottom['entity'], top['entity']), span, (bottom.get('source', 'line'), top.get('source', 'line'))
+    return None, 0.0, ()
+
+
 def insert_overall_envelope_dimensions(driver, drawing, source_model, views, evidence):
     """为工程图三视图自动标注真实几何极值总体外形尺寸，不伪造覆盖数值。"""
     from .model_dimensions import display_dimension_value
@@ -535,76 +606,103 @@ def insert_overall_envelope_dimensions(driver, drawing, source_model, views, evi
             geom_span = _edge_axis_span(edges, axis_idx)
             ref_span = min(view_span, geom_span) if geom_span > 2e-3 else view_span
 
-            pair = None
-            vertex_span = None
-            if kind == 'horizontal':
-                vert_lines = [
-                    e for e in edges
-                    if abs(e['s0'][0] - e['s1'][0]) < 5e-4 and abs(e['s0'][1] - e['s1'][1]) > 2e-3
-                ]
-                if len(vert_lines) >= 2:
-                    left = min(vert_lines, key=lambda e: (round((e['s0'][0] + e['s1'][0]) / 2.0, 4), -abs(e['s0'][1] - e['s1'][1])))
-                    right = max(vert_lines, key=lambda e: (round((e['s0'][0] + e['s1'][0]) / 2.0, 4), abs(e['s0'][1] - e['s1'][1])))
-                    span = abs((right['s0'][0] + right['s1'][0]) / 2.0 - (left['s0'][0] + left['s1'][0]) / 2.0)
-                    if span >= 0.4 * ref_span and span >= 2e-3:
-                        pair = (left['entity'], right['entity'])
-                        pos_x = (bounds[0] + bounds[2]) / 2.0
-                        pos_y = bounds[3] + text_offset[1]
+            if axis_idx == 0:
+                pos_x = (bounds[0] + bounds[2]) / 2.0
+                pos_y = bounds[3] + text_offset[1]
             else:
-                horiz_lines = [
-                    e for e in edges
-                    if abs(e['s0'][1] - e['s1'][1]) < 5e-4 and abs(e['s0'][0] - e['s1'][0]) > 2e-3
-                ]
-                if len(horiz_lines) >= 2:
-                    bottom = min(horiz_lines, key=lambda e: (round((e['s0'][1] + e['s1'][1]) / 2.0, 4), -abs(e['s0'][0] - e['s1'][0])))
-                    top = max(horiz_lines, key=lambda e: (round((e['s0'][1] + e['s1'][1]) / 2.0, 4), abs(e['s0'][0] - e['s1'][0])))
-                    span = abs((top['s0'][1] + top['s1'][1]) / 2.0 - (bottom['s0'][1] + bottom['s1'][1]) / 2.0)
-                    if span >= 0.4 * ref_span and span >= 2e-3:
-                        pair = (bottom['entity'], top['entity'])
-                        pos_x = bounds[2] + text_offset[0]
-                        pos_y = (bounds[1] + bounds[3]) / 2.0
-            if pair is None:
+                pos_x = bounds[2] + text_offset[0]
+                pos_y = (bounds[1] + bounds[3]) / 2.0
+
+            edge_pair, edge_span, edge_sources = _parallel_extreme_pair(edges, kind, ref_span)
+            pure_line_edges = [e for e in edges if e.get('source', 'line') == 'line']
+            line_pair, line_span, line_sources = _parallel_extreme_pair(pure_line_edges, kind, ref_span)
+            extremes = None
+            if edge_pair is None or edge_span < 0.92 * view_span:
                 extremes = _visible_vertex_extremes(view, module, math_util, axis_idx, occurrence_transforms)
-                if extremes is None or extremes[1] < 0.65 * ref_span or extremes[1] < 2e-3:
-                    failure_record = {'id': axis_id, 'view': view_id, 'reason': 'no_reliable_visible_extremes'}
-                    continue
-                pair, vertex_span = extremes
-                if axis_idx == 0:
-                    pos_x = (bounds[0] + bounds[2]) / 2
-                    pos_y = bounds[3] + text_offset[1]
-                else:
-                    pos_x = bounds[2] + text_offset[0]
-                    pos_y = (bounds[1] + bounds[3]) / 2
-            drawing.ClearSelection2(True)
-            try:
-                ok1 = bool(view.SelectEntity(pair[0], False))
-                ok2 = bool(view.SelectEntity(pair[1], True))
-                if not (ok1 and ok2):
-                    failure_record = {'id': axis_id, 'view': view_id, 'reason': 'edge_selection_failed'}
-                    continue
-                method = 'AddHorizontalDimension2' if kind == 'horizontal' else 'AddVerticalDimension2'
-                display = getattr(drawing, method)(pos_x, pos_y, 0)
+            vertex_pair = None
+            vertex_span = None
+            if extremes is not None and extremes[1] >= 0.65 * ref_span and extremes[1] >= 2e-3:
+                vertex_pair, vertex_span = extremes
+
+            attempts = []
+            seen_pairs = set()
+
+            def _add_attempt(mode_name, cand_pair, expected_span, verify_span, sources):
+                if cand_pair is None:
+                    return
+                key = (mode_name, id(cand_pair[0]), id(cand_pair[1]))
+                if key in seen_pairs:
+                    return
+                seen_pairs.add(key)
+                attempts.append((mode_name, cand_pair, expected_span, verify_span, sources))
+
+            # 若可见顶点跨度显著大于平行边跨度（如无轮廓直边的圆弧/斜台顶底），优先尝试可见顶点极值
+            prefer_vertices = (
+                vertex_pair is not None
+                and vertex_span is not None
+                and vertex_span <= view_span + 0.002
+                and (edge_pair is None or vertex_span > edge_span + 0.002)
+            )
+            if prefer_vertices:
+                _add_attempt('visible_vertices', vertex_pair, vertex_span, vertex_span, ('vertex', 'vertex'))
+            if edge_pair is not None:
+                need_span_check = any(src != 'line' for src in edge_sources)
+                _add_attempt('parallel_edges', edge_pair, edge_span, edge_span if need_span_check else None, edge_sources)
+            if not prefer_vertices and vertex_pair is not None:
+                _add_attempt('visible_vertices', vertex_pair, vertex_span, vertex_span, ('vertex', 'vertex'))
+            if line_pair is not None:
+                _add_attempt('parallel_edges', line_pair, line_span, None, line_sources)
+
+            if not attempts:
+                failure_record = {'id': axis_id, 'view': view_id, 'reason': 'no_reliable_visible_extremes'}
+                continue
+
+            for ref_kind, pair, expected_sheet_span, verify_sheet_span, _sources in attempts:
                 drawing.ClearSelection2(True)
-                if display is None:
-                    failure_record = {'id': axis_id, 'view': view_id, 'reason': 'native_add_dimension_returned_none'}
-                    continue
-                actual = display_dimension_value(display)
-                if actual.get('overridden') or not actual.get('uses_document_units') or actual.get('value_si', 0.0) <= 0:
-                    failure_record = {'id': axis_id, 'view': view_id, 'reason': 'invalid_display_dimension_state'}
-                    continue
-                if vertex_span is not None:
-                    scale = float(read_member(view, 'ScaleDecimal'))
-                    if scale <= 0 or not math.isclose(actual['value_si'] * scale, vertex_span, abs_tol=.0001):
-                        failure_record = {'id': axis_id, 'view': view_id, 'reason': 'vertex_dimension_projection_mismatch'}
+                try:
+                    ok1 = bool(view.SelectEntity(pair[0], False))
+                    ok2 = bool(view.SelectEntity(pair[1], True))
+                    if not (ok1 and ok2):
+                        failure_record = {'id': axis_id, 'view': view_id, 'reason': 'edge_selection_failed'}
                         continue
-                inserted.append((display, actual, {'id': axis_id, 'view': view_id, 'kind': kind,
-                                                   'auto_overall_dimension': True,
-                                                   'reference_geometry': 'visible_vertices' if vertex_span is not None else 'parallel_edges'}))
-                axis_inserted = True
+                    method = 'AddHorizontalDimension2' if kind == 'horizontal' else 'AddVerticalDimension2'
+                    display = getattr(drawing, method)(pos_x, pos_y, 0)
+                    drawing.ClearSelection2(True)
+                    if display is None:
+                        failure_record = {'id': axis_id, 'view': view_id, 'reason': 'native_add_dimension_returned_none'}
+                        continue
+                    actual = display_dimension_value(display)
+                    if actual.get('overridden') or not actual.get('uses_document_units') or actual.get('value_si', 0.0) <= 0:
+                        failure_record = {'id': axis_id, 'view': view_id, 'reason': 'invalid_display_dimension_state'}
+                        continue
+                    if verify_sheet_span is not None:
+                        scale = float(read_member(view, 'ScaleDecimal'))
+                        if scale <= 0 or not math.isclose(actual['value_si'] * scale, verify_sheet_span, abs_tol=0.001):
+                            try:
+                                ann_obj = _as_iface(module, read_member(display, 'GetAnnotation'), 'IAnnotation')
+                                if ann_obj.Select3(False, None):
+                                    drawing.Extension.DeleteSelection2(0)
+                            except Exception:
+                                pass
+                            drawing.ClearSelection2(True)
+                            failure_record = {'id': axis_id, 'view': view_id, 'reason': 'vertex_dimension_projection_mismatch'}
+                            continue
+                    try:
+                        scale_val = float(read_member(view, 'ScaleDecimal'))
+                    except Exception:
+                        scale_val = 0.0
+                    coverage = round((actual['value_si'] * scale_val) / view_span, 4) if scale_val > 0 and view_span > 0 else None
+                    inserted.append((display, actual, {'id': axis_id, 'view': view_id, 'kind': kind,
+                                                       'auto_overall_dimension': True,
+                                                       'reference_geometry': ref_kind,
+                                                       'coverage_ratio': coverage}))
+                    axis_inserted = True
+                    break
+                except Exception as exc:
+                    drawing.ClearSelection2(True)
+                    failure_record = {'id': axis_id, 'view': view_id, 'reason': str(exc)}
+            if axis_inserted:
                 break
-            except Exception as exc:
-                drawing.ClearSelection2(True)
-                failure_record = {'id': axis_id, 'view': view_id, 'reason': str(exc)}
         if not axis_inserted and failure_record is not None:
             pending.append(failure_record)
     recorded = []
@@ -620,13 +718,46 @@ def insert_overall_envelope_dimensions(driver, drawing, source_model, views, evi
     evidence['overall_dimensions'] = {
         'inserted_count': len(recorded),
         'inserted_ids': [r['requested']['id'] for r in recorded],
+        'values_mm': {
+            r['requested']['id']: round(float(r['model_dimension']['value_si']) * 1000.0, 3)
+            for r in recorded
+        },
+        'coverage_ratios': {
+            r['requested']['id']: r['requested'].get('coverage_ratio')
+            for r in recorded
+        },
         'pending': pending,
     }
     return evidence['overall_dimensions']
 
 
-def insert_auto_bom_balloons(driver, drawing, view, view_id, bom_evidence, evidence):
-    """在工程图视图自动生成 BOM 关联球标并核验与 BOM 行同步。"""
+def _component_match_keys(comp):
+    keys = []
+    try:
+        c_path = str(read_member(comp, 'GetPathName') or '').strip()
+        if c_path:
+            keys.append(Path(c_path).stem.strip().casefold())
+    except Exception:
+        pass
+    try:
+        raw_name = str(read_member(comp, 'Name2') or '').strip()
+    except Exception:
+        raw_name = ''
+    if raw_name:
+        for seg in dict.fromkeys((raw_name, raw_name.split('/')[-1])):
+            clean = seg.strip()
+            if not clean:
+                continue
+            keys.append(clean.casefold())
+            if '-' in clean:
+                base, suffix = clean.rsplit('-', 1)
+                if suffix.isdigit() and base.strip():
+                    keys.append(base.strip().casefold())
+    return list(dict.fromkeys(keys))
+
+
+def insert_auto_bom_balloons(driver, drawing, view, view_id, bom_evidence, evidence, fallback_views=None):
+    """在工程图视图自动生成 BOM 关联球标；主视图遮挡漏标件时自动向正交投影视图补标。"""
     module = _optional_typelib(drawing, view)
     drawing.ClearSelection2(True)
     view_name = str(read_member(view, 'GetName2'))
@@ -668,7 +799,7 @@ def insert_auto_bom_balloons(driver, drawing, view, view_id, bom_evidence, evide
                 continue
             if int(read_member(a_obj, 'GetType')) == 6:
                 spec_note = _as_iface(module, read_member(a_obj, 'GetSpecificAnnotation'), 'INote')
-                created_notes.append(spec_note)
+                created_notes.append((view_id, spec_note, False))
         except Exception:
             continue
 
@@ -708,27 +839,108 @@ def insert_auto_bom_balloons(driver, drawing, view, view_id, bom_evidence, evide
                         bounds[1] - 0.012,
                         0,
                     )
-                    created_notes.append(note)
+                    created_notes.append((view_id, note, False))
                     idx += 1
             except Exception:
                 continue
         drawing.ClearSelection2(True)
         read_member(drawing, 'EditRebuild3')
 
+    # 若主视图因遮挡导致部分 BOM 项缺少球标，则依次从正交辅助视图自动补标
+    bom_cells = (bom_evidence or {}).get('cells')
+    initial_texts = []
+    for _vid, note, _supp in created_notes:
+        try:
+            initial_texts.append(sanitize_bom_text(read_member(note, 'GetText')))
+        except Exception:
+            initial_texts.append('')
+    initial_sync = evaluate_bom_balloon_sync(bom_cells, initial_texts)
+    missing_by_key = {
+        str(item.get('part_key') or '').strip().casefold(): str(item.get('item_no') or '')
+        for item in initial_sync.get('missing_items', ())
+        if str(item.get('part_key') or '').strip()
+    }
+    if missing_by_key and fallback_views:
+        for fb_vid, fb_view in fallback_views:
+            if not missing_by_key:
+                break
+            if fb_view is None or fb_vid == view_id or not hasattr(fb_view, 'GetVisibleComponents'):
+                continue
+            try:
+                fb_bounds = [float(v) for v in read_member(fb_view, 'GetOutline')]
+                fb_comps = list(read_member(fb_view, 'GetVisibleComponents') or ())
+            except Exception:
+                continue
+            placed_idx = 0
+            view_changed = False
+            for comp in fb_comps:
+                if not missing_by_key:
+                    break
+                match_key = next((k for k in _component_match_keys(comp) if k in missing_by_key), None)
+                if match_key is None:
+                    continue
+                target_ent = None
+                for etype in (1, 3, 0):
+                    try:
+                        ents = list(fb_view.GetVisibleEntities2(comp, etype) or ())
+                    except Exception:
+                        ents = []
+                    if ents:
+                        target_ent = ents[0]
+                        break
+                if target_ent is None:
+                    continue
+                try:
+                    drawing.ClearSelection2(True)
+                    if not fb_view.SelectEntity(target_ent, False):
+                        continue
+                    opt = drawing.Extension.CreateBalloonOptions()
+                    if opt is None:
+                        continue
+                    opt.Style = 1
+                    opt.UpperTextContent = 1
+                    note = drawing.Extension.InsertBOMBalloon2(opt)
+                    if note is not None:
+                        set_annotation_position(
+                            note,
+                            fb_bounds[0] + (placed_idx + 1) * 0.014,
+                            fb_bounds[1] - 0.012,
+                            0,
+                        )
+                        created_notes.append((fb_vid, note, True))
+                        missing_by_key.pop(match_key, None)
+                        placed_idx += 1
+                        view_changed = True
+                except Exception:
+                    continue
+            if view_changed:
+                drawing.ClearSelection2(True)
+                read_member(drawing, 'EditRebuild3')
+
     balloon_texts = []
-    for note in created_notes:
+    supplemented_views = []
+    supplemented_count = 0
+    for ann_vid, note, supplemented in created_notes:
         text_val = ''
         try:
             text_val = sanitize_bom_text(read_member(note, 'GetText'))
         except Exception:
             text_val = ''
         balloon_texts.append(text_val)
-        row = annotation_evidence(note, 'balloon', {'view': view_id, 'text': text_val, 'auto_balloon': True})
+        meta = {'view': ann_vid, 'text': text_val, 'auto_balloon': True}
+        if supplemented:
+            meta['supplemented'] = True
+            supplemented_count += 1
+            if ann_vid not in supplemented_views:
+                supplemented_views.append(ann_vid)
+        row = annotation_evidence(note, 'balloon', meta)
         row['text'] = text_val
         evidence['annotations'].append(row)
         evidence['requested']['annotation_count'] += 1
 
-    sync = evaluate_bom_balloon_sync((bom_evidence or {}).get('cells'), balloon_texts)
+    sync = evaluate_bom_balloon_sync(bom_cells, balloon_texts)
+    sync['supplemented_views'] = supplemented_views
+    sync['supplemented_count'] = supplemented_count
     evidence['bom_balloon_sync'] = sync
     return sync
 
@@ -1003,7 +1215,8 @@ class ManufacturingDriver(NativeMachineDriver,NativeExportsMixin,DrawingAnnotati
                 if task.get('auto_balloons'):
                     b_view_id=task.get('balloon_view','top')
                     target_b_view=views.get(b_view_id) or model_views[0]
-                    insert_auto_bom_balloons(self,drawing,target_b_view,b_view_id,bom_evidence,_evidence.data)
+                    fb_views=[(vid,views[vid]) for vid in ('front','right','top') if vid!=b_view_id and vid in views]
+                    insert_auto_bom_balloons(self,drawing,target_b_view,b_view_id,bom_evidence,_evidence.data,fallback_views=fb_views)
             if task.get('auto_overall_dimensions'):
                 insert_overall_envelope_dimensions(self,drawing,source_model,views,_evidence.data)
             for balloon in task['balloons']:

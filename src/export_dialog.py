@@ -63,10 +63,13 @@ def list_part_rows(
         else:
             text = f"{float(thickness):g} mm（{source or '图纸标注'}）"
         needs_line_review = bool(getattr(job, "line_role_pending", ()))
+        size_hint = str(getattr(job, "size_hint", "") or "")
+        if needs_line_review and "待核对" not in size_hint:
+            size_hint = f"{size_hint} · 待核对" if size_hint else "待核对"
         rows.append(
             PartRow(
                 label=label,
-                size_text=str(getattr(job, "size_hint", "") or ""),
+                size_text=size_hint,
                 thickness_text=text.strip(),
                 bend_count=bend_count,
                 quantity=quantity,
@@ -224,7 +227,7 @@ def ask_export_all_options(
                 check.state(["disabled"])
             for text, width in (
                 (row.label, 16),
-                (row.size_text + (" · 待核对" if row.needs_line_review else ""), 22),
+                (row.size_text + (" · 待核对" if row.needs_line_review and "待核对" not in row.size_text else ""), 22),
                 (row.thickness_text, 25),
                 (str(row.bend_count), 6),
                 (str(max(row.quantity, 1)), 6),

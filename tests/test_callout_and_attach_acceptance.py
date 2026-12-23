@@ -426,6 +426,40 @@ class AttachReuseTests(unittest.TestCase):
         with patch.dict(sys.modules, modules):
             self.assertIsNone(launch._discover_attached(43210))
 
+    def test_attached_binding_adopts_referenced_child_docs(self):
+        lease = sw_session.SessionLease(task_id="attach-child-adopt")
+        lease.owned_docs["Main.SLDASM"] = object()
+        closed = []
+        app = SimpleNamespace(
+            ActiveDoc=None,
+            GetOpenDocumentByName=lambda _t: None,
+            CloseDoc=lambda title: closed.append(title),
+        )
+        lifetime = SimpleNamespace(
+            pid=43210,
+            executable=r"C:\Program Files\SOLIDWORKS\SLDWORKS.exe",
+            process=SimpleNamespace(poll=lambda: None),
+            probe=lambda pid: ProcessProbeInfo(43210, True, "SLDWORKS.exe") if pid == 43210 else None,
+        )
+        binding = launch.AttachedBinding(lifetime, app, lambda _a: 43210, lambda _a: ["Main.SLDASM", "Child.SLDPRT"])
+        lease.attached_existing = True
+        lease.shared_com_bound = True
+        lease.observed_pid = 43210
+        lease.foreign_titles_known = True
+        lease.note_bound_application(app)
+        lease.prove_attached_reuse(43210, lifetime.probe)
+
+        def _fake_adopt(l, _a):
+            l.note_owned_document("Child.SLDPRT")
+
+        with patch("owned_document_lifetime.adopt_leased_reference_documents", side_effect=_fake_adopt) as adopt_mock, \
+             patch("owned_document_lifetime.read_owned_inventory", return_value=["Main.SLDASM", "Child.SLDPRT"]), \
+             patch.object(launch, "_snapshot_open_documents", return_value=([], [])):
+            binding.validate(lease)
+        adopt_mock.assert_called_once()
+        self.assertIn("Child.SLDPRT", lease.owned_docs)
+        self.assertEqual(closed, [])
+
 
 if __name__ == "__main__":
     unittest.main()

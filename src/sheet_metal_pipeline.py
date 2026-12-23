@@ -81,7 +81,8 @@ def code_hash():
 def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
                angle_degrees=None, k_factor=None, flip_direction=None,
                relief_bend_indices=(), units_confirmed=False, bends_confirmed=False,
-               defaulted_parameters=(), line_role_review=None,bend_deduction_mm=None,factory_rule=None):
+               defaulted_parameters=(), line_role_review=None,bend_deduction_mm=None,factory_rule=None,
+               bend_allowance_mm=None):
     if not 0 <= profile_index < len(analysis.profiles):
         raise ValueError('selected profile does not exist')
     if outermost_containing_profile_index(analysis.profiles, profile_index) != profile_index:
@@ -108,7 +109,9 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
         raise ValueError('relief indices must belong to selected bend lines')
     pending = list(decision['pending'])
     deduction_mode=bend_deduction_mm is not None or factory_rule is not None
-    if deduction_mode and k_factor is not None:raise ValueError('choose fixed bend deduction or K factor, not both')
+    allowance_mode=bend_allowance_mm is not None
+    active_modes=sum(bool(flag) for flag in (deduction_mode, allowance_mode, k_factor is not None))
+    if active_modes>1:raise ValueError('choose fixed bend deduction, bend allowance, or K factor, not multiple')
     if factory_rule is not None and bends:
         if factory_rule.get('status')!='ready':pending.extend(factory_rule.get('pending') or ['factory_bend_rule_unconfirmed'])
         elif None in (thickness_mm,radius_mm,angle_degrees) or type(flip_direction) is not bool:
@@ -129,7 +132,9 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
     params = dict(thickness_mm=thickness_mm, radius_mm=radius_mm,
                   angle_degrees=angle_degrees, k_factor=k_factor, flip_direction=flip_direction)
     if deduction_mode:params['bend_deduction_mm']=bend_deduction_mm
-    for key in ('thickness_mm', 'radius_mm', 'angle_degrees', 'bend_deduction_mm' if deduction_mode else 'k_factor'):
+    if allowance_mode:params['bend_allowance_mm']=bend_allowance_mm
+    allowance_param_key='bend_deduction_mm' if deduction_mode else ('bend_allowance_mm' if allowance_mode else 'k_factor')
+    for key in ('thickness_mm', 'radius_mm', 'angle_degrees', allowance_param_key):
         value = params[key]
         if value is None:
             if bends or not bends_confirmed or key=='thickness_mm':pending.append(key)
@@ -147,6 +152,8 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
     for key in ('thickness_mm', 'radius_mm'):
         if params[key] is not None and params[key] <= 0:
             raise ValueError(key + ' must be positive')
+    if allowance_mode and params['bend_allowance_mm'] is not None and params['bend_allowance_mm'] <= 0:
+        raise ValueError('bend_allowance_mm must be positive')
     if angle_degrees is not None and not 0 < angle_degrees < 180:
         raise ValueError('bend angle must be between 0 and 180')
     if k_factor is not None and not 0 <= k_factor <= 1:
@@ -158,7 +165,7 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
     if '未指定' in analysis.units_name and not units_confirmed:
         pending.append('source_units')
     allowance = None
-    if bends and all(params[k] is not None for k in ('thickness_mm','radius_mm','angle_degrees','bend_deduction_mm' if deduction_mode else 'k_factor')):
+    if bends and all(params[k] is not None for k in ('thickness_mm','radius_mm','angle_degrees',allowance_param_key)):
         if radius_mm <= 0:
             raise ValueError('native generator requires positive radius')
         if deduction_mode:
@@ -166,6 +173,11 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
             spec,preview=resolve_fixed_bend_deduction(thickness_mm=thickness_mm,radius_mm=radius_mm,
                 angle_degrees=angle_degrees,deduction_mm=bend_deduction_mm,
                 material_name=factory_rule['material'] if factory_rule else 'explicit_operator_material_unconfirmed')
+        elif allowance_mode:
+            from bend_allowance import resolve_fixed_bend_allowance
+            spec,preview=resolve_fixed_bend_allowance(thickness_mm=thickness_mm,radius_mm=radius_mm,
+                angle_degrees=angle_degrees,allowance_mm=bend_allowance_mm,
+                material_name='explicit_operator_material_unconfirmed')
         else:
             spec, preview = resolve_bend_allowance_spec(thickness_mm=thickness_mm, radius_mm=radius_mm,
                 angle_degrees=angle_degrees, mode='k_factor', k_factor=k_factor)
@@ -195,6 +207,9 @@ def build_plan(analysis, *, profile_index=0, thickness_mm=None, radius_mm=None,
         plan['dimension_basis']='source_flat_blank_no_second_deduction'
         plan['deduction_basis']='per_bend'
         plan['factory_rule']=factory_rule
+    elif allowance_mode:
+        plan['bend_position']='centerline'
+        plan['dimension_basis']='source_flat_blank_no_second_deduction'
     if reviewed is not None:
         plan['line_role_review_sha256']=reviewed['review_sha256']
         plan['line_role_review_confirmed']=reviewed['confirmed']
@@ -233,7 +248,7 @@ def validate_native(plan, evidence, generation=None):
                 not math.isclose(row[key],plan['parameters'][parameter],rel_tol=0,abs_tol=1e-6)
                 for row in rows for key,parameter in (('radius_mm','radius_mm'),('angle_degrees','angle_degrees')))):
             raise RuntimeError('saved sketched bend radius/angle missing or mismatched')
-    for key in (('thickness_mm','radius_mm') if plan['bend_indices'] and mode=='bend_deduction' else ('thickness_mm','radius_mm','k_factor') if plan['bend_indices'] else ('thickness_mm',)):
+    for key in (('thickness_mm','radius_mm') if plan['bend_indices'] and mode in {'bend_deduction','bend_allowance'} else ('thickness_mm','radius_mm','k_factor') if plan['bend_indices'] else ('thickness_mm',)):
         actual = evidence.get(key)
         if type(actual) not in (float, int) or not math.isfinite(actual) or not math.isclose(actual, plan['parameters'][key], abs_tol=1e-6):
             raise RuntimeError(key + ' native readback mismatch or missing')
@@ -247,6 +262,12 @@ def validate_native(plan, evidence, generation=None):
         if (not positions or evidence.get('bend_position_readback_errors') or len(positions)!=evidence.get('bend_feature_count')
                 or not all(type(value) is int and value==4 for value in positions)):
             raise RuntimeError('native Bend Centerline position readback missing or mismatched')
+    if plan['bend_indices'] and mode=='bend_allowance':
+        from bend_allowance import SW_BEND_ALLOWANCE_DIRECT
+        actual=evidence.get('bend_allowance_mm')
+        if (evidence.get('bend_allowance_type')!=SW_BEND_ALLOWANCE_DIRECT or type(actual) not in (int,float)
+                or not math.isfinite(actual) or not math.isclose(actual,plan['parameters']['bend_allowance_mm'],abs_tol=1e-6)):
+            raise RuntimeError('fixed bend allowance mode/value readback mismatch or missing')
 
 
 def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
@@ -296,7 +317,7 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
         if quarantined:
             logger.info('quarantined orphan staging: %s', [str(q) for q in quarantined])
         if destination.exists():
-            manifest = json.loads((destination/'result.json').read_text())
+            manifest = json.loads((destination/'result.json').read_text(encoding='utf-8-sig'))
             if manifest['plan_id'] != plan_id or manifest['simulated_only'] != port.simulated:
                 raise RuntimeError('existing artifact manifest does not match')
             expected_status = 'simulated_pass' if port.simulated else 'native_features_verified'
@@ -447,7 +468,7 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
                   'generation': generated, 'reopen': evidence,
                   'cutting_audit': checkpoints['S3']['evidence'].get('cutting_audit'),
                   'artifact_sha256': {p.name: file_hash(p) for p in (part, flat)}}
-        (stage/'result.json').write_text(json.dumps(result, indent=2, default=str, allow_nan=False)+'\n')
+        (stage/'result.json').write_text(json.dumps(result, indent=2, default=str, allow_nan=False)+'\n', encoding='utf-8')
         _rename_with_lock_wait(stage, destination)
         stage = None
         # Keep the published artifact dir to result + products only (the
@@ -599,12 +620,12 @@ def run_plan(analysis, plan, output_dir, port: SheetMetalPort, bridge=None):
 class MockSheetMetalPort:
     simulated = True
     def generate(self, analysis, plan, part):
-        part.write_text(json.dumps({'mock': True, 'plan_id': plan['plan_id']}))
+        part.write_text(json.dumps({'mock': True, 'plan_id': plan['plan_id']}), encoding='utf-8')
         return {'auto_bent': False, 'cad_executed': False}
     def reopen_inspect(self, part):
         return {'mock': True, 'reopened': False, 'editable': False}
     def export_flat(self, part, dxf):
-        dxf.write_text(json.dumps({'mock': True, 'cad_executed': False}))
+        dxf.write_text(json.dumps({'mock': True, 'cad_executed': False}), encoding='utf-8')
     def abort(self, stage):
         pass
 

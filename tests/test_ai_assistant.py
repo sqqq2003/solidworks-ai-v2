@@ -100,8 +100,16 @@ class AssistantTests(unittest.TestCase):
         self.assertEqual(r['parsed']['target_overall_mm'],800);self.assertFalse(r['native_write_allowed'])
 
     def test_tool_schema_has_no_writer_and_is_strict(self):
+        from ai_assistant.tools import CALCULATIONS
         schemas=tool_definitions()
-        self.assertEqual({item['name'] for item in schemas}, {'get_project_capabilities','calculate_mechanics','review_roller_instruction','preview_parametric_functions','analyze_selected_dxf','inspect_selected_dxf_evidence','preview_selected_hole_pattern','prepare_selected_dxf_task','get_workbench_context'})
+        self.assertEqual({item['name'] for item in schemas}, {
+            'get_project_capabilities','calculate_mechanics','review_roller_instruction',
+            'preview_parametric_functions','analyze_selected_dxf','inspect_selected_dxf_evidence',
+            'preview_selected_hole_pattern','prepare_selected_dxf_task','get_workbench_context',
+            'get_factory_craft_config','recommend_drawing_layout','inspect_selected_dxf_dfm',
+            'inspect_selected_dxf_layout_collisions',
+        })
+        self.assertNotIn('cylinder', CALCULATIONS)
         for item in schemas:
             self.assertTrue(item['strict']);self.assertFalse(item['parameters']['additionalProperties'])
             self.assertEqual(set(item['parameters']['required']),set(item['parameters']['properties']))

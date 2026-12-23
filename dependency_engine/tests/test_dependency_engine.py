@@ -233,7 +233,7 @@ class TestCli(unittest.TestCase):
                 sys.executable, "-m", "dependency_engine.cli",
                 str(EXAMPLES / example), "--out-dir", str(out),
             ] + (extra or [])
-            proc = subprocess.run(cmd, capture_output=True, text=True, cwd=Path(__file__).resolve().parents[2])
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=Path(__file__).resolve().parents[2])
             report = None
             if (out / "precheck.json").exists():
                 report = json.loads((out / "precheck.json").read_text())
@@ -266,7 +266,7 @@ class TestCli(unittest.TestCase):
             before = src.read_text()
             proc = subprocess.run(
                 [sys.executable, "-m", "dependency_engine.cli", str(src), "--out-dir", str(Path(tmp) / "out")],
-                capture_output=True, text=True, cwd=Path(__file__).resolve().parents[2],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=Path(__file__).resolve().parents[2],
             )
             self.assertEqual(proc.returncode, 0)
             self.assertEqual(src.read_text(), before)

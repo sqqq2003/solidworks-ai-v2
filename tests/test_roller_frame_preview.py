@@ -1,5 +1,6 @@
 """User-supplied frame rules must stay planning-only until independently bound."""
 import copy
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -59,8 +60,13 @@ class FramePreviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.preview(config)
 
     def test_yaml_import_and_unsafe_yaml_tags(self):
+        path=self.path.with_suffix('.yaml')
+        if importlib.util.find_spec('yaml') is None:
+            path.write_text('pitch_mm: 88.9\n',encoding='utf8')
+            with self.assertRaisesRegex(ValueError,'PyYAML'):preview_parameters(1500,800,500,spec_path=path)
+            return
         import yaml
-        path=self.path.with_suffix('.yaml');path.write_text(yaml.safe_dump(fixture()),encoding='utf8')
+        path.write_text(yaml.safe_dump(fixture()),encoding='utf8')
         result=preview_parameters(1500,800,500,spec_path=path)
         self.assertEqual(result['plan']['machine_id'],'roller_frame')
         path.write_text('!!python/object/apply:builtins.print [should_not_execute]',encoding='utf8')

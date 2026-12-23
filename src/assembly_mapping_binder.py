@@ -312,6 +312,7 @@ def inspect_assembly_master_readonly(
     sw_exe: str | Path | None = None,
     active_session: tuple[Any, Any, Any] | None = None,
     max_component_docs: int = 250,
+    reuse_existing: bool = False,
 ) -> dict[str, Any]:
     """严格以 Silent+ReadOnly 模式打开装配主模型采集配置/引用/尺寸/方程，绝不执行任何写入或保存。"""
     asm_file = Path(assembly_path).expanduser().resolve(strict=True)
@@ -322,7 +323,7 @@ def inspect_assembly_master_readonly(
     import solidworks_generator as sw
     from owned_document_lifetime import adopt_leased_reference_documents
     from part_verification import read_active_configuration_name
-    from sw_owned_launch import owned_solidworks
+    from sw_owned_launch import owned_solidworks, select_sw_session
     from sw_session import close_owned_document, current_lease, run_on_task_sta
 
     def _adopt_all_asm_refs(lease: Any, app: Any) -> None:
@@ -537,7 +538,12 @@ def inspect_assembly_master_readonly(
         raise ValueError("inspect_assembly_master_readonly 需要提供 sw_exe 或 active_session")
 
     def _job() -> dict[str, Any]:
-        with owned_solidworks(Path(sw_exe)) as binding:
+        ctx_mgr = (
+            select_sw_session(Path(sw_exe), reuse_existing=True)
+            if reuse_existing
+            else owned_solidworks(Path(sw_exe))
+        )
+        with ctx_mgr as binding:
             lease = current_lease()
             module = sw.ensure_solidworks_typelib()
             app = sw._as_interface(module, binding.app, "ISldWorks")

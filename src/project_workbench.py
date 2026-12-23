@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -49,7 +50,18 @@ def confirmation_digest(job):
     return hashlib.sha256(json.dumps(payload,sort_keys=True,allow_nan=False).encode()).hexdigest()
 
 
-def bounded_run(command, *, cwd, timeout, **kwargs):
+def _accepts_kwarg(fn, name):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
+
+
+def bounded_run(command, *, cwd, timeout, on_output_line=None, **kwargs):
     """Bound UI waiting without killing Python or an owned/unknown SW process.
 
     A timeout leaves the worker running and a persistent recovery marker. All
@@ -70,7 +82,11 @@ def bounded_run(command, *, cwd, timeout, **kwargs):
             raise RuntimeError('unresolved native worker: inspect runtime/project-workers before continuing')
     with stdout_path.open('x',encoding='utf-8') as out, stderr_path.open('x',encoding='utf-8') as err:
         try:
-            process = subprocess.Popen(command,cwd=cwd,stdout=out,stderr=err,shell=False)
+            from runtime_env_selector import resolve_cli_python, subprocess_hidden_kwargs
+            run_cmd = list(command)
+            if run_cmd and run_cmd[0] == sys.executable:
+                run_cmd[0] = resolve_cli_python(sys.executable)
+            process = subprocess.Popen(run_cmd,cwd=cwd,stdout=out,stderr=err,shell=False,**subprocess_hidden_kwargs())
             from app_logging import get_journal
             get_journal().record('worker_started',worker_pid=process.pid,native=native,stdout_file=str(stdout_path),stderr_file=str(stderr_path))
         except Exception:
@@ -81,7 +97,45 @@ def bounded_run(command, *, cwd, timeout, **kwargs):
             marker.write_text(json.dumps({'pid':process.pid,'command':command,
                 'stdout':str(stdout_path),'stderr':str(stderr_path)}),encoding='utf-8')
         try:
-            process.wait(timeout=timeout)
+            if callable(on_output_line):
+                deadline = time.monotonic() + float(timeout)
+                offset = 0
+                carry = ''
+                def _drain_stderr(*, flush_tail=False):
+                    nonlocal offset, carry
+                    try:
+                        raw = stderr_path.read_bytes()
+                    except OSError:
+                        return
+                    if len(raw) > offset:
+                        chunk = raw[offset:].decode('utf-8', errors='replace')
+                        offset = len(raw)
+                        data = carry + chunk
+                        lines = data.splitlines(keepends=True)
+                        carry = ''
+                        for part in lines:
+                            if part.endswith(('\n', '\r')):
+                                clean = part.rstrip('\r\n')
+                                if clean:
+                                    try:on_output_line(clean)
+                                    except Exception:pass
+                            else:
+                                carry = part
+                    if flush_tail and carry:
+                        clean = carry.rstrip('\r\n')
+                        carry = ''
+                        if clean:
+                            try:on_output_line(clean)
+                            except Exception:pass
+                while process.poll() is None:
+                    _drain_stderr()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    time.sleep(min(0.12, max(0.01, remaining)))
+                _drain_stderr(flush_tail=True)
+            else:
+                process.wait(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             # Reap only the child process; never terminate it or SolidWorks.
             threading.Thread(target=process.wait,daemon=True).start()
@@ -120,6 +174,13 @@ def capabilities():
             {'id':'native_assembly_acceptance','state':'native_implemented_pending_engineering_review','entry':'work/project.py assembly-audit'},
             {'id':'native_engineering_drawings','state':'scaffold_pending_native','entry':'src/a01_next/drawing_export.py'},
             {'id':'batch_drawing_export','state':'native_implemented_pending_engineering_review','entry':'work/project.py batch-drawings'},
+            {'id':'five_sheet_drawing','state':'native_implemented_pending_engineering_review','entry':'work/project.py five-sheets'},
+            {'id':'assembly_laser_export','state':'native_implemented_pending_engineering_review','entry':'work/project.py export-laser-dxf'},
+            {'id':'excel_summary_export','state':'offline_implemented_pending_engineering_review','entry':'work/project.py export-excel'},
+            {'id':'batch_custom_properties','state':'native_implemented_pending_engineering_review','entry':'work/project.py batch-props'},
+            {'id':'drawing_visual_review','state':'offline_implemented_pending_engineering_review','entry':'work/project.py visual-review'},
+            {'id':'sw_mcp_server','state':'offline_implemented_pending_engineering_review','entry':'work/project.py mcp-server'},
+            {'id':'full_delivery_pipeline','state':'native_implemented_pending_engineering_review','entry':'src/full_delivery_pipeline.py'},
             {'id':'desktop','state':'implemented_pending_desktop_test','entry':'app.py'},
         ], 'mechanical_acceptance':'unverified','pending_original_feature_contracts':0,'separately_tested_original_feature_contracts':36}
 
@@ -277,6 +338,10 @@ def doctor():
         'python_executable':sys.executable,'ezdxf_available':available('ezdxf'),
         'tkinter_available':available('tkinter'),
         'pywin32_available':available('pythoncom'),
+        'pillow_available':available('PIL'),
+        'matplotlib_available':available('matplotlib'),
+        'openpyxl_available':available('openpyxl'),
+        'single_python_unified':all(available(m) for m in ('ezdxf','tkinter','PIL','matplotlib','openpyxl')) and (sys.platform!='win32' or available('pythoncom')),
         'sw_started':False,'cad_executed':False,'desktop_display_tested':False,
         'note':'Import availability is not SolidWorks installation or ownership proof.'}
 
@@ -447,6 +512,64 @@ def build_command(job: dict, *, root=ROOT):
                 raise ValueError('batch selection must contain unique nonempty labels')
             for label in labels:cmd.extend(['--batch-label',label])
             cmd.extend(['--batch-source-sha256',job['source_sha256']])
+        if job.get('part_resizes') is not None:
+            if not job.get('selected_labels'):
+                raise ValueError('逐件改尺寸需要明确的批量选择清单')
+            from batch_sheet_delivery import selected_profile_map
+            from sheet_part_resize import normalize_part_resizes
+            profiles = selected_profile_map(job)
+            norm_resizes = normalize_part_resizes(job['part_resizes'], selected_profiles=profiles)
+            if norm_resizes != job['part_resizes']:
+                raise ValueError('逐件改尺寸参数与确认清单不一致')
+            for spec in norm_resizes:
+                cmd.extend(['--batch-part-resize', json.dumps(spec, ensure_ascii=False, separators=(',', ':'))])
+        if job.get('part_thickness_overrides') is not None:
+            if not job.get('selected_labels'):
+                raise ValueError('逐件板厚指定需要明确的批量选择清单')
+            overrides = job['part_thickness_overrides']
+            selected_set = set(job['selected_labels'])
+            if not isinstance(overrides, dict) or any(k not in selected_set for k in overrides):
+                raise ValueError('逐件板厚指定包含未选中的零件')
+            for k in sorted(overrides):
+                v = overrides[k]
+                if type(v) not in (int, float) or not math.isfinite(float(v)) or float(v) <= 0:
+                    raise ValueError(f'{k} 的指定板厚无效')
+                cmd.extend(['--batch-part-thickness', json.dumps({'label': k, 'thickness_mm': float(v)}, ensure_ascii=False, separators=(',', ':'))])
+        norm_bend_overrides = None
+        if job.get('part_bend_overrides') is not None:
+            if not job.get('selected_labels'):
+                raise ValueError('逐件折弯覆写需要明确的批量选择清单')
+            from batch_export import normalize_part_bend_overrides
+            norm_bend_overrides = normalize_part_bend_overrides(
+                job['part_bend_overrides'],
+                selected_labels=job['selected_labels'],
+            )
+            if norm_bend_overrides:
+                payload = json.dumps(
+                    norm_bend_overrides,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(',', ':'),
+                    allow_nan=False,
+                )
+                if len(payload) > 30000:
+                    raise ValueError('逐件折弯覆写参数过大')
+                cmd.extend(['--part-bend-overrides-json', payload])
+        if job.get('include_text_frame_labels') is not None:
+            if not job.get('selected_labels'):
+                raise ValueError('文字框转零件确认需要明确的批量选择清单')
+            inc_frames = job['include_text_frame_labels']
+            if (
+                not isinstance(inc_frames, (list, tuple))
+                or any(not isinstance(v, str) or not v.strip() for v in inc_frames)
+                or len(set(inc_frames)) != len(inc_frames)
+            ):
+                raise ValueError('允许转为零件的文字框清单必须是非空且唯一的编号列表')
+            selected_set = set(job['selected_labels'])
+            if set(inc_frames) - selected_set:
+                raise ValueError('允许转为零件的文字框清单包含未选中的零件')
+            for lbl in inc_frames:
+                cmd.extend(['--batch-include-text-frame', lbl])
         if job.get('factory_bend_table_sha256') is not None:
             from factory_bend_rules import shop_bend_table_sha256
             expected=job['factory_bend_table_sha256']
@@ -454,11 +577,42 @@ def build_command(job: dict, *, root=ROOT):
             cmd.extend(['--batch-factory-table-sha256',expected])
         for key in ('thickness','radius','angle'):
             cmd.extend(['--'+key,number(job.get(key),key)])
+        batch_mode = job.get('bend_mode')
+        if batch_mode is not None and batch_mode not in {'factory_table', 'k_factor', 'bend_deduction', 'bend_allowance'}:
+            raise ValueError(f'无效的批量折弯模式：{batch_mode!r}')
+        batch_k = job.get('k_factor')
+        batch_bd = job.get('bend_deduction_mm')
+        batch_ba = job.get('bend_allowance_mm')
+        supplied_bend = [name for name, val in (('k_factor', batch_k), ('bend_deduction', batch_bd), ('bend_allowance', batch_ba)) if val is not None]
+        if len(supplied_bend) > 1:
+            raise ValueError('批量折弯参数 K / BD / BA 不可同时指定')
+        if batch_mode == 'factory_table' and supplied_bend:
+            raise ValueError('本厂扣除表模式不能同时指定显式 K / BD / BA')
+        if batch_mode in {'k_factor', 'bend_deduction', 'bend_allowance'} and supplied_bend != [batch_mode]:
+            raise ValueError(f'批量折弯模式 {batch_mode} 与传入参数不匹配')
+        if batch_k is not None:
+            if type(batch_k) not in (int, float) or not math.isfinite(batch_k) or not 0 <= batch_k <= 1:
+                raise ValueError('explicit K factor from 0 to 1 required')
+            cmd.extend(['--k-factor', str(batch_k)])
+        elif batch_bd is not None:
+            if type(batch_bd) not in (int, float) or not math.isfinite(batch_bd) or batch_bd < 0:
+                raise ValueError('explicit nonnegative bend deduction required')
+            cmd.extend(['--bend-deduction', str(batch_bd)])
+        elif batch_ba is not None:
+            if type(batch_ba) not in (int, float) or not math.isfinite(batch_ba) or batch_ba <= 0:
+                raise ValueError('explicit positive bend allowance required')
+            cmd.extend(['--bend-allowance', str(batch_ba)])
         if job.get('flip') is True:
             cmd.append('--flip')
         if job.get('sheet_delivery'):
             if job['sheet_delivery'] is not True or not job.get('selected_labels'):
                 raise ValueError('批量下料资料需要明确选择清单')
+            if (
+                batch_k is not None
+                or batch_ba is not None
+                or any(v.get('mode') != 'bend_deduction' for v in (norm_bend_overrides or {}).values())
+            ):
+                raise ValueError('批量下料资料要求本厂BD表，不支持K或BA模式')
             from batch_sheet_delivery import selected_profile_map
             selected_profile_map(job,require_binding=True)
             cmd.extend(['--sheet-delivery','--verify-reopen'])
@@ -512,13 +666,19 @@ def build_command(job: dict, *, root=ROOT):
         else:
             k = job.get('k_factor')
             bd=job.get('bend_deduction_mm')
+            ba=job.get('bend_allowance_mm')
+            if sum(v is not None for v in (k, bd, ba)) > 1:
+                raise ValueError('explicit deduction, bend allowance, or K required, not multiple')
             if bd is not None:
-                if k is not None or type(bd) not in (int,float) or not math.isfinite(bd) or bd<0:raise ValueError('explicit nonnegative deduction or K required, not both')
+                if type(bd) not in (int,float) or not math.isfinite(bd) or bd<0:raise ValueError('explicit nonnegative deduction or K required, not both')
                 if job.get('factory_bend_selection'):
                     from factory_bend_rules import shop_bend_spec
                     spec,current=shop_bend_spec(job['thickness'],job['radius'],job['angle'],reverse=bool(job.get('flip')))
                     if current!=job['factory_bend_selection'] or spec.bend_deduction_mm!=bd:raise ValueError('factory table changed since task review')
                 cmd.extend(['--bend-deduction',str(bd)])
+            elif ba is not None:
+                if type(ba) not in (int,float) or not math.isfinite(ba) or ba<=0:raise ValueError('explicit positive bend allowance required')
+                cmd.extend(['--bend-allowance',str(ba)])
             elif type(k) not in (int,float) or not math.isfinite(k) or not 0 <= k <= 1:
                 raise ValueError('explicit K factor from 0 to 1 required')
             else:cmd.extend(['--k-factor',str(k)])
@@ -555,7 +715,7 @@ def build_command(job: dict, *, root=ROOT):
     return cmd
 
 
-def execute_job(job, *, root=ROOT, runner=bounded_run):
+def execute_job(job, *, root=ROOT, runner=bounded_run, on_worker_progress=None):
     from app_logging import get_journal
     journal=get_journal();job_id=uuid.uuid4().hex[:16];journal.record('job_started',job_id=job_id,job=job)
     started = time.monotonic()
@@ -569,7 +729,18 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
         # No shell interpolation, environment dump or automatic native-process kill.
         timeout = job.get('timeout_seconds',600)
         number(timeout,'timeout_seconds')
-        completed = runner(command,cwd=root,capture_output=True,text=True,encoding='utf-8',errors='replace',shell=False,timeout=timeout)
+        run_kwargs = dict(cwd=root,capture_output=True,text=True,encoding='utf-8',errors='replace',shell=False,timeout=timeout)
+        if callable(on_worker_progress) and _accepts_kwarg(runner, 'on_output_line'):
+            from cad_live_progress import LiveProgressTracker
+            total_hint = len(job.get('selected_labels') or ()) if job.get('action') == 'batch' else 1
+            tracker = LiveProgressTracker(total_parts=total_hint)
+            def _handle_line(line):
+                ev = tracker.feed_line(line)
+                if ev is not None:
+                    try:on_worker_progress(ev)
+                    except Exception:pass
+            run_kwargs['on_output_line'] = _handle_line
+        completed = runner(command,**run_kwargs)
         events, raw = [], []
         for line in completed.stdout.splitlines():
             try:
@@ -624,10 +795,13 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
                 count=done.get('bend_count')
                 if type(count) is not int or not 0<=count<=4096:raise ValueError('invalid sheet bend count in reopen receipt')
                 deduction=job.get('bend_deduction_mm')
+                allowance_val=job.get('bend_allowance_mm')
+                mode_name='bend_deduction' if deduction is not None else ('bend_allowance' if allowance_val is not None else 'k_factor')
                 expected={'bend_indices':list(range(count)),
                     'parameters':{'thickness_mm':job.get('thickness'),'radius_mm':job.get('radius'),
-                        'angle_degrees':job.get('angle'),'k_factor':job.get('k_factor'),'bend_deduction_mm':deduction},
-                    'bend_allowance':{'spec':{'mode':'bend_deduction' if deduction is not None else 'k_factor'}}}
+                        'angle_degrees':job.get('angle'),'k_factor':job.get('k_factor'),
+                        'bend_deduction_mm':deduction,'bend_allowance_mm':allowance_val},
+                    'bend_allowance':{'spec':{'mode':mode_name}}}
                 validate_native(expected,(done.get('reopen') or {}).get('sheet_native') or {})
                 status='reopen_sheet_parameters_verified'
             elif (done.get('reopen') or {}).get('status') in {'reopen_dimensions_verified','reopened_rebuilt'}:
@@ -635,6 +809,12 @@ def execute_job(job, *, root=ROOT, runner=bounded_run):
         result = {**base,'status':status,'returncode':completed.returncode,'events':events,
                   'stderr':completed.stderr,'non_json_output':raw,'command':command,
                   'elapsed_seconds':round(time.monotonic()-started,3)}
+        if job.get('kind') == 'sheet' and job.get('action') == 'batch' and done and done.get('kind') == 'sheet_batch':
+            if job.get('confirmation_digest'):
+                result['sheet_batch_digest'] = job['confirmation_digest']
+            if ((done.get('accounting') or {}).get('session_disconnected') is True or
+                    any(part.get('session_disconnected') is True for part in done.get('deliveries') or ())):
+                result['native_session_disconnected'] = True
         if status=='reopen_sheet_parameters_verified':result['native_parameters_verified']=True
         if job.get('action')=='batch' and job.get('sheet_delivery') and status!='failed':
             from batch_sheet_delivery import summarize_batch_delivery
@@ -791,13 +971,20 @@ def run_batch(jobs, *, execute=execute_job, stop_requested=lambda:False, on_prog
         if on_progress is not None:
             try:on_progress(idx, total, 'starting', job)
             except Exception:pass
-        result = execute(job)
+        if on_progress is not None and _accepts_kwarg(execute, 'on_worker_progress'):
+            def _worker_cb(ev, _idx=idx, _tot=total):
+                try:on_progress(_idx, _tot, 'worker_progress', ev)
+                except Exception:pass
+            result = execute(job, on_worker_progress=_worker_cb)
+        else:
+            result = execute(job)
         results.append(result)
         if on_progress is not None:
             try:on_progress(idx, total, 'finished', result)
             except Exception:pass
         # Never continue CAD writes after an unknown native failure.
-        if result['status'] == 'timed_out' or (uses_native_session(job) and result['status'] == 'failed'):
+        if (result['status'] == 'timed_out' or result.get('native_session_disconnected') is True
+                or (uses_native_session(job) and result['status'] == 'failed')):
             blocked = True
     counts = {state:sum(r['status']==state for r in results) for state in sorted({r['status'] for r in results})}
     return {'schema_version':1,'status':'failed' if counts.get('failed') or counts.get('timed_out') else (

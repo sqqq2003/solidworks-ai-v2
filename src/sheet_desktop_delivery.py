@@ -14,12 +14,34 @@ def delivery_directory(part):
     return part.parent/(part.stem+'-下料资料')
 
 
-def resize_metadata(scale=None,preserve_circle_holes=False):
+def resize_metadata(scale=None, preserve_circle_holes=False, *, part_resize=None):
+    if part_resize is not None:
+        if scale is not None or preserve_circle_holes:
+            raise ValueError('逐件改尺寸不能与统一缩放比例同时存在')
+        from sheet_part_resize import normalize_part_resize_spec
+        norm = normalize_part_resize_spec(part_resize)
+        return {
+            'uniform_scale': None,
+            'preserve_circle_holes': bool(norm['preserve_hole_size']),
+            'part_resize': norm,
+            'thickness_scaled': False,
+        }
     if type(preserve_circle_holes) is not bool:raise ValueError('explicit circle-hole policy required')
     if scale is not None and (type(scale) not in (int,float) or not math.isfinite(scale) or scale<=0):raise ValueError('finite positive scale required')
     if scale is None and preserve_circle_holes:raise ValueError('保持孔径需要显式缩放倍数')
     return {'uniform_scale':float(scale) if scale is not None else None,
         'preserve_circle_holes':preserve_circle_holes,'thickness_scaled':False}
+
+
+def _validate_resize_metadata(resize):
+    if not isinstance(resize, dict):
+        raise ValueError('尺寸处理记录无效，板厚不能随平面缩放')
+    if resize.get('part_resize') is not None:
+        expected = resize_metadata(part_resize=resize['part_resize'])
+    else:
+        expected = resize_metadata(resize.get('uniform_scale'), resize.get('preserve_circle_holes', False))
+    if resize != expected:
+        raise ValueError('尺寸处理记录无效，板厚不能随平面缩放')
 
 
 def delivery_rule(thickness,radius,angle,*,flat_only=False,k_factor=None,deduction=None,reverse=False):
@@ -38,8 +60,7 @@ def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness
     from shop_notes import write_shop_notes
     if reopen.get('sheet_parameters_verified') is not True:raise ValueError('导出下料资料前必须完成保存重开参数验证')
     if resize is None:resize=resize_metadata()
-    if not isinstance(resize,dict) or resize!=resize_metadata(resize.get('uniform_scale'),resize.get('preserve_circle_holes',False)):
-        raise ValueError('尺寸处理记录无效，板厚不能随平面缩放')
+    _validate_resize_metadata(resize)
     part=Path(part).resolve(strict=True);source=Path(source).resolve(strict=True)
     if sha(source)!=source_sha256:raise ValueError('来源已变化，不能导出下料资料')
     before=sha(part);folder=delivery_directory(part);folder.mkdir(exist_ok=False)
@@ -53,7 +74,15 @@ def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness
         hole_check=None
         if source_profile is not None:
             from sheet_export_frame import check_export_holes
-            hole_check=check_export_holes(source,cutting,source_profile,scale=resize['uniform_scale'],preserve_holes=resize['preserve_circle_holes'])
+            has_part_resize = resize.get('part_resize') is not None
+            hole_check=check_export_holes(
+                source,
+                cutting,
+                source_profile,
+                scale=None if has_part_resize else resize['uniform_scale'],
+                preserve_holes=False if has_part_resize else resize['preserve_circle_holes'],
+                part_resize=resize.get('part_resize'),
+            )
             if hole_check['status']=='mismatch':raise ValueError('下料轮廓或孔槽与来源不一致，不能交付下料资料')
         products=[cutting]
         if bend_count:
@@ -62,7 +91,10 @@ def export_sheet_delivery(part,*,source,source_sha256,expected_size_mm,thickness
         write_shop_notes(notes,cutting_dxf=cutting,expected_size_mm=expected_size_mm,thickness_mm=thickness_mm,
             bend_count=bend_count,factory_selection=selection);products.append(notes)
         with notes.open('a',encoding='utf-8') as stream:
-            if resize['uniform_scale'] is None:stream.write('本次尺寸处理：不缩放原图轮廓和孔槽。\n')
+            if resize.get('part_resize') is not None:
+                from sheet_part_resize import format_part_resize_note
+                stream.write(format_part_resize_note(resize['part_resize'], thickness_mm, target_size_mm=expected_size_mm))
+            elif resize['uniform_scale'] is None:stream.write('本次尺寸处理：不缩放原图轮廓和孔槽。\n')
             elif resize['preserve_circle_holes']:
                 stream.write(f"本次平面等比例：{resize['uniform_scale']:g} 倍；圆孔孔径保持不变，已支持长圆孔的槽宽/槽长也保持不变；孔/槽中心随比例变化；其他孔型需复核；板厚保持 {thickness_mm:g} mm。\n")
             else:
@@ -111,7 +143,15 @@ def validate_delivery_receipt(receipt,part,source_sha256,*,bend_count,resize=Non
         source=Path(data['source_path']).resolve(strict=True)
         if sha(source)!=source_sha256:raise ValueError('孔槽来源已变化')
         policy=data.get('resize') or resize_metadata()
-        current=check_export_holes(source,folder/'下料.DXF',data['source_profile'],scale=policy['uniform_scale'],preserve_holes=policy['preserve_circle_holes'])
+        has_part_resize = policy.get('part_resize') is not None
+        current=check_export_holes(
+            source,
+            folder/'下料.DXF',
+            data['source_profile'],
+            scale=None if has_part_resize else policy['uniform_scale'],
+            preserve_holes=False if has_part_resize else policy['preserve_circle_holes'],
+            part_resize=policy.get('part_resize'),
+        )
         if json.dumps(current,sort_keys=True,allow_nan=False)!=json.dumps(data.get('hole_check'),sort_keys=True,allow_nan=False) or current['status']=='mismatch':raise ValueError('孔槽对照回执失效')
         if 'hole_check_status' in receipt and receipt.get('hole_check_status')!=current['status']:
             raise ValueError('下料资料孔槽状态与清单不一致')

@@ -64,9 +64,10 @@ class RollerTurnedVariantWindow:
         self.quantity = tk.StringVar(value="1")
         ttk.Entry(top, textvariable=self.quantity, width=6).pack(side="left", padx=6)
 
+        from ui.workbench_context import default_output_root
         self.source = tk.StringVar(value="")
         self.sw_exe = tk.StringVar(value=sw_exe)
-        self.parent_path = tk.StringVar(value=str(Path.home() / "Desktop" / "text"))
+        self.parent_path = tk.StringVar(value=str(default_output_root()))
 
         for label, var, mode in [
             ("来源 DXF 图纸", self.source, "dxf"),

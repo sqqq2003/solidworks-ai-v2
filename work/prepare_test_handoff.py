@@ -38,7 +38,7 @@ def collect(root, source_index=None):
     root = Path(root).resolve()
     # Only deliberately versioned source paths; never collect untracked files.
     names = (list(source_index['files']) if source_index is not None else
-        subprocess.check_output(['git','ls-files','--cached','-z'],cwd=root).decode().split('\0'))
+        subprocess.check_output(['git','ls-files','--cached','-z'],cwd=root,stdin=subprocess.DEVNULL,stderr=subprocess.PIPE).decode().split('\0'))
     result = []
     for name in sorted(set(names)-{''}):
         path = Path(name)
@@ -62,8 +62,8 @@ def collect(root, source_index=None):
 def committed_sources(root, revision):
     """Read allowlisted regular files from one immutable Git commit, not disk."""
     root=Path(root).resolve()
-    revision=subprocess.check_output(['git','rev-parse','--verify',revision+'^{commit}'],cwd=root).decode().strip()
-    tree=subprocess.check_output(['git','ls-tree','-rz','--full-tree',revision],cwd=root)
+    revision=subprocess.check_output(['git','rev-parse','--verify',revision+'^{commit}'],cwd=root,stdin=subprocess.DEVNULL,stderr=subprocess.PIPE).decode().strip()
+    tree=subprocess.check_output(['git','ls-tree','-rz','--full-tree',revision],cwd=root,stdin=subprocess.DEVNULL,stderr=subprocess.PIPE)
     names=[]
     for entry in tree.split(b'\0'):
         if not entry:continue
@@ -74,7 +74,7 @@ def committed_sources(root, revision):
         if kind!='blob' or mode not in ('100644','100755'):raise ValueError('non-regular committed source refused: '+name)
         names.append(name)
     if not names:raise ValueError('no committed source files')
-    raw=subprocess.check_output(['git','archive','--format=zip',revision,'--',*names],cwd=root)
+    raw=subprocess.check_output(['git','archive','--format=zip',revision,'--',*names],cwd=root,stdin=subprocess.DEVNULL,stderr=subprocess.PIPE)
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         files={name:archive.read(name) for name in names}
     return revision,files
@@ -93,7 +93,7 @@ def build_package(root, output, revision, *, source_index=None, committed=False)
     else:
         files = collect(root, source_index) if source_index is not None else collect(root)
         payloads={p.as_posix():(root/p).read_bytes() for p in files}
-    dirty = False if committed or source_index is not None else bool(subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=root).strip())
+    dirty = False if committed or source_index is not None else bool(subprocess.check_output(['git','status','--porcelain','--untracked-files=no'],cwd=root,stdin=subprocess.DEVNULL,stderr=subprocess.PIPE).strip())
     manifest = {'schema_version':1,'revision':revision,'scope':'whole_project_source_only',
         'tracked_workspace_dirty':dirty,'untracked_files_included':False,
         'collection_policy':'immutable_git_commit' if committed else ('pinned_git_blob_source_index' if source_index is not None else 'tracked_source_allowlist_v2'),

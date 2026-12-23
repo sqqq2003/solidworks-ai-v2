@@ -261,17 +261,13 @@ def run_drawing_bom_sync(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def open_resize_workbench(parent, journal=None):
-    """打开 F1–F5 改型闭环核验引导窗口（只读离线分析）。"""
+def build_resize_workbench_panel(parent, *, host_window=None, journal=None) -> dict[str, Any]:
+    """构建可嵌入主页面或独立弹窗的 F1–F5 改型闭环核验面板（只读离线分析）。"""
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
-    window = tk.Toplevel(parent)
-    window.title("改型闭环核验")
-    window.geometry("1040x720")
-    window.minsize(920, 620)
-
-    body = ttk.Frame(window, padding=14)
+    dlg_parent = host_window or parent
+    body = ttk.Frame(parent, padding=14)
     body.pack(fill="both", expand=True)
     body.columnconfigure(0, weight=1)
     body.rowconfigure(1, weight=1)
@@ -295,17 +291,17 @@ def open_resize_workbench(parent, journal=None):
     }
 
     def _pick_file(var: tk.StringVar, title: str):
-        path = filedialog.askopenfilename(parent=window, title=title, filetypes=[("JSON 文件", "*.json"), ("All", "*.*")])
+        path = filedialog.askopenfilename(parent=dlg_parent, title=title, filetypes=[("JSON 文件", "*.json"), ("All", "*.*")])
         if path:
             var.set(path)
 
     def _export_tab(key: str, default_name: str):
         data = tab_results.get(key)
         if not data:
-            messagebox.showinfo("提示", "请先运行本页签分析后再导出 JSON。", parent=window)
+            messagebox.showinfo("提示", "请先运行本页签分析后再导出 JSON。", parent=dlg_parent)
             return
         dest = filedialog.asksaveasfilename(
-            parent=window,
+            parent=dlg_parent,
             defaultextension=".json",
             initialfile=default_name,
             filetypes=[("JSON 报告", "*.json")],
@@ -316,7 +312,7 @@ def open_resize_workbench(parent, journal=None):
             saved = save_json_report(data, dest)
             status_var.set(f"已导出：{saved.name} · 离线预检（未启动 SolidWorks，待工程人工确认）")
         except Exception as exc:
-            messagebox.showerror("导出失败", str(exc), parent=window)
+            messagebox.showerror("导出失败", str(exc), parent=dlg_parent)
 
     def _set_text(widget: tk.Text, content: str):
         widget.configure(state="normal")
@@ -396,7 +392,7 @@ def open_resize_workbench(parent, journal=None):
             _record_journal("resize_workbench_rules_impact", affected=res["impact"]["summary"]["affected"])
             return res
         except Exception as exc:
-            messagebox.showerror("规则与影响分析失败", str(exc), parent=window)
+            messagebox.showerror("规则与影响分析失败", str(exc), parent=dlg_parent)
             return None
 
     ttk.Button(param_bar, text="加载试算样板", command=_load_sample_t1).pack(side="left", padx=4)
@@ -444,7 +440,7 @@ def open_resize_workbench(parent, journal=None):
             _record_journal("resize_workbench_features_verified")
             return res
         except Exception as exc:
-            messagebox.showerror("特征规划与核验失败", str(exc), parent=window)
+            messagebox.showerror("特征规划与核验失败", str(exc), parent=dlg_parent)
             return None
 
     ttk.Button(t2_bar, text="执行规划与特征核验", command=_run_t2).pack(side="left")
@@ -496,7 +492,7 @@ def open_resize_workbench(parent, journal=None):
             _record_journal("resize_workbench_mates_diagnosed", broken=len(res["diagnosis"]["broken_mates"]))
             return res
         except Exception as exc:
-            messagebox.showerror("装配配合诊断失败", str(exc), parent=window)
+            messagebox.showerror("装配配合诊断失败", str(exc), parent=dlg_parent)
             return None
 
     ttk.Button(t3_bar, text="诊断配合与生成修复方案", command=_run_t3).pack(side="left")
@@ -530,18 +526,31 @@ def open_resize_workbench(parent, journal=None):
             _record_journal("resize_workbench_sync_checked", status=res["sync"]["status"])
             return res
         except Exception as exc:
-            messagebox.showerror("图纸与 BOM 同步检查失败", str(exc), parent=window)
+            messagebox.showerror("图纸与 BOM 同步检查失败", str(exc), parent=dlg_parent)
             return None
 
     ttk.Button(t4_bar, text="执行图纸与 BOM 同步检查", command=_run_t4).pack(side="left")
     ttk.Button(t4_bar, text="导出 JSON", command=lambda: _export_tab("sync", "图纸与BOM同步报告.json")).pack(side="right")
 
-    # 提供测试与快捷自动化挂点，不改动窗口语义
-    window._workbench_controls = {
+    return {
+        "body": body,
         "notebook": notebook,
         "load_sample": _load_sample_t1,
         "run_rules": _run_t1,
         "t1_text": t1_text,
         "results": tab_results,
+        "status_var": status_var,
     }
+
+
+def open_resize_workbench(parent, journal=None):
+    """打开 F1–F5 改型闭环核验引导窗口（只读离线分析）。"""
+    import tkinter as tk
+
+    window = tk.Toplevel(parent)
+    window.title("改型闭环核验")
+    window.geometry("1040x720")
+    window.minsize(920, 620)
+    controls = build_resize_workbench_panel(window, host_window=window, journal=journal)
+    window._workbench_controls = controls
     return window

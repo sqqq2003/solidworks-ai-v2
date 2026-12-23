@@ -61,6 +61,10 @@ class WorkJournal:
             handler=RotatingFileHandler(self.folder/(self.run_id+'.'+suffix),maxBytes=2*1024*1024,backupCount=2,encoding='utf-8')
             handler.setFormatter(formatter);self.logger.addHandler(handler)
         self.record('session_started',python=sys.version,platform=platform.platform(),component=component)
+        try:
+            prune_runtime_logs(self.folder, keep_runs=100, active_run_id=self.run_id)
+        except OSError:
+            pass
 
     def record(self,event,level='INFO',**details):
         payload={'time':datetime.now().astimezone().isoformat(timespec='milliseconds'),'run_id':self.run_id,
@@ -95,6 +99,50 @@ class _NullJournal:
 _journal=_NullJournal()
 
 
+def prune_runtime_logs(folder, *, keep_runs: int = 100, active_run_id: str = '') -> dict:
+    """Prune expired session logs beyond keep_runs newest sessions while never touching active_run_id."""
+    target = Path(folder)
+    if not target.is_dir():
+        return {'removed_files': 0, 'removed_bytes': 0}
+    keep = max(0, int(keep_runs))
+    sessions: dict[str, dict] = {}
+    for entry in target.iterdir():
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            st = entry.stat()
+        except OSError:
+            continue
+        sess = re.sub(r'\.(?:jsonl|log)(?:\.\d+)?$', '', entry.name)
+        if sess == entry.name:
+            sess = entry.stem
+        info = sessions.setdefault(sess, {'mtime_ns': 0, 'files': []})
+        mtime_ns = getattr(st, 'st_mtime_ns', int(st.st_mtime * 1_000_000_000))
+        if mtime_ns > info['mtime_ns']:
+            info['mtime_ns'] = mtime_ns
+        info['files'].append((entry, st.st_size))
+
+    ordered = sorted(sessions.items(), key=lambda kv: (kv[1]['mtime_ns'], kv[0]), reverse=True)
+    preserved = {active_run_id} if active_run_id else set()
+    kept_non_active = 0
+    removed_files = 0
+    removed_bytes = 0
+    for sess, info in ordered:
+        if sess in preserved:
+            continue
+        if kept_non_active < keep:
+            kept_non_active += 1
+            continue
+        for path, size in info['files']:
+            try:
+                path.unlink()
+                removed_files += 1
+                removed_bytes += int(size)
+            except OSError:
+                continue
+    return {'removed_files': removed_files, 'removed_bytes': removed_bytes}
+
+
 def get_journal():return _journal
 
 
@@ -111,7 +159,8 @@ def project_version(root):
         try:
             result = subprocess.run(
                 ['git', 'describe', '--always', '--dirty', '--exclude', '*'],
-                cwd=root, capture_output=True, text=True, timeout=5, check=True)
+                cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=True,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             revision = result.stdout.strip()
         except (OSError, subprocess.SubprocessError):
             pass

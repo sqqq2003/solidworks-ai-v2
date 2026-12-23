@@ -305,3 +305,234 @@ def resolve_fixed_bend_deduction(*,thickness_mm,radius_mm,angle_degrees,deductio
                            bend_allowance_mm=allowance,material_name=material_name.strip())
     preview=BendAllowanceResult(thickness_mm,radius_mm,angle_degrees,derived,allowance,float(deduction_mm),setback,deduction_mm/thickness_mm)
     return spec,preview
+
+
+def k_factor_from_bend_allowance(
+    thickness_mm: float,
+    radius_mm: float,
+    angle_degrees: float,
+    bend_allowance: float,
+) -> float:
+    """由已知折弯补偿 BA 反推等效 K 因子：BA = θ(R + K·T) ⇒ K = (BA/θ − R) / T。"""
+
+    for name, value in (
+        ("thickness", thickness_mm),
+        ("radius", radius_mm),
+        ("angle", angle_degrees),
+        ("bend_allowance", bend_allowance),
+    ):
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"{name} 必须是有限数值。")
+    _validate_inputs(thickness_mm, radius_mm, angle_degrees)
+    if bend_allowance < 0:
+        raise ValueError("折弯补偿 BA 不能为负数。")
+    theta = math.radians(angle_degrees)
+    if abs(theta) <= 1e-12:
+        raise ValueError("折弯角度过小，无法反推 K 因子。")
+    k_val = (float(bend_allowance) / theta - float(radius_mm)) / float(thickness_mm)
+    if not math.isfinite(k_val):
+        raise ValueError("无法由该折弯补偿反推 K 因子。")
+    return k_val
+
+
+def resolve_fixed_bend_allowance(
+    *,
+    thickness_mm: float,
+    radius_mm: float,
+    angle_degrees: float,
+    allowance_mm: float,
+    material_name: str = "本厂折弯补偿",
+) -> tuple[BendAllowanceSpec, BendAllowanceResult]:
+    """显式每弯折弯补偿 BA（SolidWorks Type=3）；反推等效 K 仅作预览展示。"""
+
+    for name, value in (
+        ("thickness", thickness_mm),
+        ("radius", radius_mm),
+        ("angle", angle_degrees),
+        ("allowance", allowance_mm),
+    ):
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(name + " must be finite numeric")
+    _validate_inputs(thickness_mm, radius_mm, angle_degrees)
+    if allowance_mm <= 0:
+        raise ValueError("fixed bend allowance must be positive")
+    if not isinstance(material_name, str) or not material_name.strip():
+        raise ValueError("material source required")
+    setback = outside_setback_mm(thickness_mm, radius_mm, angle_degrees)
+    deduction = 2.0 * setback - float(allowance_mm)
+    derived = k_factor_from_bend_allowance(
+        thickness_mm, radius_mm, angle_degrees, float(allowance_mm)
+    )
+    spec = BendAllowanceSpec(
+        mode="bend_allowance",
+        k_factor=derived,
+        bend_deduction_mm=deduction,
+        bend_allowance_mm=float(allowance_mm),
+        material_name=material_name.strip(),
+    )
+    preview = BendAllowanceResult(
+        thickness_mm=float(thickness_mm),
+        radius_mm=float(radius_mm),
+        angle_degrees=float(angle_degrees),
+        k_factor=derived,
+        bend_allowance_mm=float(allowance_mm),
+        bend_deduction_mm=deduction,
+        outside_setback_mm=setback,
+        deduction_factor=deduction / float(thickness_mm),
+    )
+    return spec, preview
+
+
+def convert_bend_parameters(
+    *,
+    thickness_mm: float,
+    radius_mm: float,
+    angle_degrees: float,
+    k_factor: float | None = None,
+    bend_deduction_mm: float | None = None,
+    bend_allowance_mm: float | None = None,
+    deduction_factor: float | None = None,
+) -> dict[str, object]:
+    """四选一双向精确互算：K ↔ BD ↔ BA ↔ 扣除倍数 (BD/T)，并给出物理合理性告警。"""
+
+    for name, value in (
+        ("thickness_mm", thickness_mm),
+        ("radius_mm", radius_mm),
+        ("angle_degrees", angle_degrees),
+    ):
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"{name} 必须是有限数值。")
+    _validate_inputs(thickness_mm, radius_mm, angle_degrees)
+    t_mm = float(thickness_mm)
+    r_mm = float(radius_mm)
+    ang = float(angle_degrees)
+
+    supplied = [
+        (mode_name, raw_val)
+        for mode_name, raw_val in (
+            ("k_factor", k_factor),
+            ("bend_deduction", bend_deduction_mm),
+            ("bend_allowance", bend_allowance_mm),
+            ("deduction_factor", deduction_factor),
+        )
+        if raw_val is not None
+    ]
+    if len(supplied) != 1:
+        raise ValueError("k_factor / bend_deduction_mm / bend_allowance_mm / deduction_factor 必须且只能传入其中一项。")
+    input_mode, raw_val = supplied[0]
+    if type(raw_val) not in (int, float) or not math.isfinite(raw_val):
+        raise ValueError(f"{input_mode} 必须是有限数值。")
+    val = float(raw_val)
+
+    ossb = outside_setback_mm(t_mm, r_mm, ang)
+    theta = math.radians(ang)
+    if input_mode == "k_factor":
+        _validate_inputs(t_mm, r_mm, ang, val)
+        k_val = val
+        ba_val = theta * (r_mm + k_val * t_mm)
+        bd_val = 2.0 * ossb - ba_val
+        df_val = bd_val / t_mm
+    elif input_mode == "bend_deduction":
+        bd_val = val
+        ba_val = 2.0 * ossb - bd_val
+        k_val = (ba_val / theta - r_mm) / t_mm
+        df_val = bd_val / t_mm
+    elif input_mode == "bend_allowance":
+        ba_val = val
+        bd_val = 2.0 * ossb - ba_val
+        k_val = (ba_val / theta - r_mm) / t_mm
+        df_val = bd_val / t_mm
+    else:
+        df_val = val
+        bd_val = df_val * t_mm
+        ba_val = 2.0 * ossb - bd_val
+        k_val = (ba_val / theta - r_mm) / t_mm
+
+    warnings: list[str] = []
+    if ba_val <= 0:
+        warnings.append(f"折弯补偿 BA={ba_val:.3f} mm <= 0，物理上不成立，请复核扣除量、内R与角度。")
+    if bd_val < 0:
+        warnings.append(f"折弯扣除 BD={bd_val:.3f} mm 为负值，请确认是否按外尖角尺寸计算。")
+    if not (0.0 <= k_val <= 1.0):
+        warnings.append(f"反推等效 K={k_val:.4f} 超出常规中性层区间 [0, 1]，建议以车间试折为准。")
+    if r_mm > 0 and (r_mm / t_mm) < 0.2:
+        warnings.append(f"内R/板厚={r_mm / t_mm:.2f} 偏小（<0.2），请注意折弯裂纹与实测回弹偏差。")
+
+    return {
+        "thickness_mm": round(t_mm, 4),
+        "radius_mm": round(r_mm, 4),
+        "angle_degrees": round(ang, 3),
+        "k_factor": round(k_val, 4),
+        "bend_deduction_mm": round(bd_val, 4),
+        "bend_allowance_mm": round(ba_val, 4),
+        "outside_setback_mm": round(ossb, 4),
+        "deduction_factor": round(df_val, 4),
+        "input_mode": input_mode,
+        "physical_warnings": warnings,
+    }
+
+
+def convert_90deg_rule_to_angle(
+    *,
+    thickness_mm: float,
+    radius_mm: float,
+    bd_90_mm: float,
+    target_angle_degrees: float,
+) -> dict[str, object]:
+    """由已确认的 90° 每弯扣除反推中性层等效 K90，再按几何公式换算至目标折弯角（仅参考，须确认）。"""
+
+    for name, value in (
+        ("thickness_mm", thickness_mm),
+        ("radius_mm", radius_mm),
+        ("bd_90_mm", bd_90_mm),
+        ("target_angle_degrees", target_angle_degrees),
+    ):
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"{name} 必须是有限数值。")
+    _validate_inputs(thickness_mm, radius_mm, target_angle_degrees)
+    if bd_90_mm < 0:
+        raise ValueError("90° 基准折弯扣除不能为负数。")
+
+    t_mm = float(thickness_mm)
+    r_mm = float(radius_mm)
+    bd90 = float(bd_90_mm)
+    ang = float(target_angle_degrees)
+
+    ossb_90 = outside_setback_mm(t_mm, r_mm, 90.0)
+    ba_90 = 2.0 * ossb_90 - bd90
+    if ba_90 <= 0:
+        raise ValueError("90° 基准扣除量使折弯补偿 BA <= 0，无法换算非 90° 角度。")
+    derived_k_90 = k_factor_from_bend_deduction(t_mm, r_mm, 90.0, bd90)
+
+    ossb = outside_setback_mm(t_mm, r_mm, ang)
+    ba = math.radians(ang) * (r_mm + derived_k_90 * t_mm)
+    bd = 2.0 * ossb - ba
+    df = bd / t_mm
+
+    warnings: list[str] = []
+    if not (0.0 <= derived_k_90 <= 1.0):
+        warnings.append(f"90° 基准反推等效 K={derived_k_90:.4f} 超出 [0, 1]，换算结果偏差可能较大。")
+    if ba <= 0:
+        warnings.append(f"目标角 {ang:g}° 下 BA={ba:.3f} mm <= 0，请核对角度与内R。")
+    if ang < 30.0 or ang > 150.0:
+        warnings.append(f"目标折弯角 {ang:g}° 属于大/小角度折弯，模具回弹与实际内R变化明显，务必车间试折确认。")
+
+    return {
+        "thickness_mm": round(t_mm, 4),
+        "radius_mm": round(r_mm, 4),
+        "bd_90_mm": round(bd90, 4),
+        "target_angle_degrees": round(ang, 3),
+        "derived_k_90": round(derived_k_90, 4),
+        "bend_deduction_mm": round(bd, 4),
+        "bend_allowance_mm": round(ba, 4),
+        "outside_setback_mm": round(ossb, 4),
+        "deduction_factor": round(df, 4),
+        "warnings": warnings,
+        "reference_only": True,
+        "confirmed": False,
+        "production_approved": False,
+        "note": (
+            f"由 90° 基准 BD={bd90:g}mm 反推等效 K90={derived_k_90:.3f} 换算至 {ang:g}° 折弯角"
+            "（参考推荐值，须经车间试折或工艺确认后方可用于生产）。"
+        ),
+    }

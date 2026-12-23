@@ -56,9 +56,15 @@ def format_sheet_part_name(sequence: int, quantity: int, thickness_mm: float) ->
     return f"{sequence:02d}×{count} {thickness_mm:g}mm.SLDPRT"
 
 
-def resolved_part_thickness(job: SheetPartJob, default_mm: float) -> float:
-    """分区大字厚度优先；没有则用界面默认，并写明来源。"""
+def resolved_part_thickness(job: SheetPartJob, default_mm: float, thickness_overrides: dict[str, float] | None = None) -> float:
+    """人工逐件指定板厚优先，其次分区大字厚度，最后使用界面默认。"""
 
+    if thickness_overrides and job.label in thickness_overrides:
+        override = float(thickness_overrides[job.label])
+        if not math.isfinite(override) or override <= 0:
+            raise ValueError(f'{job.label} 指定板厚无效：{override}')
+        logger.info("%s 使用逐件人工指定板厚 %.3g mm", job.label, override)
+        return override
     if job.thickness_mm is not None:
         logger.info(
             "%s 厚度 %.3g mm 来自分区大字「%s」",
@@ -112,6 +118,7 @@ class SheetPartResult:
     k_factor_readback: float | None = None
     bend_allowance_verified: bool = False
     bend_deduction_readback_mm: float | None = None
+    bend_allowance_readback_mm: float | None = None
     native_hole_patterns: tuple[dict, ...] = ()
     hole_pattern_decisions: tuple[dict, ...] = ()
     process_parameters: dict | None = None
@@ -141,29 +148,76 @@ SW_RECYCLE_PRIVATE_MB = 3000
 SW_RECYCLE_MIN_COMMIT_FREE_MB = 1500
 
 
-def _solidworks_memory_mb() -> tuple[float | None, float | None]:
-    """(SLDWORKS 私有内存 MB, 系统可用提交内存 MB)；读不到返回 None。"""
+def _system_commit_free_mb() -> float | None:
+    """Query system available commit/pagefile memory in MB via Win32 GlobalMemoryStatusEx."""
+    import sys
 
-    import subprocess
-
-    script = (
-        "$p=Get-Process SLDWORKS -ErrorAction SilentlyContinue | Select -First 1;"
-        "$o=Get-CimInstance Win32_OperatingSystem;"
-        "if($p){[int]($p.PrivateMemorySize64/1MB)}else{-1};"
-        "[int]($o.FreeVirtualMemory/1024)"
-    )
+    if sys.platform != "win32":
+        return None
     try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", script],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ).stdout.split()
-        private = float(out[0])
-        return (private if private >= 0 else None), float(out[1])
+        import ctypes
+        from ctypes import wintypes
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", wintypes.DWORD),
+                ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        status = _MEMORYSTATUSEX()
+        status.dwLength = ctypes.sizeof(status)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if not kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+        return round(float(status.ullAvailPageFile) / (1024.0 * 1024.0), 2)
     except Exception:  # noqa: BLE001
+        return None
+
+
+def _solidworks_memory_mb() -> tuple[float | None, float | None]:
+    """(SLDWORKS 私有内存 MB, 系统可用提交内存 MB)；纯 Win32 API 零子进程，读不到返回 None。"""
+
+    import sys
+
+    if sys.platform != "win32":
         return None, None
+    commit_free = _system_commit_free_mb()
+    private: float | None = None
+    try:
+        from sw_popup_watchdog import get_process_private_mb
+        from sw_session import current_lease
+
+        candidate_pids: list[int] = []
+        lease = current_lease()
+        if lease is not None:
+            for attr in ("observed_pid", "spawned_pid"):
+                pid_val = getattr(lease, attr, None)
+                if pid_val and int(pid_val) > 0 and int(pid_val) not in candidate_pids:
+                    candidate_pids.append(int(pid_val))
+        if not candidate_pids:
+            try:
+                from sw_owned_launch import _snapshot_sldworks_pids
+
+                for pid_val in _snapshot_sldworks_pids():
+                    if pid_val and int(pid_val) > 0 and int(pid_val) not in candidate_pids:
+                        candidate_pids.append(int(pid_val))
+            except Exception:  # noqa: BLE001
+                pass
+        for pid_val in candidate_pids:
+            mb = get_process_private_mb(pid_val)
+            if mb is not None and mb >= 0:
+                private = float(mb)
+                break
+    except Exception:  # noqa: BLE001
+        private = None
+    return private, commit_free
 
 
 def _recycle_solidworks_if_heavy(progress: ProgressCallback | None = None) -> bool:
@@ -322,43 +376,362 @@ def discover_sheet_parts(analysis: DrawingAnalysis, *, line_role_reviews=None) -
     return tuple(jobs)
 
 
-def resolve_batch_part_bend(job,thickness_mm,radius_mm,angle_degrees,flip_direction,allowance=None):
-    thickness=resolved_part_thickness(job,thickness_mm)
+def normalize_part_bend_overrides(
+    overrides: dict[str, dict] | None,
+    *,
+    selected_labels: Sequence[str] | set[str] | None = None,
+) -> dict[str, dict]:
+    """严格校验并规范化逐件显式折弯覆写映射。"""
+    if overrides is None:
+        return {}
+    if not isinstance(overrides, dict):
+        raise ValueError('逐件折弯覆写必须是字典映射')
+    allowed_labels = set(selected_labels) if selected_labels is not None else None
+    mode_field = {
+        'bend_deduction': 'bend_deduction_mm',
+        'k_factor': 'k_factor',
+        'bend_allowance': 'bend_allowance_mm',
+    }
+    allowed_keys = {'mode', 'bend_deduction_mm', 'k_factor', 'bend_allowance_mm', 'material_name'}
+    normalized: dict[str, dict] = {}
+    for raw_label in sorted(overrides):
+        if not isinstance(raw_label, str) or not raw_label.strip():
+            raise ValueError('逐件折弯覆写的零件编号必须为非空字符串')
+        label = raw_label.strip()
+        if label != raw_label:
+            raise ValueError(f'逐件折弯覆写的零件编号含首尾空白：{raw_label!r}')
+        if allowed_labels is not None and label not in allowed_labels:
+            raise ValueError(f'逐件折弯覆写包含未选中零件：{label}')
+        spec = overrides[raw_label]
+        if not isinstance(spec, dict):
+            raise ValueError(f'{label} 的逐件折弯覆写必须是字典对象')
+        extra_keys = set(spec) - allowed_keys
+        if extra_keys:
+            raise ValueError(f'{label} 的逐件折弯覆写包含未知字段：{", ".join(sorted(extra_keys))}')
+        mode = spec.get('mode')
+        if mode not in mode_field:
+            raise ValueError(f'{label} 的逐件折弯模式无效：{mode!r}')
+        target_field = mode_field[mode]
+        provided = [k for k in mode_field.values() if spec.get(k) is not None]
+        if provided != [target_field]:
+            raise ValueError(f'{label} 的折弯模式 {mode} 需要且仅能提供 {target_field}')
+        raw_val = spec[target_field]
+        if type(raw_val) not in (int, float) or not math.isfinite(float(raw_val)):
+            raise ValueError(f'{label} 的 {target_field} 必须为有限数值')
+        val = float(raw_val)
+        if mode == 'k_factor' and not (0.0 <= val <= 1.0):
+            raise ValueError(f'{label} 的 K 因子必须在 0~1 之间')
+        if mode == 'bend_deduction' and val < 0:
+            raise ValueError(f'{label} 的每弯扣除 BD 不能为负')
+        if mode == 'bend_allowance' and val <= 0:
+            raise ValueError(f'{label} 的折弯补偿 BA 必须大于 0')
+        entry: dict[str, object] = {'mode': mode, target_field: val}
+        if 'material_name' in spec and spec['material_name'] is not None:
+            mat = spec['material_name']
+            if not isinstance(mat, str) or not mat.strip():
+                raise ValueError(f'{label} 的 material_name 必须为非空字符串')
+            entry['material_name'] = mat.strip()
+        normalized[label] = entry
+    return normalized
+
+
+def build_explicit_allowance_request(
+    mode: str,
+    *,
+    k_factor: float | None = None,
+    bend_deduction_mm: float | None = None,
+    bend_allowance_mm: float | None = None,
+    material_name: str = 'explicit_operator_material_unconfirmed',
+) -> BendAllowanceSpec:
+    """构造与板厚解耦的全局显式折弯请求，供逐件按各件实测板厚构建与校验。"""
+    if mode not in {'k_factor', 'bend_deduction', 'bend_allowance'}:
+        raise ValueError(f'不支持的折弯系数模式：{mode!r}')
+    if not isinstance(material_name, str) or not material_name.strip():
+        raise ValueError('material_name 必须为非空字符串')
+    explicit_values = {
+        'k_factor': k_factor,
+        'bend_deduction': bend_deduction_mm,
+        'bend_allowance': bend_allowance_mm,
+    }
+    provided = [k for k, v in explicit_values.items() if v is not None]
+    if provided != [mode]:
+        raise ValueError(f'折弯模式 {mode} 需要且仅能提供对应的显式数值')
+    raw_val = explicit_values[mode]
+    if type(raw_val) not in (int, float) or not math.isfinite(float(raw_val)):
+        raise ValueError(f'{mode} 参数必须为有限数值')
+    val = float(raw_val)
+    mat = material_name.strip()
+    if mode == 'k_factor':
+        if not (0.0 <= val <= 1.0):
+            raise ValueError('K 因子必须在 0~1 之间')
+        return BendAllowanceSpec(mode='k_factor', k_factor=val, material_name=mat)
+    if mode == 'bend_deduction':
+        if val < 0:
+            raise ValueError('每弯扣除 BD 不能为负')
+        return BendAllowanceSpec(
+            mode='bend_deduction',
+            k_factor=0.0,
+            bend_deduction_mm=val,
+            bend_allowance_mm=None,
+            material_name=mat,
+        )
+    if val <= 0:
+        raise ValueError('折弯补偿 BA 必须大于 0')
+    return BendAllowanceSpec(
+        mode='bend_allowance',
+        k_factor=0.0,
+        bend_deduction_mm=None,
+        bend_allowance_mm=val,
+        material_name=mat,
+    )
+
+
+def _resolve_explicit_bend_spec(
+    spec_or_dict: BendAllowanceSpec | dict,
+    *,
+    thickness_mm: float,
+    radius_mm: float,
+    angle_degrees: float,
+) -> BendAllowanceSpec:
+    from bend_allowance import (
+        outside_setback_mm,
+        resolve_bend_allowance_spec,
+        resolve_fixed_bend_allowance,
+        resolve_fixed_bend_deduction,
+    )
+
+    if isinstance(spec_or_dict, dict):
+        mode = spec_or_dict['mode']
+        mat = str(spec_or_dict.get('material_name') or 'explicit_operator_material_unconfirmed')
+        bd_val = spec_or_dict.get('bend_deduction_mm')
+        ba_val = spec_or_dict.get('bend_allowance_mm')
+        k_val = spec_or_dict.get('k_factor')
+    else:
+        mode = spec_or_dict.mode
+        mat = str(spec_or_dict.material_name or 'explicit_operator_material_unconfirmed')
+        bd_val = spec_or_dict.bend_deduction_mm
+        ba_val = spec_or_dict.bend_allowance_mm
+        k_val = spec_or_dict.k_factor
+
+    if mode == 'bend_deduction':
+        try:
+            spec, _ = resolve_fixed_bend_deduction(
+                thickness_mm=thickness_mm,
+                radius_mm=radius_mm,
+                angle_degrees=angle_degrees,
+                deduction_mm=bd_val,
+                material_name=mat,
+            )
+            return spec
+        except ValueError as exc:
+            if 'deduction leaves no positive bend allowance' in str(exc):
+                ossb = outside_setback_mm(thickness_mm, radius_mm, angle_degrees)
+                limit = 2.0 * ossb
+                ba_left = limit - float(bd_val)
+                raise ValueError(
+                    f'折弯扣除量 BD={float(bd_val):g}mm 大于等于 2×外侧回退(2×OSSB={limit:.2f}mm)，'
+                    f'导致折弯补偿 BA={ba_left:.2f}mm ≤ 0（实际板厚 {float(thickness_mm):g}mm / R{float(radius_mm):g} / {float(angle_degrees):g}°）；'
+                    f'请核对该件板厚、内R与扣除值，勿将厚板扣除值套用到薄板零件 ({exc})'
+                ) from exc
+            raise
+    if mode == 'bend_allowance':
+        spec, _ = resolve_fixed_bend_allowance(
+            thickness_mm=thickness_mm,
+            radius_mm=radius_mm,
+            angle_degrees=angle_degrees,
+            allowance_mm=ba_val,
+            material_name=mat,
+        )
+        return spec
+    spec, _ = resolve_bend_allowance_spec(
+        thickness_mm=thickness_mm,
+        radius_mm=radius_mm,
+        angle_degrees=angle_degrees,
+        mode='k_factor',
+        k_factor=k_val,
+        material_name=mat,
+    )
+    return spec
+
+
+def resolve_batch_part_bend(
+    job,
+    thickness_mm,
+    radius_mm,
+    angle_degrees,
+    flip_direction,
+    allowance=None,
+    *,
+    thickness_overrides: dict[str, float] | None = None,
+    part_bend_overrides: dict[str, dict] | None = None,
+):
+    thickness = resolved_part_thickness(job, thickness_mm, thickness_overrides=thickness_overrides)
     if not math.isfinite(thickness) or thickness<=0:raise ValueError('逐件板厚必须为正的有限数值')
-    spec=allowance if job.bend_indices else None
-    selection=None
-    if job.bend_indices and spec is None:
-        from factory_bend_rules import shop_bend_spec
-        spec,selection=shop_bend_spec(thickness,radius_mm,angle_degrees,reverse=flip_direction)
-    return thickness,spec,selection
+    if not job.bend_indices:
+        return thickness, None, None
+    norm_bend_overrides = normalize_part_bend_overrides(part_bend_overrides) if part_bend_overrides is not None else {}
+    if job.label in norm_bend_overrides:
+        spec = _resolve_explicit_bend_spec(
+            norm_bend_overrides[job.label],
+            thickness_mm=thickness,
+            radius_mm=radius_mm,
+            angle_degrees=angle_degrees,
+        )
+        return thickness, spec, None
+    if allowance is not None:
+        spec = _resolve_explicit_bend_spec(
+            allowance,
+            thickness_mm=thickness,
+            radius_mm=radius_mm,
+            angle_degrees=angle_degrees,
+        )
+        return thickness, spec, None
+    from factory_bend_rules import shop_bend_spec
+    spec, selection = shop_bend_spec(thickness, radius_mm, angle_degrees, reverse=flip_direction)
+    return thickness, spec, selection
 
 
-def batch_process_plan(jobs,thickness_mm,radius_mm,angle_degrees,flip_direction=False,allowance=None):
+def batch_process_plan(
+    jobs,
+    thickness_mm,
+    radius_mm,
+    angle_degrees,
+    flip_direction=False,
+    allowance=None,
+    *,
+    thickness_overrides: dict[str, float] | None = None,
+    part_resizes: dict[str, dict] | None = None,
+    part_bend_overrides: dict[str, dict] | None = None,
+):
     """Read-only per-part process gate; never invent rules or confirm material."""
+    norm_bend_overrides = normalize_part_bend_overrides(part_bend_overrides) if part_bend_overrides is not None else {}
+    direction = 'reverse' if flip_direction else 'normal'
     rows=[]
     for job in jobs:
+        t_origin = (
+            'explicit_part_override'
+            if (thickness_overrides and job.label in thickness_overrides)
+            else ('drawing_note' if job.thickness_mm is not None else 'explicit_operator_default')
+        )
+        t_src = (
+            'explicit_part_override'
+            if t_origin == 'explicit_part_override'
+            else (job.thickness_source or 'explicit_operator_default')
+        )
+        resolved_t = None
+        try:
+            resolved_t = resolved_part_thickness(job, thickness_mm, thickness_overrides=thickness_overrides)
+        except ValueError:
+            resolved_t = None
+        has_part_bend_ov = job.label in norm_bend_overrides
         try:
             if job.line_role_pending:raise ValueError('特殊线段用途尚未确认')
-            thickness,spec,selection=resolve_batch_part_bend(job,thickness_mm,radius_mm,angle_degrees,flip_direction,allowance)
+            thickness,spec,selection=resolve_batch_part_bend(
+                job,thickness_mm,radius_mm,angle_degrees,flip_direction,allowance,
+                thickness_overrides=thickness_overrides,
+                part_bend_overrides=norm_bend_overrides or None,
+            )
+            rule_status = (
+                'flat_only'
+                if not job.bend_indices
+                else ('ready' if selection is not None else f'explicit_{spec.mode}')
+            )
             row={'label':job.label,'profile':job.profile_index+1,'status':'ready','thickness_mm':thickness,
-                 'thickness_source':job.thickness_source or 'explicit_operator_default',
-                 'bend_count':len(job.bend_indices),'bend_allowance':asdict(spec) if spec else None,
+                 'thickness_source':t_src,'thickness_origin':t_origin,
+                 'radius_mm':radius_mm,'angle_degrees':angle_degrees,'direction':direction,
+                 'bend_count':len(job.bend_indices),'rule_status':rule_status,
+                 'bend_allowance':asdict(spec) if spec else None,
                  'line_role_review_sha256':job.line_role_review_sha256,
                  'factory_selection':selection,'production_approved':False}
+            if part_resizes and job.label in part_resizes:
+                row['part_resize'] = part_resizes[job.label]
+            if has_part_bend_ov and job.bend_indices:
+                row['part_bend_override'] = dict(norm_bend_overrides[job.label])
         except ValueError as error:
-            row={'label':job.label,'profile':job.profile_index+1,'status':'pending_confirmation','error':str(error),'production_approved':False}
+            rule_status = 'line_role_pending' if job.line_role_pending else 'invalid_parameter'
+            unconfirmed_rule_id = None
+            if not job.line_role_pending and job.bend_indices and allowance is None and not has_part_bend_ov and resolved_t is not None:
+                try:
+                    from factory_bend_rules import inspect_shop_bend_coverage
+                    cov = inspect_shop_bend_coverage(resolved_t, radius_mm, angle_degrees, reverse=flip_direction)
+                    rule_status = cov['status']
+                    if cov.get('rule') and cov['status'] == 'unconfirmed_rule':
+                        unconfirmed_rule_id = cov['rule'].get('id')
+                except Exception:
+                    rule_status = 'invalid_parameter'
+            row={'label':job.label,'profile':job.profile_index+1,'status':'pending_confirmation',
+                 'error':str(error),'thickness_mm':resolved_t,'thickness_source':t_src,
+                 'thickness_origin':t_origin,'radius_mm':radius_mm,'angle_degrees':angle_degrees,
+                 'direction':direction,'bend_count':len(job.bend_indices),'rule_status':rule_status,
+                 'production_approved':False}
+            if unconfirmed_rule_id:
+                row['unconfirmed_rule_id'] = unconfirmed_rule_id
         rows.append(row)
     return rows
 
 
 def require_batch_process_ready(rows):
     pending=[row for row in rows if row['status']!='ready']
-    if pending:raise ValueError('批量工艺待确认：'+'；'.join(row['label']+'：'+row['error'] for row in pending))
+    if pending:
+        parts=[]
+        for row in pending:
+            t_val=row.get('thickness_mm')
+            if t_val is not None:
+                origin=row.get('thickness_origin')
+                src_txt=str(row.get('thickness_source') or '')
+                if origin=='explicit_part_override':
+                    origin_desc='单件指定'
+                elif origin=='drawing_note':
+                    origin_desc=f"图纸标注「{src_txt}」" if src_txt and src_txt!='explicit_operator_default' else '图纸标注'
+                else:
+                    origin_desc='底部默认'
+                r_val=row.get('radius_mm')
+                a_val=row.get('angle_degrees')
+                geom=f"实际板厚 {float(t_val):g}mm[{origin_desc}]"
+                if r_val is not None and a_val is not None:
+                    geom+=f" / R{float(r_val):g} / {float(a_val):g}°"
+                parts.append(f"{row['label']}（{geom}）：{row['error']}")
+            else:
+                parts.append(f"{row['label']}：{row['error']}")
+        raise ValueError('批量工艺待确认：'+'；'.join(parts))
 
 
-def selected_sheet_jobs(jobs, labels):
+def _apply_text_frame_overrides(
+    jobs: Sequence[SheetPartJob],
+    allow_text_frame_labels: Sequence[str] | None,
+    *,
+    selected_labels: Sequence[str] | None = None,
+) -> tuple[SheetPartJob, ...]:
+    """人工显式确认疑似文字框为实体零件时，返回替换后的副本元组（绝不修改原对象）。"""
+    all_jobs = tuple(jobs)
+    if not allow_text_frame_labels:
+        return all_jobs
+    if (
+        not isinstance(allow_text_frame_labels, (list, tuple))
+        or any(not isinstance(v, str) or not v.strip() for v in allow_text_frame_labels)
+    ):
+        raise ValueError('允许转为零件的文字框清单必须是非空编号组成的列表')
+    if len(set(allow_text_frame_labels)) != len(allow_text_frame_labels):
+        raise ValueError('允许转为零件的文字框清单包含重复编号')
+    known_all = {job.label for job in all_jobs}
+    unknown = set(allow_text_frame_labels) - known_all
+    if unknown:
+        raise ValueError(f'允许转为零件的文字框编号不存在：{", ".join(sorted(unknown))}')
+    if selected_labels is not None:
+        outside = set(allow_text_frame_labels) - set(selected_labels)
+        if outside:
+            raise ValueError(f'允许转为零件的文字框编号不在当前勾选清单内：{", ".join(sorted(outside))}')
+    allowed = set(allow_text_frame_labels)
+    return tuple(
+        replace(job, text_frame=False) if (job.text_frame and job.label in allowed) else job
+        for job in all_jobs
+    )
+
+
+def selected_sheet_jobs(jobs, labels, *, allow_text_frame_labels: Sequence[str] | None = None):
     """Resolve an explicit reviewed selection; None retains legacy all-parts mode."""
-    real=tuple(job for job in jobs if not job.text_frame)
+    normalized_jobs = _apply_text_frame_overrides(jobs, allow_text_frame_labels, selected_labels=labels)
+    real=tuple(job for job in normalized_jobs if not job.text_frame)
     if labels is None:return real
     if not isinstance(labels,(list,tuple)) or any(not isinstance(label,str) or not label.strip() for label in labels):
         raise ValueError('批量选择清单必须是非空编号组成的列表')
@@ -388,6 +761,10 @@ def export_all_sheet_parts(
     jobs: Sequence[SheetPartJob] | None = None,
     line_role_reviews=None,
     expected_factory_table_sha256=None,
+    part_resizes: dict[str, dict] | None = None,
+    thickness_overrides: dict[str, float] | None = None,
+    part_bend_overrides: dict[str, dict] | None = None,
+    include_text_frame_labels: Sequence[str] | None = None,
 ) -> list[SheetPartResult]:
     """对图上每块外轮廓导出一个 SLDPRT；单件失败跳过并继续。
 
@@ -419,7 +796,12 @@ def export_all_sheet_parts(
                                     line_role_review_sha256=decision['review_sha256']))
         all_jobs=tuple(selected)
     # 疑似文字框（图例框、焊接打码说明框）不是可生产零件，默认排除。
-    # 调用方若已显式确认这些候选是可生产零件，可传 jobs 时把 text_frame 置 False。
+    # 调用方若已显式确认这些候选是可生产零件，可传 include_text_frame_labels 提升。
+    all_jobs = _apply_text_frame_overrides(
+        all_jobs,
+        include_text_frame_labels,
+        selected_labels=selected_labels,
+    )
     frames = [job for job in all_jobs if job.text_frame]
     all_jobs = tuple(job for job in all_jobs if not job.text_frame)
     if frames:
@@ -457,11 +839,19 @@ def export_all_sheet_parts(
     previous_close = _swg.CLOSE_SAVED_DOCS
     _swg.CLOSE_SAVED_DOCS = True
     try:
+        extra_kwargs = {}
+        if part_resizes:
+            extra_kwargs['part_resizes'] = part_resizes
+        if thickness_overrides:
+            extra_kwargs['thickness_overrides'] = thickness_overrides
+        if part_bend_overrides:
+            extra_kwargs['part_bend_overrides'] = part_bend_overrides
         return _export_jobs(
             analysis, numbered, out_root, thickness_mm, radius_mm, angle_degrees,
             flip_direction, bend_allowance, auto_bend, progress,
             skip_existing, on_result, line_role_reviews,
             expected_factory_table_sha256,
+            **extra_kwargs,
         )
     finally:
         _swg.CLOSE_SAVED_DOCS = previous_close
@@ -472,12 +862,24 @@ def _export_jobs(
     flip_direction, bend_allowance, auto_bend, progress,
     skip_existing=False, on_result=None, line_role_reviews=None,
     expected_factory_table_sha256=None,
+    part_resizes=None,
+    thickness_overrides=None,
+    part_bend_overrides=None,
 ) -> list[SheetPartResult]:
+    norm_bend_overrides = normalize_part_bend_overrides(part_bend_overrides) if part_bend_overrides else {}
     results: list[SheetPartResult] = []
     for sequence, job in numbered_jobs:
-        part_thickness = resolved_part_thickness(job, thickness_mm)
-        effective_allowance=bend_allowance if job.bend_indices else None
-        factory_selection=None
+        part_thickness = resolved_part_thickness(job, thickness_mm, thickness_overrides=thickness_overrides)
+        effective_allowance = None
+        factory_selection = None
+        resize_spec = (part_resizes or {}).get(job.label)
+        part_analysis = analysis
+        resize_summary = None
+        thickness_source = (
+            'explicit_part_override'
+            if (thickness_overrides and job.label in thickness_overrides)
+            else (job.thickness_source or 'explicit_operator_default')
+        )
         try:
             if job.line_role_pending:raise ValueError('焊接/反刀文字范围待核对：'+','.join(job.line_role_pending))
             if job.line_role_review_sha256:
@@ -485,10 +887,17 @@ def _export_jobs(
                 decision=select_sheet_lines(analysis,job.profile_index,(line_role_reviews or {}).get(job.profile_index))
                 if (decision['pending'] or decision['review_sha256']!=job.line_role_review_sha256
                         or decision['bend_indices']!=job.bend_indices):raise ValueError('逐线审核过期或未随任务提交')
-            if job.bend_indices and effective_allowance is None:
-                part_thickness,effective_allowance,factory_selection=resolve_batch_part_bend(job,thickness_mm,radius_mm,angle_degrees,flip_direction)
+            if job.bend_indices:
+                part_thickness,effective_allowance,factory_selection=resolve_batch_part_bend(
+                    job,thickness_mm,radius_mm,angle_degrees,flip_direction,bend_allowance,
+                    thickness_overrides=thickness_overrides,
+                    part_bend_overrides=norm_bend_overrides or None,
+                )
             if factory_selection is not None and expected_factory_table_sha256 is not None and factory_selection['table_file_sha256']!=expected_factory_table_sha256:
                 raise ValueError('本厂扣除表在批量执行期间变化，禁止按新表继续生成，请重新确认')
+            if resize_spec is not None:
+                from sheet_part_resize import apply_part_resize
+                part_analysis, resize_summary = apply_part_resize(analysis, job.profile_index, resize_spec)
         except ValueError as error:
             item=SheetPartResult(
                 job=job,
@@ -504,19 +913,25 @@ def _export_jobs(
                 except Exception:logger.exception('on_result callback failed for pending line review')
             continue
         filename = format_sheet_part_name(sequence, job.quantity, part_thickness)
-        process_parameters={'thickness_mm':part_thickness,'thickness_source':job.thickness_source or 'explicit_operator_default',
+        process_parameters={'thickness_mm':part_thickness,'thickness_source':thickness_source,
                             'line_role_review_sha256':job.line_role_review_sha256,
                             'bend_allowance':asdict(effective_allowance) if effective_allowance else None,
                             'factory_selection':factory_selection,'production_approved':False}
+        if job.bend_indices and job.label in norm_bend_overrides:
+            process_parameters['part_bend_override'] = dict(norm_bend_overrides[job.label])
+        if resize_summary is not None:
+            process_parameters['part_resize'] = resize_summary
         canonical = out_root / filename
+        fp_extra = {'part_resize': resize_spec} if resize_spec is not None else {}
         resume_key = fingerprint(Path(analysis.path), dict(
             job=asdict(job), thickness_mm=part_thickness, radius_mm=radius_mm,
             angle_degrees=angle_degrees, flip_direction=flip_direction,
             bend_allowance=asdict(effective_allowance) if effective_allowance else None,
             factory_selection=factory_selection,
-            auto_bend=auto_bend, primitives=[asdict(p) for p in analysis.primitives],
-            profiles=[asdict(p) for p in analysis.profiles],
-            bend_lines=[asdict(p) for p in analysis.bend_lines],
+            auto_bend=auto_bend, primitives=[asdict(p) for p in part_analysis.primitives],
+            profiles=[asdict(p) for p in part_analysis.profiles],
+            bend_lines=[asdict(p) for p in part_analysis.bend_lines],
+            **fp_extra,
         ), Path(__file__).resolve().parent)
         existing = verified_output(canonical, resume_key) if skip_existing else None
         if existing is not None:
@@ -555,8 +970,9 @@ def _export_jobs(
         t0 = time.monotonic()
         session_failed=False
         try:
+            gen_extra = {'cad_import': False} if resize_spec is not None else {}
             result: GenerationResult = generate_sheet_metal_with_relief_retries(
-                analysis,
+                part_analysis,
                 job.profile_index,
                 job.bend_indices,
                 part_thickness,
@@ -571,6 +987,7 @@ def _export_jobs(
                     if progress
                     else None
                 ),
+                **gen_extra,
             )
             if effective_allowance is not None and job.bend_indices:
                 if not result.bend_allowance_verified:
@@ -581,6 +998,9 @@ def _export_jobs(
                 if effective_allowance.mode=='bend_deduction' and (getattr(result,'bend_deduction_readback_mm',None) is None or
                         not math.isclose(result.bend_deduction_readback_mm,effective_allowance.bend_deduction_mm,abs_tol=1e-8)):
                     raise RuntimeError('requested batch deduction differs from native readback')
+                if effective_allowance.mode=='bend_allowance' and (getattr(result,'bend_allowance_readback_mm',None) is None or
+                        not math.isclose(result.bend_allowance_readback_mm,effective_allowance.bend_allowance_mm,abs_tol=1e-8)):
+                    raise RuntimeError('requested batch bend allowance differs from native readback')
             item = SheetPartResult(
                 job=job,
                 ok=True,
@@ -588,6 +1008,7 @@ def _export_jobs(
                 k_factor_readback=getattr(result,'k_factor_readback',None) if job.bend_indices else None,
                 bend_allowance_verified=bool(getattr(result,'bend_allowance_verified',False)) if job.bend_indices else False,
                 bend_deduction_readback_mm=getattr(result,'bend_deduction_readback_mm',None) if job.bend_indices else None,
+                bend_allowance_readback_mm=getattr(result,'bend_allowance_readback_mm',None) if job.bend_indices else None,
                 native_hole_patterns=tuple(getattr(result,"native_hole_patterns",())),
                 hole_pattern_decisions=tuple(getattr(result,"hole_pattern_decisions",())),
                 path=result.path,

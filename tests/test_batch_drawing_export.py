@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 import sys
 import tempfile
@@ -114,7 +115,11 @@ class BatchDrawingExportOfflineTests(unittest.TestCase):
             info = inspect_pdf_reopen(pdf_file, expected_sheet_mm=(420.0, 297.0), render_png_path=png_file)
             self.assertTrue(info["reopen_verified"])
             self.assertEqual(info["pages"], 1)
-            self.assertTrue(png_file.is_file() and png_file.stat().st_size > 0)
+            self.assertIn(info.get("text_backend"), ("pdfplumber", "pypdf_fallback"))
+            if importlib.util.find_spec("pypdfium2") is not None:
+                self.assertTrue(png_file.is_file() and png_file.stat().st_size > 0)
+            else:
+                self.assertIsNone(info["rendered_png"])
 
             with self.assertRaisesRegex(ValueError, "不一致"):
                 inspect_pdf_reopen(pdf_file, expected_sheet_mm=(594.0, 420.0))

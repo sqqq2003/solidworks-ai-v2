@@ -189,8 +189,9 @@ def main():
         folder=ROOT/'runtime'/'drawing-launches';folder.mkdir(parents=True,exist_ok=True)
         import uuid
         log_path=folder/(uuid.uuid4().hex+'.log')
+        from runtime_env_selector import resolve_cli_python, subprocess_hidden_kwargs
         with log_path.open('x',encoding='utf-8') as stream:
-            subprocess.Popen([sys.executable,'-X','utf8',str(ROOT/'drawing_trial_app.py'),'--request',request],cwd=ROOT,stdout=stream,stderr=subprocess.STDOUT)
+            subprocess.Popen([resolve_cli_python(sys.executable),'-X','utf8',str(ROOT/'drawing_trial_app.py'),'--request',request],cwd=ROOT,stdout=stream,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,**subprocess_hidden_kwargs())
         status.set('三视图 / BOM 试验窗口已启动；请在该窗口核对并执行。')
     ttk.Button(overview,text='打开三视图 / BOM 试验窗口',command=drawing_trial).pack(anchor='w',pady=8)
     overview_text = tk.Text(overview,wrap='word')

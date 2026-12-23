@@ -1,4 +1,5 @@
 """Actual Tk smoke checks when a display is explicitly available; no COM."""
+import gc
 import hashlib
 import json
 import os
@@ -12,8 +13,19 @@ class DesktopUITests(unittest.TestCase):
     def setUp(self):
         import tkinter as tk
         from desktop_ui import Workbench
+        gc.collect()
         self.root=tk.Tk();self.view=Workbench(self.root);self.root.update()
-        self.addCleanup(self.view.close)
+        def _cleanup_tk():
+            if self.view is not None:
+                delivery = getattr(self.view, 'pages', {}).get('delivery')
+                if delivery is not None:
+                    delivery._preview_photo = None
+                    delivery._preview_modal_photo = None
+                self.view.close()
+            self.view = None
+            self.root = None
+            gc.collect()
+        self.addCleanup(_cleanup_tk)
 
     def test_mousewheel_uses_hovered_parameters_even_with_composer_focused(self):
         from types import SimpleNamespace
@@ -112,12 +124,27 @@ class DesktopUITests(unittest.TestCase):
 
     def test_relative_resize_chat_opens_review_without_cad_write(self):
         self.view._composer_focus()
-        self.view.composer.insert('1.0', '把这根滚筒加长 20 mm')
-        with patch.object(self.view, '_start_ai') as remote:
+        self.view.composer.insert('1.0', '把这根滚筒加长 20.5 mm')
+        with patch.object(self.view, '_start_ai') as remote, patch.object(self.view,'start') as run:
             self.view.send_instruction()
-        self.assertEqual(self.view.existing_part_resize_window.title(), '原件改型')
+        self.assertEqual(self.view.active_page_key, 'resize')
+        page = self.view.pages['resize']
+        self.assertEqual(page.part_state['delta'], 20.5)
+        self.assertIn('+20.5 mm', page.part_info_var.get())
+        page.accept_handoff({'source': '第一个滚筒.SLDPRT'})
+        self.assertEqual(page.part_state['delta'], 20.5)
+        page.part_target_var.set('999')
+        page.accept_handoff({'source': '另一个滚筒.SLDPRT'})
+        self.assertEqual(page.part_target_var.get(), '')
+        self.assertIsNone(page.part_state['delta'])
+        page.part_state['preview'] = {'source': '另一个滚筒.SLDPRT'}
+        page.part_target_var.set('1200')
+        page.part_source_var.set('手动粘贴的路径.SLDPRT')
+        self.assertIsNone(page.part_state['preview'])
+        self.assertEqual(page.part_target_var.get(), '')
         self.assertEqual(self.view.state['jobs'], [])
         remote.assert_not_called()
+        run.assert_not_called()
 
     def test_instruction_creates_review_only(self):
         self.view.ai_local_review=True
@@ -174,14 +201,27 @@ class DesktopUITests(unittest.TestCase):
             model=root/'总装.SLDASM'
             exe=root/'SLDWORKS.exe'
             for item in (source,model,exe):item.write_bytes(b'fixture')
-            self.view.values['sw_exe'].set(str(exe))
-            with patch.object(self.view,'_prepare_direct_sheets') as sheets, \
-                    patch('drawing_setup.open_drawing_setup') as drawing:
+            second = root/'另一张.dxf'
+            second.touch()
+            self.view.values['sw_exe'].set('')
+            with patch('ui.pages.sheet_page.SheetPipelinePage.inspect_current') as inspect, \
+                    patch('tkinter.filedialog.askopenfilename') as choose_exe, \
+                    patch.object(self.view, 'start') as run:
                 self.view.accept_generation_files((str(source),))
-                sheets.assert_called_once_with((source.resolve(),),str(exe))
+                inspect.assert_called_once()
+                self.assertEqual(self.view.active_page_key, 'sheet')
+                self.assertEqual(self.view.pages['sheet'].source_var.get(), str(source))
                 self.view.accept_generation_files((str(model),))
-                self.assertTrue(drawing.call_args.kwargs['context']['quick'])
-                self.assertEqual(drawing.call_args.kwargs['context']['model_paths'],[str(model.resolve())])
+                self.assertEqual(self.view.pages['delivery'].target_models, [model])
+                self.view.switch_page('resize')
+                self.view.accept_generation_files((str(model),))
+                self.assertEqual(self.view.pages['resize'].assembly_source_var.get(), str(model))
+                choose_exe.assert_not_called()
+                run.assert_not_called()
+            self.view.values['sw_exe'].set(str(exe))
+            with patch.object(self.view, '_prepare_direct_sheets') as sheets:
+                self.view.accept_generation_files((str(source), str(second)))
+                sheets.assert_called_once_with((source, second), str(exe))
             self.assertEqual(self.view.state['jobs'],[])
 
     def test_direct_sheet_confirmation_reloads_after_line_review(self):
@@ -209,7 +249,7 @@ class DesktopUITests(unittest.TestCase):
             return None
 
         with patch.object(self.view, 'open_batch_line_review', side_effect=review), \
-                patch.object(self.view, '_read_sheet_batch', return_value=('sha', [], [reviewed])) as reread, \
+                patch('desktop_ui.read_sheet_batch', return_value=('sha', [], [reviewed])) as reread, \
                 patch('export_dialog.ask_export_all_options', side_effect=preview):
             self.assertIsNone(self.view._confirm_sheet_batch('part.dxf', '', ('sha', [], [pending]), direct=True))
         self.assertEqual(shown, [True, False])
@@ -314,14 +354,113 @@ class DesktopUITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'plate.dxf';doc=ezdxf.new();doc.units=4
             doc.modelspace().add_lwpolyline([(0,0),(100,0),(100,40),(0,40)],close=True);doc.saveas(path)
+            initial = [w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)]
             with patch('tkinter.filedialog.askopenfilename',return_value=str(path)):
-                self.view.open_sheet_batch_review()
-            win=next(w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel) and w.title()=='钣金批量预检')
-            widget=next(w for w in win.winfo_children() if isinstance(w,tk.Text));deadline=time.monotonic()+8
-            while '正在检查' in widget.get('1.0','end') and time.monotonic()<deadline:
+                page = self.view.open_sheet_batch_review()
+            deadline=time.monotonic()+8
+            while page.is_busy() and time.monotonic()<deadline:
                 self.root.update();time.sleep(.03)
-            self.assertIn('未生成模型',widget.get('1.0','end'));self.assertEqual(self.view.state['jobs'],[])
-            win.destroy()
+            self.assertEqual(page.report['source_sha256'], hashlib.sha256(path.read_bytes()).hexdigest())
+            self.assertFalse(page.report['cad_written'])
+            self.assertEqual(page.report['candidates'][0]['thickness_mm'], None)
+            page.select_safe_only()
+            self.assertEqual(page.checked_labels, set())
+            page.warn_only_var.set(True)
+            self.assertEqual(len(page.tree.get_children()), 1)
+            self.assertEqual(initial, [w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)])
+            self.assertEqual(self.view.state['jobs'],[])
+
+    def test_sheet_selection_and_thickness_belong_to_current_drawing(self):
+        import ezdxf
+        from sheet_batch_review import inspect_sheet_batch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            drawing = base / '两块板.dxf'
+            doc = ezdxf.new()
+            doc.units = 4
+            for x in (0, 200):
+                doc.modelspace().add_lwpolyline([(x,0),(x+100,0),(x+100,40),(x,40)], close=True)
+            doc.saveas(drawing)
+            report = inspect_sheet_batch(drawing)
+            ready, pending = report['candidates']
+            pending['line_role_pending'] = ['打码线待确认']
+            page = self.view.switch_page('sheet')
+            page.source_var.set(str(drawing))
+            page._apply_report(report)
+            page.select_none()
+            page.select_all()
+            page._toggle_profile_check(pending['profile'])
+            self.assertEqual(page.checked_labels, {ready['label']})
+            self.assertIn('逐线核对', page.summary_var.get())
+            page.thickness_var.set('3')
+            page._apply_report(report)
+            self.assertEqual(page.thickness_var.get(), '3')
+            # Only the selected ready contour reaches the submission boundary.
+            exe = base/'SLDWORKS.exe'
+            exe.touch()
+            self.view.ctx.sw_exe = str(exe)
+            out = base/'结果'
+            page.output_var.set(str(out))
+            page.confirmed_var.set(True)
+            captured = []
+            with patch.dict(page.callbacks, start_jobs=captured.extend), \
+                    patch('tkinter.messagebox.showerror') as error, patch('tkinter.messagebox.showwarning') as warning:
+                page.generate_selected()
+                error.assert_not_called()
+                warning.assert_not_called()
+            self.assertEqual(captured[0]['selected_profiles'], {ready['label']: ready['profile']})
+            self.assertFalse(out.exists())
+            page._apply_report(dict(report, source_sha256='changed'))
+            self.assertEqual(page.thickness_var.get(), '')
+            page.set_explicit_thickness('4')
+            page.source_var.set(str(base/'另一张.dxf'))
+            self.assertEqual(page.thickness_var.get(), '')
+            self.assertIsNone(page.report)
+            self.assertFalse(page.confirmed_var.get())
+            self.assertFalse(page.checked_labels)
+
+    def test_busy_relink_and_delivery_do_not_launch_another_task(self):
+        order = self.view.switch_page('order')
+        self.addCleanup(setattr, order, '_busy_flag', False)
+        with patch('ui.pages.order_page.Thread.start') as worker:
+            order._run_relink_step('propose', lambda: None)
+            self.assertTrue(order.is_busy())
+            order.accept_handoff({'order_dir': '另一个订单', 'auto_scan': True})
+            order._run_relink_step('apply', lambda: None)
+            worker.assert_called_once()
+            self.assertNotEqual(order.order_var.get(), '另一个订单')
+        order._busy_flag = False
+        page = self.view.switch_page('delivery')
+        with patch.object(page, '_busy_flag', True), \
+                patch('tkinter.messagebox.showinfo') as info, patch('subprocess.Popen') as spawn:
+            page.start_batch_drawing()
+            page.build_workshop_pkg()
+            page._retry_launch([{}])
+            page.accept_handoff({'models': ['另一个模型.SLDPRT']})
+            self.assertFalse(page.target_models)
+            self.assertEqual(info.call_count, 2)
+            spawn.assert_not_called()
+
+    def test_sheet_retry_card_uses_original_job_after_switching_files(self):
+        job = {'source': '原图.dxf', 'output_dir': '原批次'}
+        row = {'status': 'review_required'}
+        card = self.view.add_message('批次结果', '有一件失败')
+        with patch('desktop_ui.retryable_sheet_labels', return_value=['甲件']):
+            self.view._add_sheet_retry(card, job, row)
+        button = next(w for w in card.winfo_children() if w.winfo_class() == 'Button')
+        self.view.values['source'].set('切换后的图.dxf')
+        with patch('desktop_ui.confirm_sheet_retry', return_value={'name':'原图重试'}) as confirm, \
+                patch.object(self.view, 'start') as submit, \
+                patch('tkinter.messagebox.askyesno', side_effect=[False, True]) as ask:
+            button.invoke()
+            confirm.assert_not_called()
+            submit.assert_not_called()
+            button.invoke()
+            self.assertEqual(confirm.call_args.args[:3], (job, row, ['甲件']))
+            self.assertIn('原图.dxf', ask.call_args.args[1])
+            submit.assert_called_once_with([{'name':'原图重试'}])
+            self.assertEqual(str(button.cget('state')), 'disabled')
 
     def test_quick_review_selects_file_once_and_never_queues_generation(self):
         with tempfile.TemporaryDirectory() as tmp:

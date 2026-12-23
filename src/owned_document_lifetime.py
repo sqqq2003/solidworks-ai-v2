@@ -189,6 +189,10 @@ def _looks_like_path(value) -> bool:
     return "\\" in text or "/" in text or folded.endswith(_MODEL_SUFFIXES)
 
 
+def _is_bool_token(raw: str) -> bool:
+    return str(raw or "").strip().casefold() in {"true", "false"}
+
+
 def _split_dependency_tokens(tokens) -> tuple[set[str], set[str]]:
     """Return normalized paths and name keys from a dependency listing."""
     values = [str(item).strip() for item in (tokens or []) if str(item).strip()]
@@ -207,13 +211,31 @@ def _split_dependency_tokens(tokens) -> tuple[set[str], set[str]]:
         if key:
             names.add(key)
 
-    paired = (
-        len(values) >= 2
-        and len(values) % 2 == 0
-        and _looks_like_path(values[1])
-        and not _looks_like_path(values[0])
+    # GetDependencies2(..., True) returns triples (name, path, 'TRUE'|'FALSE').
+    tripled = (
+        len(values) >= 3
+        and len(values) % 3 == 0
+        and all(
+            not _looks_like_path(values[i])
+            and _looks_like_path(values[i + 1])
+            and _is_bool_token(values[i + 2])
+            for i in range(0, len(values), 3)
+        )
     )
-    if paired:
+    paired = (
+        not tripled
+        and len(values) >= 2
+        and len(values) % 2 == 0
+        and all(
+            not _looks_like_path(values[i]) and _looks_like_path(values[i + 1])
+            for i in range(0, len(values), 2)
+        )
+    )
+    if tripled:
+        for index in range(0, len(values), 3):
+            add_name(values[index])
+            add_path(values[index + 1])
+    elif paired:
         for index in range(0, len(values), 2):
             add_name(values[index])
             add_path(values[index + 1])
@@ -221,7 +243,7 @@ def _split_dependency_tokens(tokens) -> tuple[set[str], set[str]]:
         for value in values:
             if _looks_like_path(value):
                 add_path(value)
-            else:
+            elif not _is_bool_token(value):
                 add_name(value)
     return paths, names
 
@@ -283,18 +305,24 @@ def classify_leased_references(owned_titles, facts) -> LeasedReferenceAdoption:
     if not owned or not documents:
         return LeasedReferenceAdoption()
 
-    owned_open = [fact for fact in documents if fact.title in owned]
-    dep_paths: set[str] = set()
-    dep_names: set[str] = set()
-    for fact in owned_open:
-        paths, names = _split_dependency_tokens(fact.dependency_tokens)
-        dep_paths.update(paths)
-        dep_names.update(names)
-    children = [
-        fact.title
-        for fact in documents
-        if fact.title not in owned and _matches_dependency(fact, dep_paths, dep_names)
-    ]
+    closure_titles = set(owned)
+    children: list[str] = []
+    while True:
+        dep_paths: set[str] = set()
+        dep_names: set[str] = set()
+        for fact in documents:
+            if fact.title in closure_titles:
+                paths, names = _split_dependency_tokens(fact.dependency_tokens)
+                dep_paths.update(paths)
+                dep_names.update(names)
+        added = False
+        for fact in documents:
+            if fact.title not in closure_titles and _matches_dependency(fact, dep_paths, dep_names):
+                children.append(fact.title)
+                closure_titles.add(fact.title)
+                added = True
+        if not added:
+            break
     child_set = set(children)
     missing = [title for title in owned if title not in open_titles]
     remaining = [

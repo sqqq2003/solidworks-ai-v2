@@ -155,13 +155,19 @@ def _segments_match(mapped, dst, tolerance_mm):
     return True
 
 
-def check_export_holes(source, cutting, profile, *, scale=None, preserve_holes=False, tolerance_mm=.02):
+def check_export_holes(source, cutting, profile, *, scale=None, preserve_holes=False, part_resize=None, tolerance_mm=.02):
     from cad_analyzer import analyze_cad_file, primitive_bounds
     from profile_edit import resize_profile_dimensions
+    from profile_sanitize import densify_closed_profile
     from profile_selection import outermost_containing_profile_index
     from sheet_hole_compare import AXIS_MAPS, compare_sheet_holes, _normalize_slots
     from sheet_cad_delivery import audit_cutting_dxf
     from sheet_desktop_delivery import sha
+
+    norm_resize = None
+    if part_resize is not None:
+        from sheet_part_resize import normalize_part_resize_spec
+        norm_resize = normalize_part_resize_spec(part_resize, expected_profile=profile)
 
     hashes = {str(Path(p).resolve()): sha(p) for p in (source, cutting)}
     result = {
@@ -171,16 +177,22 @@ def check_export_holes(source, cutting, profile, *, scale=None, preserve_holes=F
         'source_profile': profile,
         'scale': scale,
         'preserve_holes': preserve_holes,
+        **({'part_resize': norm_resize} if norm_resize is not None else {}),
         'native_api_transform_verified': False,
         'production_approved': False,
     }
     # Reuse the input/unit/parameter validation without claiming an alignment.
-    compare_sheet_holes(source, cutting, profile=profile, scale=scale, preserve_holes=preserve_holes)
+    compare_sheet_holes(source, cutting, profile=profile, scale=scale, preserve_holes=preserve_holes, part_resize=norm_resize)
     a = _normalize_slots(analyze_cad_file(source))
     i = profile - 1
     b = primitive_bounds(a.profiles[i])
     w, h = b[2] - b[0], b[3] - b[1]
-    if scale is not None:
+    if norm_resize is not None:
+        from sheet_part_resize import apply_part_resize
+        a, _ = apply_part_resize(a, i, norm_resize)
+        b = primitive_bounds(densify_closed_profile(a.profiles[i]))
+        w, h = b[2] - b[0], b[3] - b[1]
+    elif scale is not None:
         a = resize_profile_dimensions(a, i, width_mm=w * scale, height_mm=h * scale, preserve_circle_holes=preserve_holes)
         b = primitive_bounds(a.profiles[i])
         w, h = b[2] - b[0], b[3] - b[1]
@@ -220,15 +232,49 @@ def check_export_holes(source, cutting, profile, *, scale=None, preserve_holes=F
     if any(sha(p) != h_val for p, h_val in hashes.items()):
         raise ValueError('定位期间图纸变化')
     result['candidate_axis_maps'] = matches
-    if len(matches) != 1:
+    if not matches:
         return dict(
             result,
-            status='frame_review_required' if matches else 'mismatch',
-            reason='outer_frame_ambiguous' if matches else 'outer_frame_mismatch',
+            status='mismatch',
+            reason='outer_frame_mismatch',
+        )
+    if len(matches) > 1:
+        candidate_comparisons = []
+        for axis_name in matches:
+            comp = compare_sheet_holes(
+                source, cutting, profile=profile, axis_map=axis_name,
+                scale=scale, preserve_holes=preserve_holes, part_resize=norm_resize, tolerance_mm=tolerance_mm,
+            )
+            if comp['file_sha256'] != hashes:
+                raise ValueError('孔槽检查期间图纸变化')
+            candidate_comparisons.append((axis_name, comp))
+        matched_comparisons = [
+            (axis_name, comp) for axis_name, comp in candidate_comparisons if comp['geometry_matches_declared_frame']
+        ]
+        if len(matched_comparisons) == len(matches):
+            first_map, first_comp = matched_comparisons[0]
+            return dict(
+                result,
+                status='matched',
+                axis_map=first_map,
+                outer_frame_verified=True,
+                symmetry_invariant=True,
+                hole_comparison=first_comp,
+            )
+        if not matched_comparisons:
+            return dict(
+                result,
+                status='mismatch',
+                reason='holes_mismatch_under_all_candidate_frames',
+            )
+        return dict(
+            result,
+            status='frame_review_required',
+            reason='outer_frame_ambiguous',
         )
     comparison = compare_sheet_holes(
         source, cutting, profile=profile, axis_map=matches[0],
-        scale=scale, preserve_holes=preserve_holes, tolerance_mm=tolerance_mm,
+        scale=scale, preserve_holes=preserve_holes, part_resize=norm_resize, tolerance_mm=tolerance_mm,
     )
     if comparison['file_sha256'] != hashes:
         raise ValueError('孔槽检查期间图纸变化')

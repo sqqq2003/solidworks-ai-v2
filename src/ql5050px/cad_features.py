@@ -88,7 +88,7 @@ def run_cad_features(request,output_dir=None):
     result={'geometry':geometry(request),'feature_plan':feature_plan(request),'manufacturing':manufacturing_rules(request.get('sheet',{}),request.get('standard')),'diagnostics':diagnose(request.get('errors',[])),'status':'pending_confirmation','cad_executed':False,'plan':{},'tests':'not_run'}
     if output_dir:
         root=Path(output_dir);root.mkdir(parents=True,exist_ok=False)
-        for key,value in result.items():(root/(key+'.json')).write_text(json.dumps(value,ensure_ascii=False,indent=2))
+        for key,value in result.items():(root/(key+'.json')).write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf-8')
         with zipfile.ZipFile(root/'gork-cad-features.zip','x',zipfile.ZIP_DEFLATED) as z:
             for p in root.glob('*.json'):z.write(p,p.name)
     return result

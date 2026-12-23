@@ -41,3 +41,69 @@ def parse_existing_part_resize(text):
     if not math.isfinite(amount) or amount <= 0:
         return None
     return amount if match[1] == '加长' else -amount
+
+
+def parse_sheet_part_resize(text):
+    """Recognize an explicit length adjustment instruction for the selected sheet part."""
+    import math
+    if not isinstance(text, str) or not text.strip():
+        return None
+    stripped = text.strip()
+    if '滚筒' in stripped or '方管' in stripped:
+        return None
+
+    rel_matches = re.findall(
+        r'(?:请)?(?:把|将)?(?:这件|这块(?:板|钣金)?|当前(?:零件|轮廓|这件)?|该(?:零件|件))?'
+        r'(?:的)?(?:总长|长度)?\s*(加长|缩短)\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)',
+        stripped,
+        re.IGNORECASE,
+    )
+    abs_matches = re.findall(
+        r'(?:请)?(?:把|将)?(?:这件|这块(?:板|钣金)?|当前(?:零件|轮廓|这件)?|该(?:零件|件))?'
+        r'(?:的)?(?:总长|长度)\s*(?:改为|改成|调为|调成|为|=)\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)',
+        stripped,
+        re.IGNORECASE,
+    )
+    if len(re.findall(r'\d+(?:\.\d+)?\s*(?:mm|毫米)', stripped, re.IGNORECASE)) != 1:
+        return None
+    if len(rel_matches) + len(abs_matches) != 1:
+        return None
+
+    delta_mm = None
+    target_length_mm = None
+    if rel_matches:
+        op, raw_val = rel_matches[0]
+        val = float(raw_val)
+        if not math.isfinite(val) or val <= 0:
+            return None
+        delta_mm = val if op == '加长' else -val
+    else:
+        val = float(abs_matches[0])
+        if not math.isfinite(val) or val <= 0:
+            return None
+        target_length_mm = val
+
+    keep_pos = ('保持孔位' in stripped) or ('孔位不变' in stripped)
+    uniform = ('等比缩放' in stripped) or ('等比例' in stripped)
+    prop = ('孔位同比' in stripped)
+    if sum((keep_pos, uniform, prop)) > 1:
+        return None
+
+    mode = None
+    preserve_hole_size = None
+    if keep_pos:
+        mode = 'length_keep_holes'
+        preserve_hole_size = True
+    elif uniform:
+        mode = 'uniform_scale'
+        preserve_hole_size = not any(k in stripped for k in ('孔径随', '孔也缩放', '孔随外形'))
+    elif prop:
+        mode = 'length_proportional_holes'
+        preserve_hole_size = True
+
+    return {
+        'delta_mm': delta_mm,
+        'target_length_mm': target_length_mm,
+        'mode': mode,
+        'preserve_hole_size': preserve_hole_size,
+    }

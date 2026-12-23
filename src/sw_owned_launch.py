@@ -114,6 +114,8 @@ class OwnedBinding:
         self.anchor_closed = False
         self.rediscover = None
         self.rebind_attempted = False
+        self.watchdog = None
+        self.popup_events = []
 
     def _read_connection(self):
         image_ok = self.lifetime.probe(self.lifetime.pid) is not None
@@ -250,7 +252,12 @@ class OwnedBinding:
                 'keepalive_policy': 'close_doc_only_keep_alive_exit_not_required',
                 'exit_poll_seconds': DEFAULT_EXIT_POLL_SECONDS,
                 'anchor_created': self.anchor_created, 'anchor_closed': self.anchor_closed,
-                'keepalive_verified': self.keepalive_verified}
+                'keepalive_verified': self.keepalive_verified,
+                'watchdog_enabled': self.watchdog is not None,
+                'popup_events': list(self.popup_events),
+                'dangerous_dialog_count': sum(
+                    1 for ev in self.popup_events if ev.get('classification') == 'dangerous_blocked'
+                )}
 
 
 def bind_spawned(lifetime, candidate, read_pid, list_titles, *, timeout=90, pump=None,
@@ -340,8 +347,65 @@ def suppress_saved_cleanup_error(binding, lease) -> bool:
     return True
 
 
+def _start_session_watchdog(
+    binding,
+    *,
+    watch_popups: bool = True,
+    auto_dismiss_benign: bool = False,
+    part_timeout_s: float = 90.0,
+):
+    """Attach a read-only / non-destructive Win32 popup watchdog to a verified SW PID."""
+    if not watch_popups or sys.platform != 'win32':
+        return None
+    pid = getattr(getattr(binding, 'lifetime', None), 'pid', None)
+    if not pid or int(pid) <= 0:
+        return None
+    try:
+        from sw_popup_watchdog import OwnedSwWatchdog
+        wd = OwnedSwWatchdog(
+            int(pid),
+            auto_dismiss_benign=bool(auto_dismiss_benign),
+            part_timeout_s=float(part_timeout_s),
+        )
+        wd.__enter__()
+        binding.watchdog = wd
+        return wd
+    except Exception:
+        return None
+
+
+def _stop_session_watchdog(binding, wd) -> None:
+    if wd is None:
+        return
+    try:
+        wd.__exit__(None, None, None)
+    except Exception:
+        pass
+    try:
+        events = list(wd.events)
+    except Exception:
+        events = []
+    binding.popup_events = events
+    dangerous = [ev for ev in events if ev.get('classification') == 'dangerous_blocked']
+    if dangerous:
+        import logging
+        logging.getLogger(__name__).warning(
+            'SolidWorks PID %s observed %d dangerous modal dialog(s) (never auto-clicked): %s',
+            getattr(getattr(binding, 'lifetime', None), 'pid', 0),
+            len(dangerous),
+            [ev.get('title') for ev in dangerous],
+        )
+
+
 @contextmanager
-def owned_solidworks(executable, *, timeout=90):
+def owned_solidworks(
+    executable,
+    *,
+    timeout=90,
+    watch_popups: bool = True,
+    auto_dismiss_benign: bool = False,
+    part_timeout_s: float = 90.0,
+):
     """Spawn a task-owned SLDWORKS beside any existing instance.
 
     Native modeling acceptance does not use this. That runner attaches to one
@@ -368,6 +432,12 @@ def owned_solidworks(executable, *, timeout=90):
     except Exception as exc:
         lease.writes_blocked = True
         raise SessionOwnershipError(f"spawned PID {lifetime.pid} is unproven and left open: {exc}") from exc
+    wd = _start_session_watchdog(
+        binding,
+        watch_popups=watch_popups,
+        auto_dismiss_benign=auto_dismiss_benign,
+        part_timeout_s=part_timeout_s,
+    )
     body_failed = False
     try:
         yield binding
@@ -375,6 +445,7 @@ def owned_solidworks(executable, *, timeout=90):
         body_failed = True
         raise
     finally:
+        _stop_session_watchdog(binding, wd)
         # CloseDoc only. finish_owned_session does not call ExitApp. A disconnect
         # after a saved part is a warning, not a failed session.
         from owned_document_lifetime import finish_owned_session, release_closed_session_references
@@ -758,7 +829,7 @@ class AttachedBinding(OwnedBinding):
         lease.observed_pid = int(com_pid)
         if documents:
             from sw_session import InventoryWalkDisconnected
-            from owned_document_lifetime import read_owned_inventory
+            from owned_document_lifetime import adopt_leased_reference_documents, read_owned_inventory
 
             def _rebind_inventory():
                 if self.rebind_for_inventory(lease):
@@ -768,6 +839,8 @@ class AttachedBinding(OwnedBinding):
             try:
                 titles = set(read_owned_inventory(
                     self.list_titles, self.app, rebind=_rebind_inventory))
+                if titles - set(lease.owned_docs) and lease.owned_docs:
+                    adopt_leased_reference_documents(lease, self.app)
             except Exception as exc:
                 from part_verification import is_member_not_found
                 normalized = normalize_com_disconnect(exc)
@@ -858,6 +931,11 @@ class AttachedBinding(OwnedBinding):
             'closed_before_write': list(self.closed_before_write),
             'closed_during_write': list(self.closed_during_write),
             'closed_document_notes': list(self.closed_document_notes),
+            'watchdog_enabled': self.watchdog is not None,
+            'popup_events': list(self.popup_events),
+            'dangerous_dialog_count': sum(
+                1 for ev in self.popup_events if ev.get('classification') == 'dangerous_blocked'
+            ),
         }
 
 
@@ -950,7 +1028,15 @@ def _finish_attached(lease, binding, lifetime, *, body_failed):
 
 
 @contextmanager
-def attached_solidworks(executable, *, timeout=30, require_empty=False):
+def attached_solidworks(
+    executable,
+    *,
+    timeout=30,
+    require_empty=False,
+    watch_popups: bool = True,
+    auto_dismiss_benign: bool = False,
+    part_timeout_s: float = 90.0,
+):
     """Reuse one running SLDWORKS whose image is ``executable``.
 
     CloseDoc documents already open (including a default 装配体1) before
@@ -994,6 +1080,12 @@ def attached_solidworks(executable, *, timeout=30, require_empty=False):
         lifetime.close()
         raise SessionOwnershipError(
             f'existing PID {lifetime.pid} was not attached; it was left running: {exc}') from exc
+    wd = _start_session_watchdog(
+        binding,
+        watch_popups=watch_popups,
+        auto_dismiss_benign=auto_dismiss_benign,
+        part_timeout_s=part_timeout_s,
+    )
     body_failed = False
     try:
         yield binding
@@ -1001,14 +1093,66 @@ def attached_solidworks(executable, *, timeout=30, require_empty=False):
         body_failed = True
         raise
     finally:
+        _stop_session_watchdog(binding, wd)
         _finish_attached(lease, binding, lifetime, body_failed=body_failed)
 
 
-def sheet_batch_session(executable):
+def sheet_batch_session(
+    executable,
+    *,
+    watch_popups: bool = True,
+    auto_dismiss_benign: bool = False,
+    part_timeout_s: float = 90.0,
+):
     """Select a single session on the task STA, without clearing existing documents."""
     running = _snapshot_sldworks_pids()
     if len(running) > 1:
         raise SessionOwnershipError('检测到多个 SolidWorks 实例，请保留一个空窗口后重试。')
+    custom_wd = (watch_popups is not True) or bool(auto_dismiss_benign) or float(part_timeout_s) != 90.0
     if running:
+        if custom_wd:
+            return attached_solidworks(
+                executable,
+                require_empty=True,
+                watch_popups=watch_popups,
+                auto_dismiss_benign=auto_dismiss_benign,
+                part_timeout_s=part_timeout_s,
+            )
         return attached_solidworks(executable, require_empty=True)
+    if custom_wd:
+        return owned_solidworks(
+            executable,
+            watch_popups=watch_popups,
+            auto_dismiss_benign=auto_dismiss_benign,
+            part_timeout_s=part_timeout_s,
+        )
+    return owned_solidworks(executable)
+
+
+def select_sw_session(
+    executable,
+    *,
+    reuse_existing: bool = False,
+    watch_popups: bool = True,
+    auto_dismiss_benign: bool = False,
+    part_timeout_s: float = 90.0,
+):
+    """Use isolated owned launch by default; optionally reuse 1 unique empty SW instance."""
+    custom_wd = (watch_popups is not True) or bool(auto_dismiss_benign) or float(part_timeout_s) != 90.0
+    if reuse_existing:
+        if custom_wd:
+            return sheet_batch_session(
+                executable,
+                watch_popups=watch_popups,
+                auto_dismiss_benign=auto_dismiss_benign,
+                part_timeout_s=part_timeout_s,
+            )
+        return sheet_batch_session(executable)
+    if custom_wd:
+        return owned_solidworks(
+            executable,
+            watch_popups=watch_popups,
+            auto_dismiss_benign=auto_dismiss_benign,
+            part_timeout_s=part_timeout_s,
+        )
     return owned_solidworks(executable)

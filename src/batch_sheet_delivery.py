@@ -12,7 +12,19 @@ def selected_profile_map(job,*,require_binding=False):
             any(not isinstance(v,str) or not v for v in labels) or len(set(labels))!=len(labels)):
         raise ValueError('需要明确且唯一的批量选择清单')
     if Path(job['source']).suffix.casefold()!='.dxf':raise ValueError('批量身份绑定需要DXF工作副本')
-    known={p.label:p.profile_index+1 for p in discover_sheet_parts(analyze_cad_file(job['source'])) if not p.text_frame}
+    raw_frames = job.get('include_text_frame_labels')
+    allowed_frames: set[str] = set()
+    if raw_frames is not None:
+        if (
+            not isinstance(raw_frames, (list, tuple))
+            or any(not isinstance(v, str) or not v.strip() for v in raw_frames)
+            or len(set(raw_frames)) != len(raw_frames)
+        ):
+            raise ValueError('允许转为零件的文字框清单格式无效')
+        if set(raw_frames) - set(labels):
+            raise ValueError('允许转为零件的文字框清单包含未选中的零件')
+        allowed_frames = set(raw_frames)
+    known={p.label:p.profile_index+1 for p in discover_sheet_parts(analyze_cad_file(job['source'])) if (not p.text_frame or p.label in allowed_frames)}
     if set(labels)-set(known):raise ValueError('所选零件已不在来源图纸中')
     expected={label:known[label] for label in labels}
     bound=job.get('selected_profiles')
@@ -37,7 +49,7 @@ def _claim_file(path,folder,seen):
     return resolved
 
 
-def _model_inventory(done,job,expected):
+def model_inventory(done,job,expected):
     parts=done.get('parts');not_run=done.get('not_run');labels=set(expected)
     if not isinstance(parts,list) or not isinstance(not_run,list) or any(not isinstance(v,str) for v in not_run):
         raise ValueError('批量结果缺少逐件模型和未运行清单')
@@ -62,15 +74,23 @@ def _model_inventory(done,job,expected):
     return by_label,ok,failed,len(missing)
 
 
-def delivery_specs(jobs,args):
-    from batch_export import resolved_part_thickness
+def delivery_specs(jobs,args,*,thickness_overrides=None,part_bend_overrides=None):
+    from batch_export import resolved_part_thickness, normalize_part_bend_overrides
     from factory_bend_rules import shop_bend_spec
     from sheet_desktop_delivery import delivery_rule
+    norm_bend = normalize_part_bend_overrides(part_bend_overrides) if part_bend_overrides else {}
     specs={}
     for job in jobs:
-        thickness=resolved_part_thickness(job,args.thickness)
-        selection=delivery_rule(thickness,args.radius,args.angle,flat_only=not job.bend_indices,
-            k_factor=args.k_factor,deduction=args.bend_deduction,reverse=args.flip)
+        thickness=resolved_part_thickness(job,args.thickness,thickness_overrides=thickness_overrides)
+        ov = norm_bend.get(job.label)
+        if ov is not None and job.bend_indices:
+            if ov['mode'] != 'bend_deduction':
+                raise ValueError('批量下料资料要求本厂BD表，不支持K或BA模式')
+            selection=delivery_rule(thickness,args.radius,args.angle,flat_only=False,
+                k_factor=None,deduction=ov['bend_deduction_mm'],reverse=args.flip)
+        else:
+            selection=delivery_rule(thickness,args.radius,args.angle,flat_only=not job.bend_indices,
+                k_factor=args.k_factor,deduction=args.bend_deduction,reverse=args.flip)
         expected=getattr(args,'batch_factory_table_sha256',None)
         if selection and expected and selection['table_file_sha256']!=expected:
             raise ValueError('下料资料扣除表与确认任务不一致')
@@ -79,12 +99,13 @@ def delivery_specs(jobs,args):
     return specs
 
 
-def export_batch_deliveries(results,selected,analysis,args,verify):
+def export_batch_deliveries(results,selected,analysis,args,verify,*,part_resizes=None,thickness_overrides=None,part_bend_overrides=None):
     from app_logging import get_journal
     from cad_analyzer import primitive_bounds
-    from sheet_desktop_delivery import export_sheet_delivery,validate_delivery_receipt,sha
+    from profile_sanitize import densify_closed_profile
+    from sheet_desktop_delivery import export_sheet_delivery,resize_metadata,validate_delivery_receipt,sha
     from sw_session import SessionOwnershipError,SwCallTimeoutError,is_com_server_disconnect
-    journal=get_journal();specs=delivery_specs(selected,args)
+    journal=get_journal();specs=delivery_specs(selected,args,thickness_overrides=thickness_overrides,part_bend_overrides=part_bend_overrides)
     # An incomplete generation may have left an unknown session. Do no more CAD.
     if (len(results)!=len(selected) or any(not item.ok or item.auto_bend_abandoned or
             item.bend_failed_count or item.bend_count!=len(item.job.bend_indices) for item in results)):
@@ -99,24 +120,34 @@ def export_batch_deliveries(results,selected,analysis,args,verify):
             records.append(dict(row,status='not_run',error='原生会话状态不明，未继续导出'));continue
         try:
             if sha(analysis.path)!=source_hash:raise ValueError('来源在导出期间变化')
-            current=delivery_specs([item.job],args)[item.job.label]
+            current=delivery_specs([item.job],args,thickness_overrides=thickness_overrides,part_bend_overrides=part_bend_overrides)[item.job.label]
             if current!=specs[item.job.label]:raise ValueError('工艺表在导出期间变化，请重新确认')
             thickness,allowance,selection=current
             before=sha(item.path)
             reopened=verify(item,bends=item.job.bend_indices,thickness_mm=thickness,
                 radius_mm=args.radius,angle_degrees=args.angle,allowance=allowance)
             if sha(item.path)!=before:raise ValueError('保存重开期间模型变化，不能继续导出')
-            x0,y0,x1,y1=primitive_bounds(analysis.profiles[item.job.profile_index])
+            resize_spec=(part_resizes or {}).get(item.job.label)
+            if resize_spec is not None:
+                from sheet_part_resize import apply_part_resize
+                part_analysis,_=apply_part_resize(analysis,item.job.profile_index,resize_spec)
+                b=primitive_bounds(densify_closed_profile(part_analysis.profiles[item.job.profile_index]))
+                resize_meta=resize_metadata(part_resize=resize_spec)
+            else:
+                b=primitive_bounds(analysis.profiles[item.job.profile_index])
+                resize_meta=resize_metadata()
+            x0,y0,x1,y1=b
             receipt=export_sheet_delivery(item.path,source=analysis.path,source_sha256=source_hash,
                 expected_size_mm=[x1-x0,y1-y0],thickness_mm=thickness,bend_count=item.bend_count,
-                selection=selection,reopen=reopened,source_profile=item.job.profile_index+1)
+                selection=selection,reopen=reopened,resize=resize_meta,source_profile=item.job.profile_index+1)
             validate_delivery_receipt(receipt,item.path,source_hash,bend_count=item.bend_count,
-                source_profile=item.job.profile_index+1)
+                resize=resize_meta,source_profile=item.job.profile_index+1)
             records.append(dict(row,status='exported_pending_engineering_review',reopen=reopened,sheet_delivery=receipt))
         except Exception as error:
             journal.exception('batch_sheet_delivery_failed',error,label=item.job.label,model=str(item.path))
-            records.append(dict(row,status='incomplete',error=str(error),model_preserved=Path(item.path).is_file()))
             blocked=isinstance(error,(SessionOwnershipError,SwCallTimeoutError)) or is_com_server_disconnect(error)
+            records.append(dict(row,status='incomplete',error=str(error),model_preserved=Path(item.path).is_file(),
+                                session_disconnected=blocked))
     return records
 
 
@@ -124,13 +155,14 @@ def validate_batch_delivery_event(done,job):
     from sheet_desktop_delivery import resize_metadata,validate_delivery_receipt,sha
     if sha(job['source'])!=job['source_sha256']:raise ValueError('批量下料来源已变化')
     expected=selected_profile_map(job)
-    models,_,_,_=_model_inventory(done,job,expected)
+    models,_,_,_=model_inventory(done,job,expected)
     rows=done.get('deliveries');labels=job['selected_labels'];folder=Path(job['output_dir']).resolve()
     if (not isinstance(rows,list) or len(rows)!=len(labels) or
             len({r.get('label') for r in rows if isinstance(r,dict)})!=len(labels) or
             {r.get('label') for r in rows if isinstance(r,dict)}!=set(labels)):
         raise ValueError('批量下料资料回执与选择清单不符')
     policy=resize_metadata(job.get('uniform_scale'),job.get('preserve_circle_holes',False))
+    resizes_by_label={item['label']:item for item in (job.get('part_resizes') or ()) if isinstance(item,dict) and 'label' in item}
     verified=[];seen=set();folders=set()
     for row in rows:
         if not isinstance(row,dict):raise ValueError('资料回执必须为对象')
@@ -154,8 +186,9 @@ def validate_batch_delivery_event(done,job):
         if part.parent!=folder or part.suffix.casefold()!='.sldprt' or Path(row['path']).is_symlink():
             raise ValueError('批量下料模型不在本次输出目录')
         if (row.get('reopen') or {}).get('sheet_parameters_verified') is not True:raise ValueError('批量下料缺少重开参数核对')
+        row_policy=resize_metadata(part_resize=resizes_by_label[row['label']]) if row['label'] in resizes_by_label else policy
         validate_delivery_receipt(row.get('sheet_delivery'),part,job['source_sha256'],
-            bend_count=row.get('bend_count'),resize=policy,source_profile=profile)
+            bend_count=row.get('bend_count'),resize=row_policy,source_profile=profile)
         verified.append(str(part))
     return verified
 

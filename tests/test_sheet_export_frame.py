@@ -107,6 +107,39 @@ class ExportFrameTests(unittest.TestCase):
         sym_rounded(self.cut,2.0)
         self.assertEqual(self.check()['status'],'mismatch')
 
+    def test_symmetric_rectangle_with_symmetric_holes_matches_without_ambiguity(self):
+        from cad_analyzer import analyze_cad_file
+        from profile_selection import outermost_containing_profile_index
+
+        def make_sym(path, *, holes_x=(40, 80, 120, 160), radius=5.0):
+            doc=ezdxf.new();doc.units=4;m=doc.modelspace()
+            m.add_lwpolyline([(0,0),(200,0),(200,80),(0,80)],close=True)
+            for hx in holes_x:
+                m.add_circle((hx, 40.0), radius)
+            doc.saveas(path)
+
+        make_sym(self.source)
+        make_sym(self.cut)
+        a=analyze_cad_file(self.source)
+        prof=next(i+1 for i in range(len(a.profiles)) if outermost_containing_profile_index(a.profiles,i)==i)
+        r=check_export_holes(self.source,self.cut,prof)
+        self.assertEqual(r['status'],'matched')
+        self.assertTrue(r['outer_frame_verified'])
+        self.assertTrue(r.get('symmetry_invariant'))
+        self.assertEqual(len(r['candidate_axis_maps']),4)
+
+        # Missing hole under all candidate frames -> explicit mismatch (not frame_review_required)
+        make_sym(self.cut,holes_x=(40, 80, 120))
+        r_missing=check_export_holes(self.source,self.cut,prof)
+        self.assertEqual(r_missing['status'],'mismatch')
+        self.assertEqual(r_missing['reason'],'holes_mismatch_under_all_candidate_frames')
+
+        # Wrong diameter under all candidate frames -> explicit mismatch
+        make_sym(self.cut,holes_x=(40, 80, 120, 160),radius=4.5)
+        r_diam=check_export_holes(self.source,self.cut,prof)
+        self.assertEqual(r_diam['status'],'mismatch')
+        self.assertEqual(r_diam['reason'],'holes_mismatch_under_all_candidate_frames')
+
     def test_delivery_publishes_check_and_revalidates_without_touching_files(self):
         part=self.root/'test.SLDPRT';part.write_bytes(b'synthetic, not CAD evidence')
         def exporter(part,target,**kw):target.write_bytes(self.cut.read_bytes())

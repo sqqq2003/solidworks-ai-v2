@@ -228,7 +228,6 @@ def inspect_pdf_reopen(
 ) -> dict[str, Any]:
     """T-DRW-06 重开并解析导出的 PDF：校验页数、物理幅面尺寸(mm)、字体字典、可提取文本及渲染预览图。"""
     from pypdf import PdfReader
-    import pdfplumber
 
     pdf_file = Path(pdf_path).expanduser().resolve(strict=True)
     reader = PdfReader(str(pdf_file), strict=False)
@@ -253,10 +252,18 @@ def inspect_pdf_reopen(
             except Exception:
                 fonts.append(str(f_key))
 
-    with pdfplumber.open(pdf_file) as doc:
-        p = doc.pages[0]
-        extracted_text = (p.extract_text() or "").strip()
-        char_count = len(p.chars)
+    text_backend = "pdfplumber"
+    try:
+        import pdfplumber
+
+        with pdfplumber.open(pdf_file) as doc:
+            p = doc.pages[0]
+            extracted_text = (p.extract_text() or "").strip()
+            char_count = len(p.chars)
+    except ImportError:
+        text_backend = "pypdf_fallback"
+        extracted_text = (page0.extract_text() or "").strip()
+        char_count = len(extracted_text)
 
     rendered_png: str | None = None
     if render_png_path is not None:
@@ -285,6 +292,7 @@ def inspect_pdf_reopen(
         "fonts": sorted(set(fonts)),
         "char_count": char_count,
         "text_excerpt": extracted_text[:400],
+        "text_backend": text_backend,
         "rendered_png": rendered_png,
         "reopen_verified": True,
     }
@@ -448,9 +456,13 @@ def export_batch_drawings(
     preflight_proc = audit_sldworks_processes()
 
     def _job() -> dict[str, Any]:
+        from job_checkpoint import clear_job_cancel, is_cancel_requested
+
         out_root.mkdir(parents=True, exist_ok=False)
+        clear_job_cancel(out_root)
         driver_report: dict[str, Any] = {}
         item_results: list[dict[str, Any]] = []
+        cancelled = False
         progress_path = out_root / "batch_drawing_progress.json"
 
         def _write_progress(stage: str, current_id: str | None = None) -> None:
@@ -481,9 +493,27 @@ def export_batch_drawings(
                 note_drawing_process(lease)
             driver = TrialDriver(lease, out_root, models_dir, driver_report)
 
-            for entry in validated_items:
+            for pos, entry in enumerate(validated_items):
+                if is_cancel_requested(out_root):
+                    cancelled = True
+                    for rem in validated_items[pos:]:
+                        item_results.append({
+                            "id": rem["id"],
+                            "model_path": rem["model_path"],
+                            "requested_configuration": rem["configuration"],
+                            "sheet": rem["sheet"],
+                            "scale": [1, rem["denominator"]],
+                            "status": "not_run",
+                            "error": "用户请求安全中止，已完成前序零件并正常退出 SolidWorks",
+                            "request": dict(rem),
+                            "manufacturing_approved": False,
+                        })
+                    break
                 item_id = entry["id"]
                 _write_progress("exporting_item", item_id)
+                wd = getattr(binding, "watchdog", None)
+                if wd is not None:
+                    wd.note_part_start(item_id)
                 item_folder = out_root / item_id
                 record: dict[str, Any] = {
                     "id": item_id,
@@ -650,6 +680,8 @@ def export_batch_drawings(
                         **failure_meta,
                     )
                 finally:
+                    if wd is not None:
+                        wd.note_part_done(item_id)
                     if source_doc is not None:
                         try:
                             driver.close_document(source_doc)
@@ -666,11 +698,12 @@ def export_batch_drawings(
                 item_results.append(record)
                 _write_progress("item_finished", item_id)
 
-            _write_progress("completed")
+            _write_progress("cancelled" if cancelled else "completed")
             session_ev = binding.evidence()
         session_after = binding.evidence()
         return {
             "items": item_results,
+            "cancelled": cancelled,
             "session": session_ev,
             "session_after_exit": session_after,
         }
@@ -700,9 +733,12 @@ def export_batch_drawings(
 
     output_bindings = bind_batch_outputs(run_data['items'], out_root, originals)
     binding_issues = any(row['issues'] for row in output_bindings)
+    is_cancelled = bool(run_data.get("cancelled"))
     manifest = {
         "schema_version": 1,
+        "cancelled": is_cancelled,
         "status": (
+            "cancelled" if is_cancelled else
             "failed" if mismatches or not actual_drawings else
             "degraded" if failed_count or review_count or binding_issues else "passed"
         ),
@@ -716,6 +752,8 @@ def export_batch_drawings(
         "source_hash_mismatches": mismatches,
         "process_audit": {"before": preflight_proc, "after": post_proc},
         "session": run_data["session_after_exit"],
+        "popup_events": list((run_data["session_after_exit"] or {}).get("popup_events") or ()),
+        "dangerous_dialog_count": int((run_data["session_after_exit"] or {}).get("dangerous_dialog_count") or 0),
         "manufacturing_approved": False,
     }
     (out_root / "batch_drawing_manifest.json").write_text(

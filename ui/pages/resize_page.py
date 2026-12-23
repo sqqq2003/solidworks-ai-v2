@@ -44,6 +44,7 @@ class ModelResizePage(StyledPageBase):
 
         self.active_mode = 'part'
         self._part_queue: Queue[tuple[str, Any, Exception | None]] = Queue()
+        self._holds_cad_lock: bool = False
 
         # ---- 单件改长状态 ----
         self.part_source_var = tk.StringVar(value='')
@@ -78,31 +79,70 @@ class ModelResizePage(StyledPageBase):
         self.machine_conflict_var = tk.StringVar(value='')
         self.advanced_open = False
         self.machine_result: dict[str, Any] | None = None
+        self.last_interference_report: dict[str, Any] | None = None
+
+        # ---- 多件联动批量改长状态 ----
+        self.batch_sources: list[str] = []
+        self.batch_previews: dict[str, dict[str, Any]] = {}
+        self.batch_dim_overrides: dict[str, str] = {}
+        self.batch_plan: dict[str, Any] | None = None
+        self.batch_result: dict[str, Any] | None = None
+        self.batch_delta_var = tk.StringVar(value='100')
+        self.batch_centered_var = tk.BooleanVar(value=False)
+        self.batch_dim_var = tk.StringVar(value='')
+        self.batch_files_summary_var = tk.StringVar(value='未选择多件零件（支持多选 .SLDPRT 或直接拖入多件零件）')
+        self.batch_status_var = tk.StringVar(value='选择多份 .SLDPRT 零件并输入统一 ΔL，先批量读取只读预览再隔离生成副本。')
 
         self.frame.configure(padx=16, pady=12)
         self.frame.columnconfigure(0, weight=1)
         self.frame.rowconfigure(1, weight=1)
 
-        # ---- 顶部模式切换条 ----
+        # ---- 顶部模式切换条（Apple 分段胶囊轨道） ----
+        from ui.apple_ui import attach_glass_bg, is_dark_hex
         head = self.card(self.frame, padx=12, pady=8)
         head.grid(row=0, column=0, sticky='ew', pady=(0, 8))
-        self.mode_part_btn = self.button(head, '单件原模型改长（滚筒 / 方管）', lambda: self.switch_submode('part'), variant='accent', padx=14, pady=5)
-        self.mode_part_btn.pack(side='left', padx=(0, 8))
-        self.mode_machine_btn = self.button(head, '整机改宽预检与影响（QL-5050PX）', lambda: self.switch_submode('machine'), variant='chip', padx=14, pady=5)
-        self.mode_machine_btn.pack(side='left')
+        self.mode_seg_track = tk.Frame(head, bg=self._c('SURFACE'), padx=4, pady=3, highlightthickness=0, bd=0)
+        self.mode_seg_track.pack(side='left')
+        attach_glass_bg(
+            self.mode_seg_track,
+            radius=12,
+            fill_getter=lambda: self.tokens.get('NAV_TRACK', self._c('SURFACE2')),
+            border_getter=lambda: self._c('LINE'),
+            parent_bg_getter=lambda: self._c('SURFACE'),
+            dark_getter=lambda: is_dark_hex(self._c('BG')),
+            shadow=False,
+            top_highlight=False,
+            shadow_pad=0,
+        )
+        self.mode_part_btn = self.button(self.mode_seg_track, '单件原模型改长（滚筒 / 方管）', lambda: self.switch_submode('part'), variant='accent', padx=11, pady=4, size=9)
+        self.mode_part_btn.pack(side='left', padx=(0, 3))
+        self.mode_batch_btn = self.button(self.mode_seg_track, '多件联动批量改长', lambda: self.switch_submode('batch_part'), variant='chip', padx=11, pady=4, size=9)
+        self.mode_batch_btn.pack(side='left', padx=(0, 3))
+        self.mode_machine_btn = self.button(self.mode_seg_track, '整机改宽预检与影响（QL-5050PX）', lambda: self.switch_submode('machine'), variant='chip', padx=11, pady=4, size=9)
+        self.mode_machine_btn.pack(side='left', padx=(0, 3))
+        self.mode_verify_btn = self.button(self.mode_seg_track, 'F1–F5 改型闭环核验', lambda: self.switch_submode('verify'), variant='chip', padx=11, pady=4, size=9)
+        self.mode_verify_btn.pack(side='left')
+        for mb in (self.mode_part_btn, self.mode_batch_btn, self.mode_machine_btn, self.mode_verify_btn):
+            mb._sw_radius = 9
+            mb._sw_quiet = True
         self.label(head, '', textvariable=self.part_sw_var, size=9, color_key='INK2').pack(side='right')
 
-        # ---- 内容承载区（两套视图互斥显示，互不挤压） ----
+        # ---- 内容承载区（四套视图互斥显示，互不挤压） ----
         self.mode_container = tk.Frame(self.frame, bg=self._c('BG'))
         self.mode_container.grid(row=1, column=0, sticky='nsew')
         self.mode_container.columnconfigure(0, weight=1)
         self.mode_container.rowconfigure(0, weight=1)
 
         self.part_view = tk.Frame(self.mode_container, bg=self._c('BG'))
+        self.batch_view = tk.Frame(self.mode_container, bg=self._c('BG'))
         self.machine_view = tk.Frame(self.mode_container, bg=self._c('BG'))
+        self.verify_view = tk.Frame(self.mode_container, bg=self._c('BG'))
+        self.verify_controls: dict[str, Any] | None = None
         self._build_part_view()
+        self._build_batch_part_view()
         self._build_machine_view()
         self.switch_submode('part')
+        self.part_source_var.trace_add('write', self._part_source_changed)
 
     def _sync_sw_badge(self) -> None:
         ready, text = self.ctx.sw_status_summary()
@@ -120,7 +160,8 @@ class ModelResizePage(StyledPageBase):
         top.columnconfigure(1, weight=1)
 
         self.label(top, 'SolidWorks 零件 (.SLDPRT)', size=9, color_key='INK2').grid(row=0, column=0, sticky='w', pady=3)
-        ttk.Entry(top, textvariable=self.part_source_var).grid(row=0, column=1, sticky='ew', padx=8, pady=3)
+        self.part_source_entry = ttk.Entry(top, textvariable=self.part_source_var)
+        self.part_source_entry.grid(row=0, column=1, sticky='ew', padx=8, pady=3)
         self.button(top, '选择原件…', self.choose_part_source).grid(row=0, column=2, padx=(0, 6), pady=3)
         self.load_tpl_btn = self.button(top, '工厂模板库…', self.select_part_template)
         self.load_tpl_btn.grid(row=0, column=3, padx=(0, 6), pady=3)
@@ -153,7 +194,7 @@ class ModelResizePage(StyledPageBase):
         row_len = tk.Frame(param_card, bg=self._c('SURFACE'))
         row_len.grid(row=2, column=0, columnspan=5, sticky='ew')
         self.label(row_len, '目标总长 (mm)', size=9, color_key='INK2').pack(side='left')
-        ttk.Entry(row_len, textvariable=self.part_target_var, width=10).pack(side='left', padx=(6, 8))
+        self.numeric_entry(row_len, self.part_target_var, width=10).pack(side='left', padx=(6, 8))
         for delta in (-50, -20, 10, 20, 50, 100):
             self.button(
                 row_len,
@@ -178,8 +219,10 @@ class ModelResizePage(StyledPageBase):
                 text=f'○ {caption}',
                 bg=self._c('SURFACE2'),
                 fg=self._c('INK3'),
-                padx=8,
-                pady=3,
+                highlightbackground=self._c('LINE'),
+                highlightthickness=1,
+                padx=9,
+                pady=4,
                 font=(self.family, 8),
             )
             badge.pack(side='left', padx=(0, 5))
@@ -220,6 +263,101 @@ class ModelResizePage(StyledPageBase):
         self.send_part_draw_btn.configure(state='disabled')
         self.send_part_draw_btn.pack(side='right')
 
+    def _build_batch_part_view(self) -> None:
+        tk, ttk = self.tk, self.ttk
+        v = self.batch_view
+        v.columnconfigure(0, weight=1)
+        v.rowconfigure(2, weight=1)
+
+        # 1. 多文件选择卡片
+        top = self.card(v, padx=14, pady=10)
+        top.grid(row=0, column=0, sticky='ew', pady=(0, 8))
+        top.columnconfigure(0, weight=1)
+
+        row_files = tk.Frame(top, bg=self._c('SURFACE'))
+        row_files.grid(row=0, column=0, sticky='ew')
+        self.label(row_files, '', textvariable=self.batch_files_summary_var, size=9, color_key='INK').pack(side='left', fill='x', expand=True)
+        self.batch_clear_btn = self.button(row_files, '清空列表', self.clear_batch_parts, variant='chip', padx=9, pady=3, size=8)
+        self.batch_clear_btn.pack(side='right', padx=(6, 0))
+        self.batch_pick_btn = self.button(row_files, '选择多个 .SLDPRT…', self.choose_batch_parts, padx=10, pady=4)
+        self.batch_pick_btn.pack(side='right', padx=(6, 0))
+        self.batch_preview_btn = self.button(row_files, '批量读取尺寸预览', self.preview_batch_parts, variant='primary', padx=12, pady=4)
+        self.batch_preview_btn.pack(side='right')
+
+        # 2. 统一增量与驱动尺寸覆盖控制卡
+        ctrl = self.card(v, padx=14, pady=10)
+        ctrl.grid(row=1, column=0, sticky='ew', pady=(0, 8))
+        ctrl.columnconfigure(0, weight=1)
+
+        r_delta = tk.Frame(ctrl, bg=self._c('SURFACE'))
+        r_delta.grid(row=0, column=0, sticky='ew')
+        self.label(r_delta, '统一长度增量 ΔL (mm)', size=9, color_key='INK2').pack(side='left')
+        self.numeric_entry(r_delta, self.batch_delta_var, width=9).pack(side='left', padx=(6, 8))
+        for d in (-100, -50, 50, 100, 150, 200):
+            self.button(
+                r_delta,
+                f'{d:+d}',
+                lambda val=d: self._set_batch_delta(val),
+                variant='chip',
+                padx=8,
+                pady=2,
+                size=8,
+            ).pack(side='left', padx=(0, 4))
+        ttk.Checkbutton(r_delta, text='孔组保持居中', variable=self.batch_centered_var, command=self.recompute_batch_plan).pack(side='left', padx=(10, 0))
+        self.batch_replan_btn = self.button(r_delta, '重算改长规划', self.recompute_batch_plan, variant='accent', padx=10, pady=3, size=8)
+        self.batch_replan_btn.pack(side='right')
+
+        r_dim = tk.Frame(ctrl, bg=self._c('SURFACE'))
+        r_dim.grid(row=1, column=0, sticky='ew', pady=(6, 0))
+        self.label(r_dim, '选中件驱动尺寸指定：', size=8, color_key='INK2').pack(side='left')
+        self.batch_dim_combo = ttk.Combobox(r_dim, textvariable=self.batch_dim_var, state='readonly', width=28)
+        self.batch_dim_combo.pack(side='left', padx=(4, 6))
+        self.batch_apply_dim_btn = self.button(r_dim, '应用到选中件', self._apply_batch_selected_dim, variant='chip', padx=8, pady=2, size=8)
+        self.batch_apply_dim_btn.configure(state='disabled')
+        self.batch_apply_dim_btn.pack(side='left')
+
+        # 3. 批量规划与复验结果表
+        mid = self.card(v, padx=10, pady=8)
+        mid.grid(row=2, column=0, sticky='nsew')
+        mid.columnconfigure(0, weight=1)
+        mid.rowconfigure(0, weight=1)
+
+        cols = ('part', 'before', 'target', 'dimension', 'status')
+        self.batch_tree = ttk.Treeview(mid, columns=cols, show='headings', height=8, selectmode='browse')
+        for key, heading, width in (
+            ('part', '零件名称', 180),
+            ('before', '原总长 (mm)', 105),
+            ('target', '目标总长 (mm)', 110),
+            ('dimension', '驱动尺寸', 165),
+            ('status', '规划 / 复验状态', 260),
+        ):
+            self.batch_tree.heading(key, text=heading, anchor='w')
+            self.batch_tree.column(key, width=width, anchor='w', stretch=(key == 'status'))
+        self.batch_tree.grid(row=0, column=0, sticky='nsew')
+        b_scroll = ttk.Scrollbar(mid, orient='vertical', command=self.batch_tree.yview)
+        b_scroll.grid(row=0, column=1, sticky='ns')
+        self.batch_tree.configure(yscrollcommand=b_scroll.set)
+        self.batch_tree.bind('<<TreeviewSelect>>', self._on_batch_tree_select)
+
+        # 4. 底部执行条
+        bot = self.card(v, padx=12, pady=8)
+        bot.grid(row=3, column=0, sticky='ew', pady=(8, 0))
+        bot.columnconfigure(0, weight=1)
+        self.label(bot, '', textvariable=self.batch_status_var, size=9, color_key='INK2', wraplength=820, justify='left').grid(
+            row=0, column=0, columnspan=4, sticky='w', pady=(0, 6)
+        )
+        act_row = tk.Frame(bot, bg=self._c('SURFACE'))
+        act_row.grid(row=1, column=0, sticky='ew')
+        self.batch_open_out_btn = self.button(act_row, '打开批量结果目录', self.open_batch_output)
+        self.batch_open_out_btn.configure(state='disabled')
+        self.batch_open_out_btn.pack(side='left', padx=(0, 6))
+        self.batch_send_draw_btn = self.button(act_row, '全部副本送去一键出图 →', self.send_batch_to_delivery, variant='accent')
+        self.batch_send_draw_btn.configure(state='disabled')
+        self.batch_send_draw_btn.pack(side='left')
+        self.batch_exec_btn = self.button(act_row, '确认批量生成副本并复验', self.execute_batch_resize, variant='primary', padx=14, pady=5)
+        self.batch_exec_btn.configure(state='disabled')
+        self.batch_exec_btn.pack(side='right')
+
     def _build_machine_view(self) -> None:
         tk, ttk = self.tk, self.ttk
         v = self.machine_view
@@ -240,7 +378,7 @@ class ModelResizePage(StyledPageBase):
             ('滚筒间距 (mm)', self.roller_pitch_var, 6),
         ):
             self.label(r1, lbl, size=9, color_key='INK2').pack(side='left')
-            ttk.Entry(r1, textvariable=var, width=w).pack(side='left', padx=(4, 10))
+            self.numeric_entry(r1, var, width=w).pack(side='left', padx=(4, 10))
 
         self.run_machine_btn = self.button(r1, '测算改宽影响', self.run_widening_preview, variant='primary', padx=14, pady=5)
         self.run_machine_btn.pack(side='right')
@@ -261,6 +399,32 @@ class ModelResizePage(StyledPageBase):
 
         self.binder_btn = self.button(r2, '打开真实总装母体映射…', self.open_master_binder, variant='accent')
         self.binder_btn.pack(side='right')
+        self.interference_preflight_btn = self.button(r2, '3D 干涉预检', self.run_machine_interference_preflight, variant='chip', padx=10, pady=3)
+        self.interference_preflight_btn.pack(side='right', padx=(0, 6))
+
+        r3 = tk.Frame(top, bg=self._c('SURFACE'))
+        r3.grid(row=2, column=0, sticky='ew', pady=(6, 0))
+        self.label(r3, '工程选型与校核：', size=8, color_key='INK3').pack(side='left')
+        self.drive_sel_btn = self.button(r3, '输送线动力选型…', self.open_conveyor_drive_dialog, variant='chip', padx=9, pady=2, size=8)
+        self.drive_sel_btn.pack(side='left', padx=(2, 6))
+        self.std_mobilize_btn = self.button(
+            r3,
+            '外部标准件活动化 (STEP/SLDASM)…',
+            self.open_standard_part_mobilizer_dialog,
+            variant='outline_accent',
+            padx=9,
+            pady=2,
+            size=8,
+        )
+        self.std_mobilize_btn.pack(side='left', padx=(0, 6))
+        self.hole_stackup_btn = self.button(r3, '孔位 / 公差链…', self.open_clearance_stackup_dialog, variant='chip', padx=9, pady=2, size=8)
+        self.hole_stackup_btn.pack(side='left', padx=(0, 6))
+        self.resize_toolbox_btn = self.build_page_toolbox_menu_button(
+            r3,
+            page_key='resize',
+            label='🧰 更多选型与力学校核 ▾',
+        )
+        self.resize_toolbox_btn.pack(side='right')
 
         # 2. 影响 KPI  strip
         kpi_row = tk.Frame(v, bg=self._c('BG'))
@@ -342,8 +506,8 @@ class ModelResizePage(StyledPageBase):
         self.button(adv_btns, '恢复内置 QL-5050PX 规则', self._clear_custom_rules, variant='chip', padx=8, pady=3, size=8).pack(side='left')
         self.button(
             adv_btns,
-            '打开完整离线核验台（F1–F5）…',
-            lambda: self._invoke_callback('open_resize_workbench'),
+            '切换到内嵌离线核验台（F1–F5）',
+            lambda: self.switch_submode('verify'),
             variant='accent',
             padx=10,
             pady=3,
@@ -356,61 +520,125 @@ class ModelResizePage(StyledPageBase):
         self.machine_tree.tag_configure('affected', foreground=tokens['ACCENT'])
         self.machine_tree.tag_configure('conflict', foreground=tokens['DANGER'])
         self.machine_tree.tag_configure('reuse', foreground=tokens['INK2'])
+        self.apply_tree_stripes(self.machine_tree)
+        if hasattr(self, 'batch_tree'):
+            self.batch_tree.tag_configure('ready', foreground=tokens['OK'])
+            self.batch_tree.tag_configure('blocked', foreground=tokens['WARN'])
+            self.batch_tree.tag_configure('failed', foreground=tokens['DANGER'])
+            self.apply_tree_stripes(self.batch_tree)
         self._draw_comparison_canvas()
+        if hasattr(self, 'mode_part_btn'):
+            self.switch_submode(self.active_mode)
+
+    def _ensure_verify_panel(self) -> dict[str, Any]:
+        if self.verify_controls is None:
+            from ui.resize_workbench import build_resize_workbench_panel
+
+            host = self.frame.winfo_toplevel()
+            self.verify_controls = build_resize_workbench_panel(
+                self.verify_view,
+                host_window=host,
+                journal=getattr(self.ctx, 'journal', None),
+            )
+        return self.verify_controls
 
     def switch_submode(self, mode: str) -> None:
-        self.active_mode = 'machine' if mode == 'machine' else 'part'
-        self.set_button_variant(self.mode_part_btn, 'accent' if self.active_mode == 'part' else 'chip')
-        self.set_button_variant(self.mode_machine_btn, 'accent' if self.active_mode == 'machine' else 'chip')
+        self.active_mode = mode if mode in {'part', 'batch_part', 'machine', 'verify'} else 'part'
+        track_bg = self.tokens.get('NAV_TRACK', self._c('SURFACE2'))
+        active_bg = self.tokens.get('NAV_ACTIVE', self._c('SURFACE'))
+        active_fg = self.tokens.get('NAV_INK_ACTIVE', self._c('ACCENT'))
+        hover_bg = self.tokens.get('NAV_HOVER', self._c('SURFACE3'))
+        idle_fg = self.tokens.get('NAV_INK', self._c('INK2'))
+        for m_key, btn in (
+            ('part', self.mode_part_btn),
+            ('batch_part', self.mode_batch_btn),
+            ('machine', self.mode_machine_btn),
+            ('verify', self.mode_verify_btn),
+        ):
+            on = (self.active_mode == m_key)
+            btn._sw_glass_style = 'segment_active' if on else 'flat'
+            btn._sw_border = self._c('LINE') if on else track_bg
+            btn._idle_bg = active_bg if on else track_bg
+            btn._hover_bg = active_bg if on else hover_bg
+            btn._pressed_bg = active_bg
+            btn.configure(
+                bg=btn._idle_bg,
+                fg=active_fg if on else idle_fg,
+                activebackground=btn._hover_bg,
+                activeforeground=active_fg if on else idle_fg,
+                font=(self.family, 9, 'bold' if on else 'normal'),
+            )
+        for view in (self.part_view, self.batch_view, self.machine_view, self.verify_view):
+            view.grid_forget()
         if self.active_mode == 'part':
-            self.machine_view.grid_forget()
             self.part_view.grid(row=0, column=0, sticky='nsew')
-        else:
-            self.part_view.grid_forget()
+        elif self.active_mode == 'batch_part':
+            self.batch_view.grid(row=0, column=0, sticky='nsew')
+        elif self.active_mode == 'machine':
             self.machine_view.grid(row=0, column=0, sticky='nsew')
+        else:
+            self._ensure_verify_panel()
+            self.verify_view.grid(row=0, column=0, sticky='nsew')
 
     def accept_handoff(self, payload: dict[str, Any] | None = None) -> None:
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or self.is_busy():
+            return
+        models = payload.get('models')
+        if isinstance(models, (list, tuple)) and models:
+            self.set_batch_sources([str(m) for m in models if str(m).strip()])
+            self.switch_submode('batch_part')
             return
         src = str(payload.get('source') or '').strip()
         if src:
             suffix = Path(src).suffix.casefold()
             if suffix == '.sldasm':
                 self.assembly_source_var.set(src)
+                if hasattr(self.ctx, 'record_recent_item'):
+                    self.ctx.record_recent_item('assembly', src)
                 self.switch_submode('machine')
                 self.machine_status_var.set(f"已带入总装：{Path(src).name} · 请测算改宽影响或点击「打开真实总装母体映射…」标定参数。")
             else:
-                self.part_source_var.set(src)
-                self.part_state.update(preview=None, output=None, template=None, comparison=None, copy=None)
-                self._reset_check_badges()
-                self._sync_part_buttons()
+                if src != self.part_source_var.get():
+                    if self.part_source_var.get().strip():
+                        self.part_state['delta'] = None
+                    self.part_source_var.set(src)
+                if hasattr(self.ctx, 'record_recent_item'):
+                    self.ctx.record_recent_item('part', src)
                 self.switch_submode('part')
-                self.part_info_var.set(f"已带入零件：{Path(src).name} · 请点击「读取当前尺寸」开始只读预览。")
-        if payload.get('mode') in {'part', 'machine'}:
-            self.switch_submode(payload['mode'])
+        req_mode = payload.get('submode') or payload.get('mode')
+        if req_mode in {'part', 'batch_part', 'machine', 'verify'}:
+            self.switch_submode(str(req_mode))
 
     # ---- Mode 1 逻辑 ----
+    def _part_source_changed(self, *_args: Any) -> None:
+        if self.part_state.get('preview'):
+            self.part_state['delta'] = None
+        self.part_state.update(preview=None, output=None, template=None, comparison=None, copy=None)
+        self.part_target_var.set('')
+        self.part_dim_var.set('')
+        self.part_dim_combo.configure(values=[])
+        self._reset_check_badges()
+        self._draw_comparison_canvas()
+        self._sync_part_buttons()
+        self.part_info_var.set('请点击「读取当前尺寸」核对所选原件。')
+
     def choose_part_source(self) -> None:
         from tkinter import filedialog
+        if self.is_busy():
+            return
         chosen = filedialog.askopenfilename(parent=self.frame, title='选择 .SLDPRT 原件', filetypes=[('SolidWorks 零件', '*.sldprt')])
         if chosen:
-            self.part_source_var.set(chosen)
-            self.part_state.update(preview=None, output=None, template=None, comparison=None, copy=None)
-            self.part_dim_combo.configure(values=[])
-            self.part_dim_var.set('')
-            self.part_info_var.set('点击「读取当前尺寸」，读取当前配置、实测总长与驱动尺寸。')
-            self._reset_check_badges()
-            self._draw_comparison_canvas()
-            self._sync_part_buttons()
+            self.accept_handoff({'source': chosen})
 
-    def apply_length_delta(self, delta: int) -> None:
+    def apply_length_delta(self, delta: float) -> None:
         self.part_state['delta'] = delta
         reviewed = self.part_state.get('preview')
         if reviewed and 'span_mm' in reviewed and 'axis' in reviewed:
             base = float(reviewed['span_mm'][reviewed['axis']])
             self.part_target_var.set(f'{base + delta:g}')
         else:
-            self.part_info_var.set(f'已记下长度调整 {delta:+d} mm；请先选择原件并「读取当前尺寸」。')
+            self.part_target_var.set('')
+            self.part_info_var.set(f'已记下长度调整 {delta:+g} mm。请选择原件并读取当前尺寸。')
 
     def _reset_check_badges(self) -> None:
         t = self.tokens
@@ -419,6 +647,7 @@ class ModelResizePage(StyledPageBase):
 
     def _sync_part_buttons(self) -> None:
         busy = self._busy_flag
+        self.part_source_entry.configure(state='readonly' if busy else 'normal')
         has_src = bool(self.part_source_var.get().strip())
         has_preview = self.part_state.get('preview') is not None
         has_output = bool(self.part_state.get('output'))
@@ -429,6 +658,19 @@ class ModelResizePage(StyledPageBase):
         self.save_tpl_btn.configure(state='disabled' if busy or not has_preview else 'normal')
         self.open_part_out_btn.configure(state='disabled' if busy or not has_output else 'normal')
         self.send_part_draw_btn.configure(state='disabled' if busy or not has_copy else 'normal')
+        if hasattr(self, 'batch_preview_btn'):
+            has_sources = bool(self.batch_sources)
+            has_ready = bool(self.batch_plan and int(self.batch_plan.get('ready_count') or 0) > 0)
+            b_res = self.batch_result if isinstance(self.batch_result, dict) else None
+            has_b_out = bool(b_res and b_res.get('out_dir') and Path(str(b_res['out_dir'])).is_dir())
+            has_b_copies = bool(b_res and any(r.get('copy') for r in (b_res.get('results') or ())))
+            self.batch_preview_btn.configure(state='disabled' if busy or not has_sources else 'normal')
+            self.batch_pick_btn.configure(state='disabled' if busy else 'normal')
+            self.batch_clear_btn.configure(state='disabled' if busy or not has_sources else 'normal')
+            self.batch_replan_btn.configure(state='disabled' if busy or not self.batch_previews else 'normal')
+            self.batch_exec_btn.configure(state='disabled' if busy or not has_ready else 'normal')
+            self.batch_open_out_btn.configure(state='disabled' if busy or not has_b_out else 'normal')
+            self.batch_send_draw_btn.configure(state='disabled' if busy or not has_b_copies else 'normal')
 
     def _ensure_sw_exe(self) -> str:
         from tkinter import filedialog
@@ -455,8 +697,67 @@ class ModelResizePage(StyledPageBase):
         self._draw_comparison_canvas()
         self._dispatch_part('preview', '正在连接独立 SolidWorks 会话读取原件尺寸…', lambda: self._call_resize('preview', src, sw_exe))
 
+    @staticmethod
+    def _available_preview_dims(preview: dict[str, Any]) -> dict[str, float]:
+        merged: dict[str, float] = {}
+        for k, v in (preview.get('candidates') or {}).items():
+            merged[k] = float(v)
+        for k, v in (preview.get('all_linear_dimensions') or {}).items():
+            if k not in merged:
+                merged[k] = float(v)
+        return merged
+
+    def apply_part_preview(self, result: dict[str, Any]) -> bool:
+        self.part_state['preview'] = result
+        candidates = dict(result.get('candidates') or {})
+        available = self._available_preview_dims(result)
+        names = tuple(available.keys())
+        self.part_dim_combo.configure(values=names)
+        if len(candidates) == 1:
+            self.part_dim_var.set(next(iter(candidates)))
+        elif not candidates and names:
+            self.part_dim_var.set(names[0])
+        elif len(candidates) > 1:
+            self.part_dim_var.set('')
+        else:
+            self.part_dim_var.set('')
+
+        tpl = self.part_state.get('template')
+        if tpl is not None:
+            if (
+                result.get('source_sha256') != tpl.get('source_sha256')
+                or result.get('configuration') != tpl.get('configuration')
+                or tpl.get('dimension') not in names
+            ):
+                self.part_state['preview'] = None
+                self.part_dim_var.set('')
+                self.part_info_var.set('模板来源、配置或驱动尺寸与实机读回不一致，请重新选择原件。')
+                self._sync_part_buttons()
+                return False
+            self.part_dim_var.set(tpl['dimension'])
+
+        length = float(result['span_mm'][result['axis']])
+        if self.part_state.get('delta') is not None:
+            self.part_target_var.set(f"{length + float(self.part_state['delta']):g}")
+        elif not self.part_target_var.get().strip():
+            self.part_target_var.set(f'{length:g}')
+
+        if candidates:
+            self.part_info_var.set(f"当前配置 {result['configuration']}，实测实体总长 {length:g} mm。请确认驱动尺寸与目标总长。")
+        else:
+            chosen = self.part_dim_var.get().strip()
+            chosen_tip = f'（默认已选：{chosen} = {available[chosen]:g} mm）' if chosen in available else ''
+            self.part_info_var.set(
+                f"当前配置 {result['configuration']}，实测总长 {length:g} mm；未找到等于总长的单一尺寸，"
+                f"已列出 {len(names)} 个线性尺寸{chosen_tip}，选中后将按总长差值联动加减。"
+            )
+        self._sync_part_buttons()
+        return True
+
     def execute_part_resize(self) -> None:
         from tkinter import filedialog, messagebox
+        from existing_part_resize import compute_target_dimension_value
+
         reviewed = self.part_state.get('preview')
         if not reviewed:
             return
@@ -464,10 +765,9 @@ class ModelResizePage(StyledPageBase):
         policy = self.part_policy_var.get().strip()
         try:
             length = float(self.part_target_var.get().strip())
-            if not math.isfinite(length) or length <= 0 or dim_name not in reviewed['candidates']:
-                raise ValueError()
-        except ValueError:
-            messagebox.showerror('请核对尺寸', '请选择驱动尺寸并输入有效的目标总长（mm）。', parent=self.frame)
+            dim_plan = compute_target_dimension_value(reviewed, dim_name, length)
+        except (ValueError, TypeError) as exc:
+            messagebox.showerror('请核对尺寸', str(exc) or '请选择驱动尺寸并输入有效的目标总长（mm）。', parent=self.frame)
             return
         sw_exe = self._ensure_sw_exe()
         if not sw_exe:
@@ -480,15 +780,22 @@ class ModelResizePage(StyledPageBase):
         if not dest_parent:
             return
         out_root = Path(dest_parent) / ('原件改型-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
+        if dim_plan['mode'] == 'manual_delta_dimension':
+            dim_line = (
+                f"目标总长：{dim_plan['before_total_mm']:g} → {length:g} mm（差值 {dim_plan['delta_mm']:+g} mm）\n"
+                f"联动尺寸 {dim_name}：{dim_plan['dim_before_mm']:g} → {dim_plan['dim_target_mm']:g} mm"
+            )
+        else:
+            dim_line = f"{dim_name}：{dim_plan['dim_before_mm']:g} → {dim_plan['dim_target_mm']:g} mm"
         if not messagebox.askyesno(
             '确认在工作副本执行改长',
-            f"{Path(reviewed['source']).name}\n{dim_name}：{reviewed['candidates'][dim_name]:g} → {length:g} mm\n接口核对：{policy}\n\n原件保持只读，结果写入新目录。",
+            f"{Path(reviewed['source']).name}\n{dim_line}\n接口核对：{policy}\n\n原件保持只读，结果写入新目录。",
             parent=self.frame,
         ):
             return
         self._dispatch_part(
             'resize',
-            '正在副本执行改长、保存重开并做 7 项几何与圆柱接口核验…',
+            '正在副本执行改长、保存重开并做逐项几何与接口核验…',
             lambda: self._call_resize('resize', reviewed, dim_name, length, policy == '孔组保持居中', str(out_root), sw_exe),
         )
 
@@ -498,6 +805,18 @@ class ModelResizePage(StyledPageBase):
         return call_resize_worker(action, *args)
 
     def _dispatch_part(self, kind: str, msg: str, fn: Callable[[], Any]) -> None:
+        if self.is_busy():
+            return
+        if hasattr(self.ctx, 'acquire_cad_lock'):
+            ok, reason = self.ctx.acquire_cad_lock(
+                'resize',
+                f'模型改型 ({kind})',
+                is_alive=lambda: bool(self._busy_flag),
+            )
+            if not ok:
+                self.part_info_var.set(reason)
+                return
+            self._holds_cad_lock = True
         self._busy_flag = True
         self.part_info_var.set(msg)
         self._sync_part_buttons()
@@ -511,8 +830,35 @@ class ModelResizePage(StyledPageBase):
         Thread(target=worker, daemon=True, name=f'resize-page-{kind}').start()
         self.frame.after(90, self._poll_part)
 
+    def _try_acquire_cad_lock(self, desc: str) -> bool:
+        if not hasattr(self.ctx, 'acquire_cad_lock'):
+            self._busy_flag = True
+            return True
+        ok, reason = self.ctx.acquire_cad_lock(
+            'resize',
+            desc,
+            is_alive=lambda: bool(self._busy_flag),
+        )
+        if not ok:
+            if hasattr(self, 'machine_status_var'):
+                self.machine_status_var.set(reason)
+            if hasattr(self, 'part_info_var'):
+                self.part_info_var.set(reason)
+            return False
+        self._holds_cad_lock = True
+        self._busy_flag = True
+        return True
+
+    def _release_cad_lock(self) -> None:
+        self._busy_flag = False
+        if getattr(self, '_holds_cad_lock', False):
+            self._holds_cad_lock = False
+            if hasattr(self.ctx, 'release_cad_lock'):
+                self.ctx.release_cad_lock('resize')
+
     def _poll_part(self) -> None:
         if not self.frame.winfo_exists():
+            self._release_cad_lock()
             return
         try:
             kind, result, error = self._part_queue.get_nowait()
@@ -521,40 +867,52 @@ class ModelResizePage(StyledPageBase):
                 self.frame.after(100, self._poll_part)
             return
         self._busy_flag = False
+        held_lock = self._holds_cad_lock
+        task_id = None
+        if held_lock and hasattr(self.ctx, 'active_cad_job'):
+            aj = self.ctx.active_cad_job()
+            task_id = str(aj['task_id']) if isinstance(aj, dict) and aj.get('task_id') else None
+        if held_lock and hasattr(self.ctx, 'release_cad_lock'):
+            self._holds_cad_lock = False
+            self.ctx.release_cad_lock('resize')
         if error is not None:
             from tkinter import messagebox
             self._journal_exc('existing_part_resize_failed', error, phase=kind)
             self.part_info_var.set(f'处理失败：{error}')
+            if kind.startswith('batch_') and hasattr(self, 'batch_status_var'):
+                self.batch_status_var.set(f'批量处理失败：{error}')
+            if hasattr(self.ctx, 'record_task_event'):
+                self.ctx.record_task_event('resize', f'模型改型 ({kind})', 'failed', detail=str(error), task_id=task_id)
             messagebox.showerror('处理失败', str(error), parent=self.frame)
             self._sync_part_buttons()
             return
 
         if kind == 'preview':
-            self.part_state['preview'] = result
-            names = tuple(result.get('candidates') or ())
-            self.part_dim_combo.configure(values=names)
-            self.part_dim_var.set(names[0] if len(names) == 1 else '')
-            tpl = self.part_state.get('template')
-            if tpl is not None:
-                if (
-                    result.get('source_sha256') != tpl.get('source_sha256')
-                    or result.get('configuration') != tpl.get('configuration')
-                    or tpl.get('dimension') not in names
-                ):
-                    self.part_state['preview'] = None
-                    self.part_dim_var.set('')
-                    self.part_info_var.set('模板来源、配置或驱动尺寸与实机读回不一致，请重新选择原件。')
-                    self._sync_part_buttons()
-                    return
-                self.part_dim_var.set(tpl['dimension'])
-            length = float(result['span_mm'][result['axis']])
-            if self.part_state.get('delta') is not None:
-                self.part_target_var.set(f"{length + float(self.part_state['delta']):g}")
-            elif not self.part_target_var.get().strip():
-                self.part_target_var.set(f'{length:g}')
-            self.part_info_var.set(f"当前配置 {result['configuration']}，实测实体总长 {length:g} mm。请确认驱动尺寸与目标总长。")
+            self.apply_part_preview(result)
+            if hasattr(self.ctx, 'record_task_event'):
+                self.ctx.record_task_event('resize', '模型改型 · 尺寸只读预览', 'finished', task_id=task_id)
+        elif kind == 'interference':
+            self.apply_interference_preflight_result(result)
+            if hasattr(self.ctx, 'record_task_event'):
+                out_dir = str(Path(str(result.get('report_path') or '')).parent) if isinstance(result, dict) and result.get('report_path') else ''
+                self.ctx.record_task_event('resize', '整机 3D 干涉预检', 'finished', output_dir=out_dir, task_id=task_id)
+        elif kind == 'batch_preview':
+            self.apply_batch_previews(result)
+            if hasattr(self.ctx, 'record_task_event'):
+                self.ctx.record_task_event('resize', '多件批量尺寸只读预览', 'finished', task_id=task_id)
+        elif kind == 'batch_execute':
+            self.apply_batch_execution_result(result)
+            if hasattr(self.ctx, 'record_task_event'):
+                out_dir = str(result.get('out_dir') or '') if isinstance(result, dict) else ''
+                st = 'finished' if isinstance(result, dict) and result.get('status') == 'verified' else 'needs_review'
+                self.ctx.record_task_event('resize', '多件联动批量改长副本', st, output_dir=out_dir, task_id=task_id)
         else:
             self.apply_resize_result(result)
+            if hasattr(self.ctx, 'record_task_event'):
+                cpath = str(result.get('copy') or '') if isinstance(result, dict) else ''
+                out_dir = str(Path(cpath).parent) if cpath else ''
+                st = 'finished' if isinstance(result, dict) and result.get('status') == 'verified' else 'needs_review'
+                self.ctx.record_task_event('resize', '原件副本改长与 7 项复验', st, output_dir=out_dir, task_id=task_id)
         self._sync_part_buttons()
 
     def apply_resize_result(self, result: dict[str, Any]) -> None:
@@ -584,6 +942,10 @@ class ModelResizePage(StyledPageBase):
             'failed': '改型失败，请核对原因',
         }
         msg = status_map.get(result.get('status', ''), str(result.get('status', '')))
+        deviations = result.get('deviations') or []
+        if deviations:
+            summary = '；'.join(str(d.get('message') or d.get('label') or d.get('item', '')) for d in deviations[:2])
+            msg += ' · ' + summary
         if result.get('error'):
             msg += ' · ' + str(result['error'])
         self.part_info_var.set(msg)
@@ -613,7 +975,7 @@ class ModelResizePage(StyledPageBase):
         def pt(x: float, y: float) -> tuple[float, float]:
             return 35 + (x - lowx) * scale, 18 + (highy - y) * scale
 
-        for data, color, dashed in ((orig, '#1565a6', None), (resz, '#be5b16', (6, 3))):
+        for data, color, dashed in ((orig, t['ACCENT'], None), (resz, t['WARN'], (6, 3))):
             x0, y0, x1, y1 = data['bounds_mm']
             c.create_rectangle(*pt(x0, y0), *pt(x1, y1), outline=color, dash=dashed, width=2)
             for x, y, dia in data.get('cylinder_markers') or ():
@@ -641,14 +1003,24 @@ class ModelResizePage(StyledPageBase):
         if not rows:
             messagebox.showinfo('工厂模板库', '请先读取一份原件并确认驱动尺寸后保存模板。', parent=self.frame)
             return
+        from ui.apple_ui import present_modal_dialog
         picker = self.tk.Toplevel(self.frame)
         picker.title('选择工厂模板')
-        picker.transient(self.frame)
-        picker.grab_set()
         lb = self.tk.Listbox(picker, width=62, height=11, exportselection=False)
         lb.pack(fill='both', expand=True, padx=12, pady=12)
         for row in rows:
             lb.insert('end', f"{row['name']} · {row['revision']}　{Path(row['source']).name}")
+
+        def _close_picker() -> None:
+            try:
+                picker.grab_release()
+            except Exception:
+                pass
+            try:
+                if picker.winfo_exists():
+                    picker.destroy()
+            except Exception:
+                pass
 
         def apply() -> None:
             sel = lb.curselection()
@@ -667,10 +1039,13 @@ class ModelResizePage(StyledPageBase):
             self.part_policy_var.set(tpl['policy'])
             self.part_info_var.set('已选工厂模板，请点击「读取当前尺寸」核对一致后改型。')
             self._sync_part_buttons()
-            picker.destroy()
+            _close_picker()
 
         self.button(picker, '使用模板', apply, variant='primary').pack(pady=(0, 10))
         lb.bind('<Double-1>', lambda _e: apply())
+        picker.protocol('WM_DELETE_WINDOW', _close_picker)
+        picker.bind('<Escape>', lambda _e: _close_picker())
+        present_modal_dialog(picker, self.frame, focus_widget=lb, modal=True)
 
     def save_part_template(self) -> None:
         from tkinter import messagebox, simpledialog
@@ -712,6 +1087,278 @@ class ModelResizePage(StyledPageBase):
         if copy_path:
             self.ctx.navigate('delivery', {'models': [str(copy_path)]})
 
+    # ---- Mode 4: 多件联动批量改长 ----
+    def set_batch_sources(self, paths: list[str] | tuple[str, ...]) -> None:
+        uniq = list(dict.fromkeys(str(Path(p).expanduser().resolve()) for p in paths if str(p).strip()))
+        self.batch_sources = uniq
+        self.batch_previews = {}
+        self.batch_dim_overrides = {}
+        self.batch_plan = None
+        self.batch_result = None
+        if not uniq:
+            self.batch_files_summary_var.set('未选择多件零件（支持多选 .SLDPRT 或直接拖入多件零件）')
+        elif len(uniq) == 1:
+            self.batch_files_summary_var.set(f'已选 1 件：{Path(uniq[0]).name}（可继续添加多件）')
+        else:
+            self.batch_files_summary_var.set(f'已选 {len(uniq)} 件：{Path(uniq[0]).name}、{Path(uniq[1]).name} 等')
+        self._render_batch_tree()
+        self._sync_part_buttons()
+
+    def choose_batch_parts(self) -> None:
+        from tkinter import filedialog
+        if self.is_busy():
+            return
+        chosen = filedialog.askopenfilenames(
+            parent=self.frame,
+            title='选择多个待联动改长的 .SLDPRT 零件',
+            filetypes=[('SolidWorks 零件', '*.sldprt')],
+        )
+        if chosen:
+            self.set_batch_sources(list(chosen))
+
+    def clear_batch_parts(self) -> None:
+        if self.is_busy():
+            return
+        self.set_batch_sources([])
+        self.batch_status_var.set('已清空多件改长列表。')
+
+    def _set_batch_delta(self, delta: float) -> None:
+        self.batch_delta_var.set(f'{delta:g}')
+        if self.batch_previews:
+            self.recompute_batch_plan()
+
+    def preview_batch_parts(self) -> None:
+        from tkinter import messagebox
+        if not self.batch_sources:
+            messagebox.showwarning('请选择零件', '请先选择 1 个或多个 .SLDPRT 文件。', parent=self.frame)
+            return
+        sw_exe = self._ensure_sw_exe()
+        if not sw_exe:
+            return
+        sources = list(self.batch_sources)
+
+        def op() -> list[dict[str, Any]]:
+            return [self._call_resize('preview', src, sw_exe) for src in sources]
+
+        self.batch_status_var.set(f'正在批量只读读取 {len(sources)} 件零件尺寸与候选维度…')
+        self._dispatch_part('batch_preview', f'正在批量读取 {len(sources)} 件 .SLDPRT 只读尺寸预览…', op)
+
+    def apply_batch_previews(self, previews: list[dict[str, Any]]) -> dict[str, Any] | None:
+        self.batch_previews = {str(p['source']): p for p in previews if isinstance(p, dict) and p.get('source')}
+        return self.recompute_batch_plan()
+
+    def recompute_batch_plan(self) -> dict[str, Any] | None:
+        from batch_part_resize import plan_batch_delta_resize
+        if not self.batch_previews:
+            self.batch_plan = None
+            self._render_batch_tree()
+            self._sync_part_buttons()
+            return None
+        try:
+            delta_val = float(self.batch_delta_var.get().strip())
+        except ValueError:
+            self.batch_status_var.set('请输入有效的统一长度增量 ΔL（mm），例如 +150 或 -50。')
+            return None
+        ordered = [self.batch_previews[s] for s in self.batch_sources if s in self.batch_previews]
+        if not ordered:
+            ordered = list(self.batch_previews.values())
+        plan = plan_batch_delta_resize(
+            ordered,
+            delta_mm=delta_val,
+            dim_overrides=self.batch_dim_overrides,
+            keep_holes_centered=bool(self.batch_centered_var.get()),
+        )
+        self.batch_plan = plan
+        self._render_batch_tree()
+        self.batch_status_var.set(
+            f"规划就绪（ΔL={delta_val:+g} mm）：可执行 {plan['ready_count']} 件，待指定尺寸/拦截 {plan['blocked_count']} 件（未写入 CAD）。"
+        )
+        self._sync_part_buttons()
+        return plan
+
+    def _render_batch_tree(self) -> None:
+        if not hasattr(self, 'batch_tree'):
+            return
+        self.batch_tree.delete(*self.batch_tree.get_children())
+        if self.batch_plan and self.batch_plan.get('items'):
+            for item in self.batch_plan['items']:
+                st = str(item.get('status') or '')
+                tag = 'ready' if st == 'ready' else ('failed' if st == 'invalid' else 'blocked')
+                status_txt = f"就绪 · {item.get('reason', '')}" if st == 'ready' else f"待处理 · {item.get('reason', '')}"
+                self.batch_tree.insert(
+                    '',
+                    'end',
+                    iid=str(item['source']),
+                    values=(
+                        item.get('part_name', ''),
+                        f"{item['before_total_mm']:g}",
+                        f"{item['target_total_mm']:g}",
+                        item.get('dimension') or '（待指定）',
+                        status_txt,
+                    ),
+                    tags=(tag,),
+                )
+        else:
+            for src in self.batch_sources:
+                self.batch_tree.insert('', 'end', iid=src, values=(Path(src).name, '—', '—', '—', '待读取预览'), tags=('blocked',))
+        self.batch_tree.tag_configure('ready', foreground=self._c('OK'))
+        self.batch_tree.tag_configure('blocked', foreground=self._c('WARN'))
+        self.batch_tree.tag_configure('failed', foreground=self._c('DANGER'))
+        self.apply_tree_stripes(self.batch_tree)
+
+    def _on_batch_tree_select(self, _event: Any = None) -> None:
+        sel = self.batch_tree.selection()
+        if not sel:
+            self.batch_dim_combo.configure(values=[])
+            self.batch_dim_var.set('')
+            self.batch_apply_dim_btn.configure(state='disabled')
+            return
+        src = sel[0]
+        prev = self.batch_previews.get(src)
+        if not prev:
+            self.batch_dim_combo.configure(values=[])
+            self.batch_dim_var.set('')
+            self.batch_apply_dim_btn.configure(state='disabled')
+            return
+        avail = tuple(self._available_preview_dims(prev).keys())
+        self.batch_dim_combo.configure(values=avail)
+        cur = self.batch_dim_overrides.get(src, '')
+        if not cur and avail:
+            cur = next(iter((prev.get('candidates') or {}).keys()), avail[0])
+        self.batch_dim_var.set(cur)
+        self.batch_apply_dim_btn.configure(state='normal' if avail else 'disabled')
+
+    def _apply_batch_selected_dim(self) -> None:
+        sel = self.batch_tree.selection()
+        dim = self.batch_dim_var.get().strip()
+        if not sel or not dim:
+            return
+        self.batch_dim_overrides[sel[0]] = dim
+        self.recompute_batch_plan()
+
+    def execute_batch_resize(self) -> None:
+        from tkinter import filedialog, messagebox
+        from batch_part_resize import execute_batch_delta_resize
+
+        plan = self.batch_plan
+        if not plan or int(plan.get('ready_count') or 0) <= 0:
+            messagebox.showwarning('无可改长零件', '请先读取预览并确保至少 1 个零件处于「就绪」状态。', parent=self.frame)
+            return
+        sw_exe = self._ensure_sw_exe()
+        if not sw_exe:
+            return
+        dest_parent = filedialog.askdirectory(
+            parent=self.frame,
+            title='选择多件联动改长副本保存父目录',
+            initialdir=self.ctx.output_parent or None,
+        )
+        if not dest_parent:
+            return
+        out_root = Path(dest_parent) / ('批量联动改长-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
+        if not messagebox.askyesno(
+            '确认批量生成工作副本',
+            f"将对 {plan['ready_count']} 件就绪零件在隔离新目录中依次执行改长与 7 项复验：\n{out_root}\n\n原件保持严格只读。",
+            parent=self.frame,
+        ):
+            return
+        self._dispatch_part(
+            'batch_execute',
+            f"正在批量执行 {plan['ready_count']} 件改长副本与保存重开 7 项复验…",
+            lambda: execute_batch_delta_resize(plan, str(out_root), sw_exe=sw_exe, worker_fn=self._call_resize),
+        )
+
+    def apply_batch_execution_result(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        self.batch_result = manifest
+        self.batch_tree.delete(*self.batch_tree.get_children())
+        for row in manifest.get('results') or ():
+            st = str(row.get('status') or 'failed')
+            tag = 'ready' if st == 'verified' else ('failed' if st == 'failed' else 'blocked')
+            msg = '✓ 7项复验通过（待放行）' if st == 'verified' else (row.get('error') or '需复核')
+            self.batch_tree.insert(
+                '',
+                'end',
+                values=(
+                    row.get('part_name', ''),
+                    f"{row.get('before_total_mm', 0):g}",
+                    f"{row.get('target_total_mm', 0):g}",
+                    row.get('dimension', ''),
+                    msg,
+                ),
+                tags=(tag,),
+            )
+        for row in manifest.get('skipped') or ():
+            self.batch_tree.insert(
+                '',
+                'end',
+                values=(row.get('part_name', ''), '—', '—', '—', f"已跳过：{row.get('reason', '')}"),
+                tags=('blocked',),
+            )
+        self.apply_tree_stripes(self.batch_tree)
+        self.batch_status_var.set(
+            f"批量完成：通过 {manifest.get('verified_count', 0)} 件 · 待复核 {manifest.get('needs_review_count', 0)} 件 · "
+            f"失败 {manifest.get('failed_count', 0)} 件（原件未改，未批准投产）。"
+        )
+        self._sync_part_buttons()
+        return manifest
+
+    def open_batch_output(self) -> None:
+        from tkinter import messagebox
+        res = self.batch_result if isinstance(self.batch_result, dict) else None
+        out = str(res.get('out_dir') or '') if res else ''
+        if out and Path(out).is_dir():
+            try:
+                self.ctx.open_in_explorer(out)
+            except Exception as exc:
+                messagebox.showerror('无法打开目录', str(exc), parent=self.frame)
+
+    def send_batch_to_delivery(self) -> None:
+        res = self.batch_result if isinstance(self.batch_result, dict) else None
+        copies = [str(r['copy']) for r in ((res or {}).get('results') or ()) if r.get('copy')]
+        if copies:
+            self.ctx.navigate('delivery', {'models': copies})
+
+    def _prefill_width_mm(self, *, offset_mm: float = 0.0, fallback: float = 600.0) -> float:
+        try:
+            raw = float(str(self.after_w_var.get() or '').strip())
+            if math.isfinite(raw) and raw > 0:
+                return round(raw + offset_mm, 3)
+        except Exception:
+            pass
+        return fallback
+
+    def open_clearance_stackup_dialog(self) -> Any:
+        """打开 1D 装配间隙公差链与跨零件对接孔同轴核对工具（委派至 `ui.dialogs.mechanics_tolerance_dialogs`）。"""
+        from ui.dialogs.mechanics_tolerance_dialogs import open_clearance_stackup_dialog
+
+        return open_clearance_stackup_dialog(self)
+
+    def open_rodless_selection_dialog(self) -> None:
+        """打开无杆气缸推包选型与五步节拍防撞校核器（委派至 `ui.dialogs.selection_drive_dialogs`）。"""
+        from ui.dialogs.selection_drive_dialogs import open_rodless_selection_dialog
+
+        open_rodless_selection_dialog(self)
+
+    def open_standard_mounting_dialog(
+        self,
+        *,
+        preset_component: str | None = None,
+        preset_stroke_mm: float | None = None,
+    ) -> None:
+        """打开标准件安装接口预览与支架 DXF 自动配孔窗口（委派至 `ui.dialogs.selection_drive_dialogs`）。"""
+        from ui.dialogs.selection_drive_dialogs import open_standard_mounting_dialog
+
+        open_standard_mounting_dialog(
+            self,
+            preset_component=preset_component,
+            preset_stroke_mm=preset_stroke_mm,
+        )
+
+    def open_conveyor_drive_dialog(self) -> None:
+        """打开动力滚筒/皮带输送线电机功率、速比与滚筒挠度选型器（委派至 `ui.dialogs.selection_drive_dialogs`）。"""
+        from ui.dialogs.selection_drive_dialogs import open_conveyor_drive_dialog
+
+        open_conveyor_drive_dialog(self)
+
     # ---- Mode 2 逻辑 ----
     def _apply_widening_preset(self, before_mm: int, after_mm: int) -> None:
         self.before_w_var.set(str(before_mm))
@@ -740,6 +1387,108 @@ class ModelResizePage(StyledPageBase):
 
     def open_master_binder(self) -> None:
         self._invoke_callback('open_assembly_binder', self.assembly_source_var.get().strip(), sw_exe=self.ctx.sw_exe)
+
+    def apply_interference_preflight_result(self, report: dict[str, Any]) -> dict[str, Any]:
+        """展示整机 3D 干涉与最小间隙预检结果（保持 production_approved=False）。"""
+        self.last_interference_report = report
+        err_cnt = int(report.get('error_count') or 0)
+        warn_cnt = int(report.get('warning_count') or 0)
+        int_cnt = int(report.get('interference_count') or 0)
+        findings = list(report.get('findings') or ())
+
+        self.machine_kpis['conflicts'].set(str(err_cnt))
+        self.machine_tree.delete(*self.machine_tree.get_children())
+        for f in findings:
+            sev = str(f.get('severity') or 'info')
+            comps = ' × '.join(f.get('components') or ()) or '装配体'
+            tag = 'conflict' if sev == 'error' else ('affected' if sev == 'warning' else 'reuse')
+            act = '⚠ 阻断拦截' if sev == 'error' else ('待复核' if sev == 'warning' else '提示')
+            self.machine_tree.insert(
+                '',
+                'end',
+                values=(comps, '3D 干涉预检', sev, act, str(f.get('message') or '')),
+                tags=(tag,),
+            )
+        if not findings:
+            self.machine_tree.insert(
+                '',
+                'end',
+                values=('整机装配', '3D 干涉预检', 'ok', '无干涉', '未检出硬干涉或最小间隙违例（仍待人工确认放行）'),
+                tags=('reuse',),
+            )
+        self.machine_tree.tag_configure('affected', foreground=self._c('ACCENT'))
+        self.machine_tree.tag_configure('conflict', foreground=self._c('DANGER'))
+        self.machine_tree.tag_configure('reuse', foreground=self._c('INK2'))
+        self.apply_tree_stripes(self.machine_tree)
+
+        if err_cnt > 0:
+            self.machine_conflict_var.set(f'⚠ 检出 {err_cnt} 处严重干涉/负间隙阻断项，请先修复再出图！')
+            self.machine_conflict_label.configure(fg=self._c('DANGER'))
+        elif warn_cnt > 0:
+            self.machine_conflict_var.set(f'检出 {warn_cnt} 处轻微过盈或间隙不足警告，请工程师逐项复核。')
+            self.machine_conflict_label.configure(fg=self._c('WARN'))
+        else:
+            self.machine_conflict_var.set('3D 干涉预检通过 · 未修改原件，仍保持未批准投产（待人工放行）')
+            self.machine_conflict_label.configure(fg=self._c('OK'))
+
+        mode_txt = '离线夹具' if report.get('offline') else 'SolidWorks 只读实机'
+        self.machine_status_var.set(
+            f'3D 干涉预检完成（{mode_txt}）：干涉 {int_cnt} 处 · 错误 {err_cnt} · 警告 {warn_cnt}。'
+        )
+        return report
+
+    def run_machine_interference_preflight(
+        self,
+        *,
+        offline_fixture: dict[str, Any] | str | Path | None = None,
+        asm_path: str | Path | None = None,
+    ) -> dict[str, Any] | None:
+        """在整机改型页执行装配体 3D 干涉与最小间隙预检（支持离线 JSON 夹具或只读 SW2025）。"""
+        from assembly_interference_preflight import run_assembly_interference_preflight
+
+        if offline_fixture is not None:
+            rep = run_assembly_interference_preflight(offline_fixture=offline_fixture)
+            return self.apply_interference_preflight_result(rep)
+
+        from tkinter import filedialog
+        chosen = str(asm_path or self.assembly_source_var.get() or '').strip()
+        if not chosen:
+            chosen = filedialog.askopenfilename(
+                parent=self.frame,
+                title='选择待检总装 (.SLDASM) 或离线干涉夹具 (.json)',
+                filetypes=[('SolidWorks 总装或夹具', '*.sldasm *.json'), ('所有文件', '*.*')],
+            )
+            if not chosen:
+                return None
+        p = Path(chosen).expanduser().resolve()
+        if p.suffix.casefold() == '.json':
+            rep = run_assembly_interference_preflight(offline_fixture=p)
+            return self.apply_interference_preflight_result(rep)
+
+        self.assembly_source_var.set(str(p))
+        sw_exe = self.ctx.sw_exe
+        if not sw_exe:
+            sw_exe = filedialog.askopenfilename(parent=self.frame, title='选择 SLDWORKS.exe（只读 3D 干涉预检）', filetypes=[('SolidWorks', 'SLDWORKS.exe')])
+            if not sw_exe:
+                return None
+            self.ctx.sw_exe = sw_exe
+            self.ctx.save_preferences()
+
+        from isolated_cad_worker import call_isolated_cad_worker
+
+        out_dir = Path(self.ctx.root) / 'runtime' / 'preflight-reports' / f'{p.stem}-interference'
+        self.machine_status_var.set(f'正在只读运行 SolidWorks 3D 干涉预检：{p.name}…')
+        self._dispatch_part(
+            'interference',
+            f'正在只读运行 3D 干涉预检：{p.name}…',
+            lambda: call_isolated_cad_worker(
+                'assembly_interference',
+                asm_path=str(p),
+                sw_exe=sw_exe,
+                out_dir=str(out_dir),
+            ),
+        )
+        return None
 
     def run_widening_preview(self) -> dict[str, Any] | None:
         from tkinter import messagebox
@@ -802,6 +1551,7 @@ class ModelResizePage(StyledPageBase):
         self.machine_tree.tag_configure('affected', foreground=self._c('ACCENT'))
         self.machine_tree.tag_configure('conflict', foreground=self._c('DANGER'))
         self.machine_tree.tag_configure('reuse', foreground=self._c('INK2'))
+        self.apply_tree_stripes(self.machine_tree)
 
         pending_notes = list(impact.get('pending_confirmation') or ())
         if conflicts:
@@ -820,3 +1570,65 @@ class ModelResizePage(StyledPageBase):
         )
         self._journal('resize_page_widening_preview', before_mm=b_w, after_mm=a_w, affected=summary.get('affected', 0))
         return res
+
+    def open_beam_deflection_dialog(self) -> dict[str, Any]:
+        """打开机架横梁 / 滚筒轴体挠度与弯曲强度解析校核弹窗（委派至 `ui.dialogs.mechanics_tolerance_dialogs`）。"""
+        from ui.dialogs.mechanics_tolerance_dialogs import open_beam_deflection_dialog
+
+        return open_beam_deflection_dialog(self)
+
+    def open_iso_fit_dialog(self) -> dict[str, Any]:
+        """打开 GB/T 1800.2 / ISO 286 轴孔配合公差实时查表弹窗（委派至 `ui.dialogs.mechanics_tolerance_dialogs`）。"""
+        from ui.dialogs.mechanics_tolerance_dialogs import open_iso_fit_dialog
+
+        return open_iso_fit_dialog(self)
+
+    def open_drive_belt_chain_dialog(self, *, initial_mode: str = 'roller_chain') -> dict[str, Any]:
+        """打开链条偶数节 / 同步带 / 输送平皮带计算器弹窗（委派至 `ui.dialogs.selection_drive_dialogs`）。"""
+        from ui.dialogs.selection_drive_dialogs import open_drive_belt_chain_dialog
+
+        return open_drive_belt_chain_dialog(self, initial_mode=initial_mode)
+
+    def open_pneumatic_kit_dialog(self, *, initial_cylinders: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """打开多工位气动回路耗气量核算与防漏买配套汇总弹窗（委派至 `ui.dialogs.selection_drive_dialogs`）。"""
+        from ui.dialogs.selection_drive_dialogs import open_pneumatic_kit_dialog
+
+        return open_pneumatic_kit_dialog(self, initial_cylinders=initial_cylinders)
+
+    def open_standard_part_mobilizer_dialog(
+        self,
+        *,
+        offline_fixture: dict[str, Any] | str | Path | None = None,
+        out_dir: str | Path | None = None,
+        library_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """打开外部下载标准件一键活动化改造器与复用库弹窗（委派至 `ui.dialogs.mobilizer_dialogs`）。"""
+        from ui.dialogs.mobilizer_dialogs import open_standard_part_mobilizer_dialog
+
+        return open_standard_part_mobilizer_dialog(
+            self,
+            offline_fixture=offline_fixture,
+            out_dir=out_dir,
+            library_dir=library_dir,
+        )
+
+    def open_flexible_subassembly_dialog(
+        self,
+        *,
+        offline_fixture: dict[str, Any] | str | Path | None = None,
+        out_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """打开总装子装配体一键切柔性或切换极限配置弹窗（委派至 `ui.dialogs.mobilizer_dialogs`）。"""
+        from ui.dialogs.mobilizer_dialogs import open_flexible_subassembly_dialog
+
+        return open_flexible_subassembly_dialog(
+            self,
+            offline_fixture=offline_fixture,
+            out_dir=out_dir,
+        )
+
+    def open_gdt_dfa_audit_dialog(self, *, dxf_path: str | Path | None = None) -> dict[str, Any]:
+        """打开机加图纸 GD&T 与 DFA 扳手空间审查弹窗（委派至 `ui.dialogs.mechanics_tolerance_dialogs`）。"""
+        from ui.dialogs.mechanics_tolerance_dialogs import open_gdt_dfa_audit_dialog
+
+        return open_gdt_dfa_audit_dialog(self, dxf_path=dxf_path)

@@ -4,7 +4,7 @@ from design_platform.calculations import compute
 from engineering_intelligence.proposals import instruction_request
 from project_workbench import capabilities
 
-CALCULATIONS=('conveyor','ratio','motor','shaft','bearing','belt','chain','shaft_load','shaft_deflection','cylinder','guide')
+CALCULATIONS=('conveyor','ratio','motor','shaft','bearing','belt','chain','shaft_load','shaft_deflection','guide')
 
 
 def _function(name,description,properties):
@@ -28,7 +28,14 @@ def tool_definitions():
         _function('calculate_mechanics','Preliminary calculation from user-provided values/units/sources. Never invent missing loads or ratings.',
                   {'kind':{'type':'string','enum':list(CALCULATIONS)},'inputs_json':{'type':'string','description':'JSON object; each input has value, unit, source'}}),
         _function('review_roller_instruction','Prepare a read-only review request from an explicit roller overall-length instruction; never executes CAD.',
-                  {'text':{'type':'string'}})]
+                  {'text':{'type':'string'}}),
+        _function('get_factory_craft_config','Read active factory sheet-metal bend deduction rules, default laser/material settings, and active rule table SHA256. Read only; never modifies config or executes CAD.',{}),
+        _function('recommend_drawing_layout','Recommend ISO sheet size and standard drawing scale from model outer bounding dimensions (L, W, H in mm). Read only; never writes CAD or approves production.',
+                  {'length_mm':{'type':'number'},'width_mm':{'type':'number'},'height_mm':{'type':'number'},
+                   'preferred_sheet':{'type':'string','enum':['A4','A3','A2','A1','A0']}}),
+        _function('inspect_selected_dxf_dfm','Run read-only sheet-metal DFM preflight (hole/slot edge distance, bend relief, minimum flange) on the operator-selected DXF. Never executes CAD or approves production.',
+                  {'thickness_mm':{'type':'number'},'radius_mm':{'type':'number'}}),
+        _function('inspect_selected_dxf_layout_collisions','Run read-only annotation/text collision audit on the operator-selected DXF. Never modifies the file or executes CAD.',{})]
 
 
 def call_readonly_tool(name,args,*,selected_drawing=None,workbench_context=None):
@@ -112,4 +119,36 @@ def call_readonly_tool(name,args,*,selected_drawing=None,workbench_context=None)
     if name=='review_roller_instruction' and set(args)=={'text'}:
         if not isinstance(args['text'],str) or len(args['text'])>8000:raise ValueError('bounded instruction required')
         return instruction_request({'text':args['text']})
+    if name=='get_factory_craft_config' and not args:
+        from factory_craft_settings import load_craft_config
+        from factory_bend_rules import shop_bend_table_sha256
+        cfg=load_craft_config()
+        return {'status':'review_required','config':cfg,'active_bend_table_sha256':shop_bend_table_sha256(),
+                'cad_executed':False,'native_write_allowed':False,'production_approved':False}
+    if name=='recommend_drawing_layout' and set(args)=={'length_mm','width_mm','height_mm','preferred_sheet'}:
+        from drawing_smart_layout import recommend_sheet_and_scale
+        rec=recommend_sheet_and_scale(
+            [args['length_mm'],args['width_mm'],args['height_mm']],
+            preferred_sheet=args['preferred_sheet'],
+        )
+        return {**rec,'status':'review_required','cad_executed':False,'native_write_allowed':False,'production_approved':False}
+    if name=='inspect_selected_dxf_dfm' and set(args)=={'thickness_mm','radius_mm'}:
+        if not selected_drawing:raise ValueError('请先在工作台选择 DXF 图纸')
+        from pathlib import Path
+        from sheetmetal_dfm_preflight import inspect_dxf_dfm
+        path=Path(selected_drawing).expanduser().resolve(strict=True)
+        if not path.is_file() or path.suffix.casefold()!='.dxf' or path.stat().st_size>20*1024*1024:
+            raise ValueError('请选择不超过 20 MB 的 DXF 图纸')
+        rep=inspect_dxf_dfm(path,thickness_mm=float(args['thickness_mm']),radius_mm=float(args['radius_mm']))
+        return {**rep,'source_name':path.name,'cad_executed':False,'native_write_allowed':False,'production_approved':False}
+    if name=='inspect_selected_dxf_layout_collisions' and not args:
+        if not selected_drawing:raise ValueError('请先在工作台选择 DXF 图纸')
+        from pathlib import Path
+        from drawing_smart_layout import audit_dxf_annotation_collisions
+        path=Path(selected_drawing).expanduser().resolve(strict=True)
+        if not path.is_file() or path.suffix.casefold()!='.dxf' or path.stat().st_size>20*1024*1024:
+            raise ValueError('请选择不超过 20 MB 的 DXF 图纸')
+        rep=audit_dxf_annotation_collisions(path)
+        rep.pop('dxf_path',None)
+        return {**rep,'source_name':path.name,'cad_executed':False,'native_write_allowed':False,'production_approved':False}
     raise ValueError('tool_not_allowed_or_invalid_arguments')

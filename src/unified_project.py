@@ -87,8 +87,11 @@ def build_release(request, destination):
     if any(r.get('status') in {'failed','conflict'} for r in results.values()):errors.append('stage_failure')
     pending=[k for k,r in results.items() if r.get('status') in {'pending_mapping','pending_confirmation','review_required','ready_for_native'}]
     repository=Path(__file__).resolve().parents[1]
-    revision=subprocess.run(['git','rev-parse','HEAD'],cwd=repository,capture_output=True,text=True)
-    actual_revision=revision.stdout.strip() if revision.returncode==0 else 'unrecorded_source_archive'
+    try:
+        revision=subprocess.run(['git','rev-parse','HEAD'],cwd=repository,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=5,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        actual_revision=revision.stdout.strip() if revision.returncode==0 else 'unrecorded_source_archive'
+    except (OSError,subprocess.SubprocessError):
+        actual_revision='unrecorded_source_archive'
     code={p.relative_to(repository).as_posix():hashlib.sha256(p.read_bytes()).hexdigest()
           for folder in ('src','work','feature_tree','geometry_ir') for p in sorted((repository/folder).rglob('*.py'))}
     code['app.py']=hashlib.sha256((repository/'app.py').read_bytes()).hexdigest()

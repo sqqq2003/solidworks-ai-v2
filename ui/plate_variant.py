@@ -19,10 +19,11 @@ class PlateVariantWindow:
         self.window=tk.Toplevel(parent);self.window.title('平板长宽改型');self.window.geometry('850x740');self.window.minsize(760,680)
         self.window.protocol('WM_DELETE_WINDOW',self.close)
         self.window.bind('<Destroy>',self._destroyed,add='+')
+        from ui.workbench_context import default_output_root
         self.values={key:tk.StringVar(value=value) for key,value in {
             'source':context.get('source',''),'profile':'1','thickness':context.get('thickness',''),
             'width':'','height':'','policy':next(iter(POLICIES)),'sw_exe':context.get('sw_exe',''),
-            'parent':str(Path.home()/'Desktop'/'text')}.items()}
+            'parent':str(default_output_root())}.items()}
         self.units_confirmed=tk.BooleanVar(value=False);self.confirmed=tk.BooleanVar(value=False)
         self.status=tk.StringVar(value='选择无折弯矩形板DXF，填写目标尺寸后先预览。')
         footer=ttk.Frame(self.window,padding=(16,8));footer.pack(side='bottom',fill='x')

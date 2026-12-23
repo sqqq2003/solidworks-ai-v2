@@ -18,14 +18,14 @@ def _point_to_bbox_distance(pt: tuple[float, float], bounds: tuple[float, float,
     return math.hypot(dx, dy)
 
 
-def analyze_special_note_spatial_scope(analysis) -> dict[str, Any]:
+def analyze_special_note_spatial_scope(analysis, *, jobs=None) -> dict[str, Any]:
     """对整图中的特殊工艺说明（打码/焊接/反刀）做空间作用域聚类，区分含局部注记件与局部无注记件。"""
     from batch_export import discover_sheet_parts
     from cad_analyzer import primitive_bounds
     from drawing_notes import line_instruction_intent
     from line_note_context import point_segment_distance
 
-    jobs = discover_sheet_parts(analysis)
+    jobs = discover_sheet_parts(analysis) if jobs is None else tuple(jobs)
     part_rows: list[dict[str, Any]] = []
     for job in jobs:
         if job.text_frame:
@@ -198,31 +198,83 @@ def analyze_special_note_spatial_scope(analysis) -> dict[str, Any]:
     }
 
 
-def audit_profile_line_text_evidence(analysis, profile_index: int, *, callout_analysis: dict[str, Any] | None = None) -> dict[str, Any]:
+def audit_profile_line_text_evidence(
+    analysis,
+    profile_index: int,
+    *,
+    callout_analysis: dict[str, Any] | None = None,
+    spatial_scope: dict[str, Any] | None = None,
+    bend_indices: tuple[int, ...] | list[int] | None = None,
+) -> dict[str, Any]:
     """汇总单个轮廓内每条候选折弯线的文字依据与未解歧义（只读，不替操作员确认）。"""
-    from line_note_context import build_line_note_context
-    from line_role_review import make_line_role_review
+    from cad_analyzer import primitive_bounds
+    from drawing_notes import line_instruction_intent
+    from line_note_context import point_segment_distance
+    from line_role_review import candidate_indices
 
-    snapshot = make_line_role_review(analysis, profile_index)
-    scope = analyze_special_note_spatial_scope(analysis)
+    indices = (
+        tuple(int(i) for i in bend_indices)
+        if bend_indices is not None
+        else candidate_indices(analysis, profile_index)
+    )
+    scope = spatial_scope if spatial_scope is not None else analyze_special_note_spatial_scope(analysis)
     prof_scope = (scope.get("profiles") or {}).get(profile_index, {})
     callout_audit = callout_analysis or {}
     text_entries = list(callout_audit.get("entries") or [])
 
+    x0, y0, _x1, _y1 = primitive_bounds(analysis.profiles[profile_index])
+    has_any_special = False
+    for text in getattr(analysis, "texts", ()):
+        if isinstance(text, str) and text.strip() and line_instruction_intent(text):
+            has_any_special = True
+            break
+
+    positioned_meta: list[tuple[str, list[float], list[float], Any]] = []
+    for note in getattr(analysis, "text_entities", ()):
+        text = note.text
+        if not isinstance(text, str) or not text.strip():
+            continue
+        intent = line_instruction_intent(text)
+        if intent:
+            has_any_special = True
+        if all(type(v) in (int, float) and math.isfinite(v) for v in (note.x, note.y)):
+            positioned_meta.append(
+                (text, [note.x, note.y], [note.x - x0, note.y - y0], intent)
+            )
+
     line_reports: list[dict[str, Any]] = []
-    for row in snapshot["lines"]:
-        bi = int(row["bend_index"])
-        ctx = build_line_note_context(analysis, snapshot, bi)
-        special_near = [n for n in ctx["nearest_notes"] if n.get("instruction_hint")]
+    for bi in indices:
+        pts = analysis.bend_lines[bi].points
+        start = list(pts[0])
+        end = list(pts[-1])
+        positioned = [
+            {
+                "text": text,
+                "position_mm": point,
+                "relative_position_mm": rel_point,
+                "distance_to_line_mm": point_segment_distance(point, start, end),
+                "instruction_hint": intent,
+            }
+            for text, point, rel_point, intent in positioned_meta
+        ]
+        positioned.sort(
+            key=lambda note: (
+                note["distance_to_line_mm"],
+                note["text"],
+                note["position_mm"],
+            )
+        )
+        nearest = positioned[:5]
+        special_near = [n for n in nearest if n.get("instruction_hint")]
         line_reports.append(
             {
                 "bend_index": bi,
-                "start_mm": row["start"],
-                "end_mm": row["end"],
+                "start_mm": start,
+                "end_mm": end,
                 "nearby_special_notes": special_near,
                 "has_local_profile_special_note": bool(prof_scope.get("has_local_special_note")),
                 "has_global_unpositioned_note": bool(prof_scope.get("has_global_unpositioned_note")),
-                "has_any_text_evidence": bool(special_near or ctx.get("special_notes") or prof_scope.get("local_special_notes")),
+                "has_any_text_evidence": bool(special_near or has_any_special or prof_scope.get("local_special_notes")),
             }
         )
 

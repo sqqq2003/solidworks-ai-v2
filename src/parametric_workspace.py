@@ -28,7 +28,10 @@ def preview_parameters(length, width, height, *, spec_path=None, input_values=No
     path = path.expanduser().resolve()
     raw = path.read_bytes()
     if path.suffix.casefold() in {'.yaml','.yml'}:
-        import yaml
+        try:
+            import yaml
+        except ImportError as error:
+            raise ValueError('当前环境未安装 PyYAML，请改用 JSON 机型规则文件或安装 pyyaml') from error
         try:specification=yaml.safe_load(raw.decode('utf-8-sig'))
         except yaml.YAMLError as error:raise ValueError('无法解析机型YAML规则') from error
     else:

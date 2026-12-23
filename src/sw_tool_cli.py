@@ -76,7 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="启动此 SLDWORKS.exe 并验证新 PID 的独占任务会话")
     parser.add_argument("--k-factor", type=float, default=None,
                         help="钣金：显式 K 因子 0~1，创建时传入并要求原生读回一致")
-    parser.add_argument('--bend-deduction',type=float,help='本厂每弯固定扣除，单位mm；不与K同时使用')
+    parser.add_argument('--bend-deduction',type=float,help='本厂每弯固定扣除，单位mm；与 --k-factor / --bend-allowance 互斥')
+    parser.add_argument('--bend-allowance',type=float,default=None,help='钣金：显式折弯补偿 BA，单位mm；与 --k-factor / --bend-deduction 互斥')
     parser.add_argument("--flat-only",action="store_true",help="已核对所选轮廓无折弯，仅需板厚；发现折弯线则拒绝")
     parser.add_argument('--line-role-review',type=Path,help='所选单件的来源绑定逐线审核 JSON')
     parser.add_argument('--line-role-review-sha256',help='桌面任务绑定的审核文件哈希')
@@ -107,6 +108,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--batch-source-sha256',help='批量选择所绑定的来源SHA256')
     parser.add_argument('--batch-factory-table-sha256',help='批量工艺确认所绑定的本厂扣除表SHA256')
     parser.add_argument('--batch-line-review',dest='batch_line_reviews',action='append',help='逐件审核引用JSON，可重复；需要显式选择清单')
+    parser.add_argument('--batch-part-resize',dest='batch_part_resizes',action='append',default=None,help='批量逐件改尺寸规则JSON，可重复；需要显式选择清单')
+    parser.add_argument('--batch-part-thickness',dest='batch_part_thicknesses',action='append',default=None,help='批量逐件指定板厚JSON，可重复；需要显式选择清单')
+    parser.add_argument('--part-bend-overrides-json',dest='part_bend_overrides_json',default=None,help='批量逐件显式折弯覆写JSON（支持内联JSON或JSON文件路径）；需要显式选择清单')
+    parser.add_argument('--batch-include-text-frame',dest='batch_include_text_frames',action='append',default=None,help='人工确认可将疑似文字框作为零件生成的编号，可重复；需要显式选择清单')
     parser.add_argument(
         "--verbose",
         action="store_true",
@@ -193,7 +198,8 @@ def verify_saved_sheet(result,*,bends,thickness_mm,radius_mm,angle_degrees,allow
     native=port.reopen_inspect(result.path)
     spec=asdict(allowance) if allowance is not None else {}
     expected={'bend_indices':list(bends),'parameters':{'thickness_mm':thickness_mm,'radius_mm':radius_mm,
-        'angle_degrees':angle_degrees,'k_factor':spec.get('k_factor'),'bend_deduction_mm':spec.get('bend_deduction_mm')},
+        'angle_degrees':angle_degrees,'k_factor':spec.get('k_factor'),'bend_deduction_mm':spec.get('bend_deduction_mm'),
+        'bend_allowance_mm':spec.get('bend_allowance_mm')},
         'bend_allowance':{'spec':spec}}
     validate_native(expected,native,{'native_hole_patterns':getattr(result,'native_hole_patterns',())})
     return {**geometry,'sheet_native':native,'sheet_parameters_verified':True}
@@ -263,7 +269,8 @@ def run_sheet(args: argparse.Namespace) -> int:
         plan = flat_plan or build_plan(analysis, profile_index=index, thickness_mm=args.thickness,
             radius_mm=args.radius, angle_degrees=args.angle, k_factor=args.k_factor,
             flip_direction=args.flip, bends_confirmed=False,line_role_review=review,
-            bend_deduction_mm=getattr(args,'bend_deduction',None))
+            bend_deduction_mm=getattr(args,'bend_deduction',None),
+            bend_allowance_mm=getattr(args,'bend_allowance',None))
         emit("plan",kind="sheet",plan=plan,cad_executed=False)
         return 3 if plan['pending'] else 0
     if not args.out:
@@ -289,8 +296,13 @@ def run_sheet(args: argparse.Namespace) -> int:
     )
 
     allowance = None
+    explicit_modes = sum(
+        v is not None
+        for v in (args.k_factor, getattr(args, 'bend_deduction', None), getattr(args, 'bend_allowance', None))
+    )
+    if not flat_only and explicit_modes > 1:
+        raise ValueError('固定扣除、折弯补偿与K不可同时指定')
     if not flat_only and args.k_factor is not None:
-        if getattr(args,'bend_deduction',None) is not None:raise ValueError('固定扣除与K不可同时指定')
         allowance, _ = resolve_bend_allowance_spec(
             thickness_mm=args.thickness, radius_mm=args.radius,
             angle_degrees=args.angle, mode="k_factor", k_factor=args.k_factor)
@@ -299,6 +311,10 @@ def run_sheet(args: argparse.Namespace) -> int:
             from bend_allowance import resolve_fixed_bend_deduction
             allowance,_=resolve_fixed_bend_deduction(thickness_mm=args.thickness,radius_mm=args.radius,angle_degrees=args.angle,
                 deduction_mm=args.bend_deduction,material_name='explicit_operator_material_unconfirmed')
+        elif getattr(args,'bend_allowance',None) is not None:
+            from bend_allowance import resolve_fixed_bend_allowance
+            allowance,_=resolve_fixed_bend_allowance(thickness_mm=args.thickness,radius_mm=args.radius,angle_degrees=args.angle,
+                allowance_mm=args.bend_allowance,material_name='explicit_operator_material_unconfirmed')
         else:
             from factory_bend_rules import shop_bend_spec
             allowance,selection=shop_bend_spec(args.thickness,args.radius,args.angle,reverse=args.flip)
@@ -323,6 +339,9 @@ def run_sheet(args: argparse.Namespace) -> int:
     if allowance is not None and allowance.mode=='bend_deduction' and (getattr(result,'bend_deduction_readback_mm',None) is None or
             not math.isclose(result.bend_deduction_readback_mm,allowance.bend_deduction_mm,abs_tol=1e-8)):
         raise RuntimeError('requested fixed deduction was not verified; refusing success event')
+    if allowance is not None and allowance.mode=='bend_allowance' and (getattr(result,'bend_allowance_readback_mm',None) is None or
+            not math.isclose(result.bend_allowance_readback_mm,allowance.bend_allowance_mm,abs_tol=1e-8)):
+        raise RuntimeError('requested fixed bend allowance was not verified; refusing success event')
     verification = None
     if args.verify_reopen and not result.auto_bend_abandoned:
         verification = verify_saved_sheet(result,bends=bends,thickness_mm=args.thickness,
@@ -377,16 +396,90 @@ def validate_batch_source(args):
 
 
 def batch_explicit_allowance(args):
-    allowance=None
-    if args.k_factor is not None:
-        allowance,_=resolve_bend_allowance_spec(thickness_mm=args.thickness,radius_mm=args.radius,
-            angle_degrees=args.angle,mode='k_factor',k_factor=args.k_factor)
-    if getattr(args,'bend_deduction',None) is not None:
-        if allowance is not None:raise ValueError('固定扣除与K不可同时指定')
-        from bend_allowance import resolve_fixed_bend_deduction
-        allowance,_=resolve_fixed_bend_deduction(thickness_mm=args.thickness,radius_mm=args.radius,angle_degrees=args.angle,
-            deduction_mm=args.bend_deduction,material_name='explicit_operator_material_unconfirmed')
-    return allowance
+    from batch_export import build_explicit_allowance_request
+
+    k_val = args.k_factor
+    bd_val = getattr(args, 'bend_deduction', None)
+    ba_val = getattr(args, 'bend_allowance', None)
+    if sum(v is not None for v in (k_val, bd_val, ba_val)) > 1:
+        raise ValueError('固定扣除、折弯补偿与K不可同时指定')
+    if k_val is not None:
+        return build_explicit_allowance_request('k_factor', k_factor=k_val)
+    if bd_val is not None:
+        return build_explicit_allowance_request('bend_deduction', bend_deduction_mm=bd_val)
+    if ba_val is not None:
+        return build_explicit_allowance_request('bend_allowance', bend_allowance_mm=ba_val)
+    return None
+
+
+def _load_part_bend_overrides_json(raw_value, *, selected_labels=None) -> dict[str, dict]:
+    from batch_export import normalize_part_bend_overrides
+
+    if raw_value is None:
+        return {}
+    text = str(raw_value).strip()
+    if not text:
+        raise ValueError('--part-bend-overrides-json 不能为空')
+    if text.startswith('{'):
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            raise ValueError(f'--part-bend-overrides-json 内联 JSON 解析失败：{exc}') from exc
+    else:
+        path = Path(text).expanduser()
+        if path.is_file():
+            raw_bytes = path.read_bytes()
+            if len(raw_bytes) > 1024 * 1024:
+                raise ValueError('--part-bend-overrides-json 文件超过 1 MB 上限')
+            try:
+                parsed = json.loads(raw_bytes.decode('utf-8-sig'))
+            except ValueError as exc:
+                raise ValueError(f'--part-bend-overrides-json 文件 JSON 解析失败：{exc}') from exc
+        else:
+            try:
+                parsed = json.loads(text)
+            except ValueError as exc:
+                raise ValueError(f'--part-bend-overrides-json 不是合法 JSON 且文件不存在：{text}') from exc
+    return normalize_part_bend_overrides(parsed, selected_labels=selected_labels)
+
+
+def _parse_batch_part_overrides(args, selected, analysis):
+    raw_resizes = getattr(args, 'batch_part_resizes', None)
+    raw_thicknesses = getattr(args, 'batch_part_thicknesses', None)
+    raw_bend_overrides = getattr(args, 'part_bend_overrides_json', None)
+    part_resizes_by_label: dict[str, dict] = {}
+    thickness_overrides: dict[str, float] = {}
+    selected_profiles = {job.label: job.profile_index + 1 for job in selected}
+    if raw_resizes:
+        from sheet_part_resize import apply_part_resize, normalize_part_resizes
+        parsed_list = []
+        for text in raw_resizes:
+            obj = json.loads(text)
+            parsed_list.append(obj)
+        norm_list = normalize_part_resizes(parsed_list, selected_profiles=selected_profiles)
+        for spec in norm_list:
+            apply_part_resize(analysis, spec['profile'] - 1, spec)
+            part_resizes_by_label[spec['label']] = spec
+    if raw_thicknesses:
+        for text in raw_thicknesses:
+            obj = json.loads(text)
+            if not isinstance(obj, dict) or not isinstance(obj.get('label'), str):
+                raise ValueError('逐件板厚参数格式无效')
+            label = obj['label'].strip()
+            if label not in selected_profiles:
+                raise ValueError(f'逐件板厚指定零件 {label!r} 不在本次已选清单中')
+            val = obj.get('thickness_mm')
+            if type(val) not in (int, float) or not math.isfinite(float(val)) or float(val) <= 0:
+                raise ValueError(f'{label} 的逐件板厚必须大于 0')
+            if label in thickness_overrides:
+                raise ValueError(f'{label} 存在重复的逐件板厚指定')
+            thickness_overrides[label] = float(val)
+    part_bend_overrides = (
+        _load_part_bend_overrides_json(raw_bend_overrides, selected_labels=selected_profiles)
+        if raw_bend_overrides is not None
+        else {}
+    )
+    return part_resizes_by_label, thickness_overrides, part_bend_overrides
 
 
 def run_sheet_batch(args: argparse.Namespace) -> int:
@@ -430,7 +523,9 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     reviews=cli_batch_reviews(args,analysis)
     jobs = discover_sheet_parts(analysis,line_role_reviews=reviews)
     labels=getattr(args,'batch_labels',None)
-    selected=selected_sheet_jobs(jobs,labels)
+    allow_frames=getattr(args,'batch_include_text_frames',None)
+    selected=selected_sheet_jobs(jobs,labels,allow_text_frame_labels=allow_frames)
+    part_resizes_by_label, thickness_overrides, part_bend_overrides = _parse_batch_part_overrides(args, selected, analysis)
     emit(
         "progress",
         message=f"识别到 {len(jobs)} 块候选轮廓，开始串行导出到 {out_root}…",
@@ -438,7 +533,12 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
 
     allowance=batch_explicit_allowance(args)
     from batch_export import batch_process_plan,require_batch_process_ready
-    process_plan=batch_process_plan(selected,args.thickness,args.radius,args.angle,args.flip,allowance)
+    process_plan=batch_process_plan(
+        selected,args.thickness,args.radius,args.angle,args.flip,allowance,
+        thickness_overrides=thickness_overrides or None,
+        part_resizes=part_resizes_by_label or None,
+        part_bend_overrides=part_bend_overrides or None,
+    )
     if labels is not None:require_batch_process_ready(process_plan)
     table_hashes={row['factory_selection']['table_file_sha256'] for row in process_plan if row.get('factory_selection')}
     if len(table_hashes)>1:raise ValueError('本厂扣除表在工艺预检期间变化，请重新确认')
@@ -446,8 +546,19 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     if getattr(args,'sheet_delivery',False):
         from batch_sheet_delivery import delivery_specs
         args.batch_factory_table_sha256=expected_table
-        delivery_specs(selected,args)
+        delivery_specs(
+            selected,args,
+            thickness_overrides=thickness_overrides or None,
+            part_bend_overrides=part_bend_overrides or None,
+        )
     validate_batch_source(args)
+    extra_export_kwargs = {}
+    if part_resizes_by_label:
+        extra_export_kwargs['part_resizes'] = part_resizes_by_label
+    if thickness_overrides:
+        extra_export_kwargs['thickness_overrides'] = thickness_overrides
+    if part_bend_overrides:
+        extra_export_kwargs['part_bend_overrides'] = part_bend_overrides
     results = export_all_sheet_parts(
         analysis,
         thickness_mm=args.thickness,
@@ -462,6 +573,8 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         jobs=jobs,
         expected_factory_table_sha256=expected_table,
         line_role_reviews=reviews,
+        include_text_frame_labels=allow_frames,
+        **extra_export_kwargs,
     )
 
     ok = sum(1 for item in results if item.ok)
@@ -473,7 +586,7 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
     deliveries=None
     if getattr(args,'sheet_delivery',False):
         from batch_sheet_delivery import export_batch_deliveries
-        deliveries=export_batch_deliveries(results,selected,analysis,args,verify_saved_sheet)
+        deliveries=export_batch_deliveries(results,selected,analysis,args,verify_saved_sheet,**extra_export_kwargs)
     delivery_incomplete=deliveries is not None and any(row['status']!='exported_pending_engineering_review' for row in deliveries)
     # 单件失败不 emit error（否则 execute_job 会把整批判为 failed）；
     # 通过 done 事件的 failed 计数与 status=degraded 表达局部失败。
@@ -482,13 +595,15 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
         kind="sheet_batch",
         requested_k_factor=args.k_factor,
         requested_bend_deduction_mm=getattr(args,'bend_deduction',None),
+        requested_bend_allowance_mm=getattr(args,'bend_allowance',None),
+        part_bend_overrides=part_bend_overrides or None,
         parameter_source="per_part_factory_and_operator_inputs" if table_hashes else "explicit_operator_inputs",
         parameter_defaults_applied=[],
         total=len(results),
         selected_labels=[job.label for job in selected],
         process_plan=process_plan,
         deliveries=deliveries,
-        excluded_labels=[job.label for job in jobs if not job.text_frame and job not in selected],
+        excluded_labels=[job.label for job in jobs if (not job.text_frame or job.label in set(allow_frames or ())) and job not in selected],
         ok=ok,
         failed=len(failed),
         not_run=not_run,
@@ -506,6 +621,7 @@ def run_sheet_batch(args: argparse.Namespace) -> int:
                 "k_factor_readback":item.k_factor_readback,
                 "bend_allowance_verified":item.bend_allowance_verified,
                 "bend_deduction_readback_mm":item.bend_deduction_readback_mm,
+                "bend_allowance_readback_mm":item.bend_allowance_readback_mm,
                 "process_parameters":item.process_parameters,
                 "line_role_review_sha256":item.job.line_role_review_sha256,
                 "native_hole_patterns":item.native_hole_patterns,
@@ -835,6 +951,11 @@ def run_tube(args: argparse.Namespace) -> int:
     return 0 if verification is not None else 3
 
 
+def compute_batch_sta_timeout(part_count: int) -> int:
+    """Compute bounded STA timeout (300s..1800s) for owned SolidWorks CLI batch runs."""
+    return min(1800, max(300, 90 * max(1, int(part_count))))
+
+
 def _preflight_reviewed_sheet(args):
     """Reject invalid reviewed geometry before allocating an owned CAD session.
 
@@ -887,8 +1008,14 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.batch_labels or not args.batch_source_sha256 or not args.batch_out_dir:
                     raise ValueError('批量下料资料需要明确选择、来源SHA和新输出目录')
                 if args.k_factor is not None:raise ValueError('批量下料资料要求本厂BD表，不支持K模式')
+                if getattr(args,'bend_allowance',None) is not None:raise ValueError('批量下料资料要求本厂BD表，不支持BA模式')
+                if getattr(args,'part_bend_overrides_json',None) is not None:
+                    early_ov = _load_part_bend_overrides_json(args.part_bend_overrides_json, selected_labels=args.batch_labels)
+                    if any(v.get('mode') != 'bend_deduction' for v in early_ov.values()):
+                        raise ValueError('批量下料资料要求本厂BD表，不支持K或BA模式')
             else:
                 if not args.out or delivery_directory(args.out).exists():raise ValueError('下料资料目录已存在或模型输出路径未填写')
+                if getattr(args,'bend_allowance',None) is not None:raise ValueError('下料资料入口目前要求本厂固定BD表；BA模式请取消同时导出选项。')
                 delivery_rule(args.thickness,args.radius,args.angle,flat_only=args.flat_only,
                     k_factor=args.k_factor,deduction=args.bend_deduction,reverse=args.flip)
             resize_metadata(args.uniform_scale,args.preserve_circle_holes)
@@ -904,19 +1031,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.flat_only and (args.mode!='sheet' or args.batch):
         emit('error',message='无折弯平板选项仅支持单个钣金轮廓；未执行 CAD。',cad_executed=False)
         return 2
-    if (args.batch_labels is not None or args.batch_source_sha256 is not None or args.batch_factory_table_sha256 is not None or args.batch_line_reviews is not None) and not args.batch:
+    if (args.batch_labels is not None or args.batch_source_sha256 is not None or args.batch_factory_table_sha256 is not None or args.batch_line_reviews is not None or args.batch_part_resizes is not None or args.batch_part_thicknesses is not None or args.part_bend_overrides_json is not None or args.batch_include_text_frames is not None) and not args.batch:
         emit('error',message='零件选择清单仅适用于批量任务',cad_executed=False);return 2
     if args.batch and (args.mode != 'sheet' or args.plan_only or args.analyze_only):
         emit('error', message='--batch 仅用于钣金生成，不能与 --plan-only 或 --analyze-only 同用；未执行 CAD。')
         return 2
     if args.batch_line_reviews is not None and not args.batch_labels:
         emit('error',message='逐件审核需要明确的批量选择清单',cad_executed=False);return 2
+    if (args.batch_part_resizes is not None or args.batch_part_thicknesses is not None or args.part_bend_overrides_json is not None or args.batch_include_text_frames is not None) and not args.batch_labels:
+        emit('error',message='逐件改尺寸、板厚指定、折弯覆写或文字框转零件确认需要明确的批量选择清单',cad_executed=False);return 2
     if args.batch and (args.uniform_scale is not None or args.preserve_circle_holes):
         emit('error',message='整图批量入口暂不支持缩放或保持孔径选项；请使用单件任务，未执行 CAD。',cad_executed=False)
         return 2
     if args.line_role_review and (args.batch or args.mode!='sheet' or args.analyze_only or args.uniform_scale is not None):
         emit('error',message='逐线审核文件当前仅支持未缩放的单件钣金；批量请由清单接口逐件传入审核。',cad_executed=False)
         return 2
+    batch_selected_count: int | None = None
     if args.mode == 'sheet' and not args.plan_only and not args.analyze_only:
         if not validate_sheet_generation_parameters(args):
             return 2
@@ -928,11 +1058,28 @@ def main(argv: list[str] | None = None) -> int:
                 from batch_export import batch_process_plan,require_batch_process_ready
                 from batch_line_reviews import cli_batch_reviews
                 analysis=analyze_cad_file(args.input)
-                selected=selected_sheet_jobs(discover_sheet_parts(analysis,line_role_reviews=cli_batch_reviews(args,analysis)),args.batch_labels)
-                require_batch_process_ready(batch_process_plan(selected,args.thickness,args.radius,args.angle,args.flip,batch_explicit_allowance(args)))
+                selected=selected_sheet_jobs(
+                    discover_sheet_parts(analysis,line_role_reviews=cli_batch_reviews(args,analysis)),
+                    args.batch_labels,
+                    allow_text_frame_labels=args.batch_include_text_frames,
+                )
+                batch_selected_count = len(selected)
+                part_resizes_by_label, thickness_overrides, part_bend_overrides = _parse_batch_part_overrides(args, selected, analysis)
+                require_batch_process_ready(
+                    batch_process_plan(
+                        selected,args.thickness,args.radius,args.angle,args.flip,batch_explicit_allowance(args),
+                        thickness_overrides=thickness_overrides or None,
+                        part_resizes=part_resizes_by_label or None,
+                        part_bend_overrides=part_bend_overrides or None,
+                    )
+                )
                 if args.sheet_delivery:
                     from batch_sheet_delivery import delivery_specs
-                    delivery_specs(selected,args)
+                    delivery_specs(
+                        selected,args,
+                        thickness_overrides=thickness_overrides or None,
+                        part_bend_overrides=part_bend_overrides or None,
+                    )
             if (args.uniform_scale is not None or args.preserve_circle_holes) and Path(args.input).suffix.casefold()=='.dxf':
                 scaled_sheet_analysis(analyze_cad_file(args.input),profile=args.profile,scale=args.uniform_scale,preserve_holes=args.preserve_circle_holes)
             _preflight_reviewed_sheet(args)
@@ -993,7 +1140,12 @@ def main(argv: list[str] | None = None) -> int:
                         ),
                     )
                 return rc
-            return run_on_task_sta(owned_job, timeout=300, task_name="owned-cad-cli")
+            sta_timeout = (
+                compute_batch_sta_timeout(batch_selected_count if batch_selected_count is not None else 10)
+                if (args.mode == "sheet" and args.batch)
+                else 300
+            )
+            return run_on_task_sta(owned_job, timeout=sta_timeout, task_name="owned-cad-cli")
         return runner(args)
     except Exception as error:  # 插件按 error 事件提示用户
         LOGGER.exception("生成失败")

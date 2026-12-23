@@ -40,7 +40,7 @@ class CommittedPackageTests(unittest.TestCase):
     def test_both_outputs_use_commit_despite_later_disk_and_index_changes(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);repo=root/'repo';repo.mkdir()
-            def git(*args):return subprocess.check_output(['git',*args],cwd=repo,stderr=subprocess.STDOUT)
+            def git(*args):return subprocess.check_output(['git',*args],cwd=repo,stdin=subprocess.DEVNULL,stderr=subprocess.STDOUT)
             git('init');git('config','core.autocrlf','false');git('config','user.email','test@example.invalid');git('config','user.name','Synthetic Test')
             (repo/'src').mkdir();source=repo/'src/chat.py';source.write_bytes(b'original = True\n')
             (repo/'src/credentials.py').write_bytes(b'excluded = True\n')

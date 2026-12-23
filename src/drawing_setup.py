@@ -38,8 +38,9 @@ def drawing_defaults(stored=None,context=None,*,output_parent=None):
             result['models']=str(Path(value).resolve())
     parent=output_parent
     if parent is None:
+        from workbench_state import default_output_root
         value=stored.get('output_parent')
-        parent=Path(value) if isinstance(value,str) and value and Path(value).is_dir() else Path.home()/'Desktop'/'text'/'出图测试'
+        parent=Path(value) if isinstance(value,str) and value and Path(value).is_dir() else default_output_root('出图测试')
     result['output']=str(Path(parent)/('drawing-'+uuid.uuid4().hex[:12]))
     return result
 
@@ -226,13 +227,14 @@ def open_batch_drawing_monitor(parent, project_root, output_dir, log_path, *, mo
         request = launch_dir / f'{token}.retry-items.json'
         request.write_text(json.dumps({'items': items, 'retry_of': str(out_dir)}, ensure_ascii=False, indent=2), encoding='utf-8')
         retry_log = launch_dir / f'{token}.retry.batch.log'
-        command = [sys.executable, '-X', 'utf8', str(root / 'work/project.py'), 'batch-drawings',
+        from runtime_env_selector import resolve_cli_python, subprocess_hidden_kwargs
+        command = [resolve_cli_python(sys.executable), '-X', 'utf8', str(root / 'work/project.py'), 'batch-drawings',
                    '--manifest', str(request), '--models-root', str(models_root),
                    '--out', str(retry_out), '--sw-exe', str(sw_exe)]
         if drawing_preset:
             command.extend(['--drawing-preset', str(drawing_preset)])
         with retry_log.open('x', encoding='utf-8') as stream:
-            proc = subprocess.Popen(command, cwd=root, stdout=stream, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen(command, cwd=root, stdout=stream, stderr=subprocess.STDOUT, **subprocess_hidden_kwargs())
         if on_message:
             on_message('已启动选中条目补跑', f'本次补跑 {len(items)} 件，输出目录：{retry_out}')
         open_batch_drawing_monitor(parent, root, retry_out, retry_log, models_root=models_root,
@@ -481,8 +483,9 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
             payload=dict(models=str(models),assembly=str(assembly),output=str(output),sw_exe=values['sw_exe'],templates=templates,bom_template=bom,explicit_partial_model_test=True,cases=[case])
             if details is not None:payload.update(drawing_details=details,correlate_model_dimensions_pdf=True)
             request.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
+            from runtime_env_selector import resolve_cli_python, subprocess_hidden_kwargs
             with (folder/(token+'.log')).open('x',encoding='utf-8') as stream:
-                subprocess.Popen([sys.executable,'-X','utf8',str(root/'drawing_trial_app.py'),'--request',str(request)],cwd=root,stdout=stream,stderr=subprocess.STDOUT)
+                subprocess.Popen([resolve_cli_python(sys.executable),'-X','utf8',str(root/'drawing_trial_app.py'),'--request',str(request)],cwd=root,stdout=stream,stderr=subprocess.STDOUT,**subprocess_hidden_kwargs())
             settings=load_settings();settings['drawing']={**values,'output_parent':str(output.parent),'sheet':paper.get(),'scale':ratio.get()}
             save_settings(settings)
             on_message('出图准备完成','请在出图窗口核对总装、比例和测试确认，然后执行。')
@@ -504,7 +507,8 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
                 load_drawing_details(values['details_file'],target_list[0])
             folder=root/'runtime/drawing-launches';folder.mkdir(parents=True,exist_ok=True);token=uuid.uuid4().hex
             log_path=folder/(token+'.batch.log')
-            cmd=[sys.executable,'-X','utf8',str(root/'work/project.py'),'batch-drawings',
+            from runtime_env_selector import resolve_cli_python, subprocess_hidden_kwargs
+            cmd=[resolve_cli_python(sys.executable),'-X','utf8',str(root/'work/project.py'),'batch-drawings',
                  '--models-root',str(models),'--out',str(output),
                  '--sw-exe',values['sw_exe'],'--sheet',paper.get(),'--scale',ratio.get()]
             for target_m in target_list:
@@ -512,7 +516,7 @@ def open_drawing_setup(parent,project_root,on_message,*,context=None):
             if values['preset']:cmd.extend(['--drawing-preset', str(Path(values['preset']).resolve())])
             if values['details_file']:cmd.extend(['--details-file',str(Path(values['details_file']).resolve())])
             with log_path.open('x',encoding='utf-8') as stream:
-                proc=subprocess.Popen(cmd,cwd=root,stdout=stream,stderr=subprocess.STDOUT)
+                proc=subprocess.Popen(cmd,cwd=root,stdout=stream,stderr=subprocess.STDOUT,**subprocess_hidden_kwargs())
             settings=load_settings();settings['drawing']={**values,'output_parent':str(output.parent),'sheet':paper.get(),'scale':ratio.get()}
             save_settings(settings)
             on_message('批量出图已启动',f'已在独立受控会话启动一键出图（共 {len(target_list)} 件，含 PDF 重开核验与 BOM CSV）。\n输出目录：{output}\n运行日志：{log_path}\n已打开实时进度与逐件结果窗口；生成后仍需工程复核。')

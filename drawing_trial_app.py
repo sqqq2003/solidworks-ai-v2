@@ -8,7 +8,13 @@ def run_trial_worker(command,log_path):
     """Always return a terminal outcome, including process/log creation errors."""
     try:
         with Path(log_path).open('x',encoding='utf-8') as stream:
-            process=subprocess.Popen(command,stdout=stream,stderr=subprocess.STDOUT)
+            process=subprocess.Popen(
+                command,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),
+            )
             code=process.wait();stream.flush()
             error=Path(log_path).read_text(encoding='utf-8',errors='replace')[-12000:] if code else None
             return code,error or None

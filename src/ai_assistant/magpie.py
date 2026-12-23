@@ -21,10 +21,15 @@ def read_magpie_config(path=None, *, model=None):
         provider=data['model_providers']['magpie']
         if not isinstance(provider,dict):raise ValueError()
         protocol=provider.get('wire_api','responses')
+        base_url=provider['base_url']
+        if not isinstance(protocol,str) or not isinstance(base_url,str):raise ValueError()
         key=provider.get('experimental_bearer_token',provider.get('api_key',''))
-        if not key and provider.get('env_key'):key=os.environ.get(provider['env_key'],'')
+        if not isinstance(key,str):raise ValueError()
+        if not key and provider.get('env_key'):
+            if not isinstance(provider['env_key'],str):raise ValueError()
+            key=os.environ.get(provider['env_key'],'')
         config=AIConfig(model=model or data.get('model',''),api_key=key,
-                        base_url=provider['base_url'],protocol=protocol,timeout_seconds=45,
+                        base_url=base_url,protocol=protocol,timeout_seconds=45,
                         max_output_tokens=1024,enable_tools=True)
         config.validate()
         if not config.is_local():raise AssistantError('Magpie 自动接入只接受本机回环服务。')
@@ -46,9 +51,18 @@ def model_catalog(config, *, opener=None):
             data=json.loads(raw.decode('utf-8'))
         rows=data['data']
         if not isinstance(rows,list):raise ValueError()
-        models=[r['id'] for r in rows if isinstance(r,dict) and isinstance(r.get('id'),str) and 0<len(r['id'])<=200]
-        if not models:raise ValueError()
-        return tuple(r for r in rows if isinstance(r,dict) and r.get('id') in models)
+        valid_rows=tuple(r for r in rows if isinstance(r,dict) and isinstance(r.get('id'),str)
+                         and 0<len(r['id'])<=200 and r['id'].strip()
+                         and not any(ord(c)<32 or ord(c)==127 for c in r['id']))
+        if not valid_rows:raise ValueError()
+        return valid_rows
+    except urllib.error.HTTPError as exc:
+        messages={401:'Magpie 认证失败，请检查本机服务令牌。',
+                  403:'Magpie 拒绝访问，请检查模型列表访问权限。',
+                  429:'Magpie 模型列表请求被限流，请稍后重试。'}
+        message=messages.get(exc.code,'Magpie 模型列表服务暂不可用，请检查代理路由后重试。')
+        exc.close()
+        raise AssistantError(message) from None
     except (OSError,ValueError,TypeError,KeyError,urllib.error.URLError):
         raise AssistantError('无法读取 Magpie 模型列表，请检查本机服务、认证和代理路由。') from None
 
@@ -86,6 +100,7 @@ def load_magpie_config(path=None, *, model=None, opener=None):
     free=tuple(dict.fromkeys(row['id'] for row in rows if free_text_model(row)))
     text_models=tuple(dict.fromkeys(row['id'] for row in rows if text_chat_model(row)))
     if model and model not in models:raise AssistantError('指定模型不在 Magpie 当前可用列表中。')
+    if model and model not in text_models:raise AssistantError('指定模型不支持当前文字对话，请选择文字输出模型。')
     if not model and not free and not text_models:raise AssistantError('Magpie 当前没有可用于文字对话的模型。')
     selected=(model if model else (free[0] if free else (config.model if config.model in text_models else next((m for m in ('auto/glm-5.3-flash','auto/glm-5.2') if m in text_models),text_models[0]))))
     _SELECTION_NOTES[(config.normalized_base(),selected)]=('当前模型由 Magpie 标价为零，实际额度以渠道为准。' if selected in free else '当前模型未确认免费，费用与额度请在 Magpie 核对。')

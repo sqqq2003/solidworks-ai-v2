@@ -40,14 +40,14 @@ if args.child:
 
 folder = ROOT / 'results' / 'codex' / ('lock-probe-' + str(time.time_ns()))
 folder.mkdir(parents=True)
-first = subprocess.Popen([sys.executable, __file__, '--child', 'first', '--folder', str(folder)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+first = subprocess.Popen([sys.executable, __file__, '--child', 'first', '--folder', str(folder)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 try:
     deadline = time.monotonic() + 5
     while not (folder / 'first.entered').exists() and time.monotonic() < deadline:
         time.sleep(0.02)
     if not (folder / 'first.entered').exists():
         raise RuntimeError('First pure job failed to acquire its lock')
-    second = subprocess.run([sys.executable, __file__, '--child', 'second', '--folder', str(folder)], capture_output=True, text=True, timeout=4)
+    second = subprocess.run([sys.executable, __file__, '--child', 'second', '--folder', str(folder)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4)
     overlap = (folder / 'second.entered').exists()
 finally:
     (folder / 'release').write_text('done', encoding='utf-8')

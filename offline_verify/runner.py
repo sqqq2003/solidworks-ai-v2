@@ -167,6 +167,7 @@ def run_suite(root, suite, timeout=DEFAULT_TIMEOUT_SECONDS):
         proc = subprocess.run(
             cmd,
             cwd=cwd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,

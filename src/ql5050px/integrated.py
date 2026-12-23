@@ -55,7 +55,7 @@ def run_integrated(request, output_dir=None):
         from .drawing_bom import export_bom_csv
         export_bom_csv(machine['drawing_plan']['bom'],root/'bom.csv')
         try:
-            revision = subprocess.check_output(['git','rev-parse','HEAD'],cwd=Path(__file__).resolve().parents[2],text=True).strip()
+            revision = subprocess.check_output(['git','rev-parse','HEAD'],cwd=Path(__file__).resolve().parents[2],stdin=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True).strip()
         except (OSError,subprocess.CalledProcessError):
             revision = 'unknown; use source archive manifest'
         manifest = {'source_revision':revision,'native_acceptance':'unverified',

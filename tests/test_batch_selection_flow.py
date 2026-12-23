@@ -22,6 +22,71 @@ def fixture(path):
 
 
 class BatchSelectionFlowTests(unittest.TestCase):
+    def test_retry_binds_original_drawing_and_excludes_pending_or_disconnected_parts(self):
+        from copy import deepcopy
+        from batch_export import summarize_sheet_batch_accounting
+        from desktop_jobs import confirm_sheet_batch, read_sheet_batch, retryable_sheet_labels, confirm_sheet_retry
+        from project_workbench import execute_job, run_batch
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / '原始图.dxf'
+            fixture(source)
+            exe = root / 'SLDWORKS.exe'
+            exe.touch()
+            prepared = read_sheet_batch(source, None)
+            parts = [p for p in prepared[2] if not p.text_frame]
+            labels = [p.label for p in parts]
+            first, second = parts
+            out = root / '原批次'
+            job, _ = confirm_sheet_batch(source, prepared, labels, sw_exe=str(exe), output_dir=out,
+                                         thickness=3, radius=1, angle=90, delivery=False)
+            model = out / '已完成.SLDPRT'
+            success = SheetPartResult(first, True, path=model)
+            failure = SheetPartResult(second, False, retryable=True, error='synthetic model failure')
+            done = dict(event='done', kind='sheet_batch', status='degraded', selected_labels=labels,
+                        ok=1, failed=1, not_run=[], output_dir=str(out), parts=[
+                            dict(label=first.label, profile=first.profile_index+1, status='passed', path=str(model)),
+                            dict(label=second.label, profile=second.profile_index+1, status='failed')])
+
+            def runner(*args, **kwargs):
+                out.mkdir()
+                model.write_bytes(b'synthetic completed fixture')
+                done['accounting'] = summarize_sheet_batch_accounting(parts, [success, failure])
+                return CompletedProcess([], 3, json.dumps(done), '')
+
+            with patch('project_workbench.uses_native_session', return_value=False):
+                row = execute_job(job, runner=runner)
+            self.assertEqual(row['sheet_batch_digest'], job['confirmation_digest'])
+            self.assertEqual(retryable_sheet_labels(job, row), [second.label])
+            retry = confirm_sheet_retry(job, row, [second.label], root/'新目录')
+            self.assertEqual(retry['selected_profiles'], {second.label: second.profile_index+1})
+            self.assertEqual(retry['source_sha256'], job['source_sha256'])
+            self.assertEqual(retry['thickness'], 3)
+            self.assertNotEqual(retry['confirmation_digest'], job['confirmation_digest'])
+            with self.assertRaises(ValueError):
+                confirm_sheet_retry(job, row, labels, root/'新目录')
+            self.assertEqual(retryable_sheet_labels(retry, row), [])
+            self.assertEqual(retryable_sheet_labels(job, dict(row, status='timed_out')), [])
+            for altered in (replace(failure, session_disconnected=True), replace(failure, outcome_category='pending_confirmation')):
+                edited = deepcopy(row)
+                edited['events'][0]['accounting'] = summarize_sheet_batch_accounting(parts, [success, altered])
+                self.assertEqual(retryable_sheet_labels(job, edited), [])
+            forged = deepcopy(row)
+            forged['events'][0]['parts'][1]['profile'] = first.profile_index+1
+            self.assertEqual(retryable_sheet_labels(job, forged), [])
+
+            disconnected = dict(done, accounting=summarize_sheet_batch_accounting(parts, [success, replace(failure, session_disconnected=True)]))
+            with patch('project_workbench.build_command', return_value=[]), patch('project_workbench.uses_native_session', return_value=False):
+                def offline_execute(j):
+                    return execute_job(j, runner=lambda *a, **kw: CompletedProcess([], 3, json.dumps(disconnected), ''))
+                results = run_batch([job, retry], execute=offline_execute)['results']
+            self.assertTrue(results[0]['native_session_disconnected'])
+            self.assertEqual(results[1]['status'], 'not_run')
+            source.write_bytes(source.read_bytes() + b'\n')
+            with self.assertRaisesRegex(ValueError, '原图已变化'):
+                confirm_sheet_retry(job, row, [second.label], root/'新目录')
+
     @unittest.skipUnless(os.name == 'nt', 'workbench runs native batch on Windows')
     def test_model_only_batch_result_exposes_actual_output(self):
         from project_workbench import execute_job

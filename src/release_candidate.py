@@ -30,7 +30,7 @@ CHECKS = [
 
 
 def git(root, *args):
-    return subprocess.check_output(['git', '-C', str(root), *args], stderr=subprocess.PIPE).decode().strip()
+    return subprocess.check_output(['git', '-C', str(root), *args], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE).decode().strip()
 
 
 def build_candidate(root, destination, *, expected_revision=None, source_index=None):

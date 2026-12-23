@@ -33,7 +33,7 @@ simulation_database = output / ('simulation-control-' + str(os.getpid()) + '.sql
 with patch('cad_receipts.default_database', return_value=simulation_database):
     with (output / 'latest.log').open('w', encoding='utf-8') as log:
         result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
-probe = subprocess.run([sys.executable, 'work/probe_writer_lock.py'], capture_output=True, text=True, timeout=35)
+probe = subprocess.run([sys.executable, 'work/probe_writer_lock.py'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=35)
 pending = {}
 for path in (ROOT / 'tests/pending_features').glob('test_*.py'):
     pending[path.name] = sum(isinstance(node, ast.FunctionDef) and node.name.startswith('test_') for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))))

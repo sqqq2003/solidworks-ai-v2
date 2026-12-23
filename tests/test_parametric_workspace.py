@@ -55,7 +55,7 @@ class ParametricDesktopTests(unittest.TestCase):
         from desktop_ui import Workbench
         root=tk.Tk();view=Workbench(root);root.geometry('1080x740');root.update();self.addCleanup(view.close)
         sidebar=view.nav_buttons['parametric'].master
-        for label in ['设置','运行记录']:
+        for label in ['⚙ 设置','📄 记录']:
             button=next(w for w in sidebar.winfo_children() if isinstance(w,tk.Button) and w.cget('text')==label)
             self.assertTrue(button.winfo_ismapped(),label+' must remain visible')
         view.nav_buttons['parametric'].invoke();root.update()

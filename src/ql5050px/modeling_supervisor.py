@@ -13,9 +13,9 @@ def _supervise_locked(jobs,root,*,resume=False,timeout=900,stop_requested=lambda
     code={p.relative_to(engine).as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in version_files if p.is_file()}
     signature=hashlib.sha256(json.dumps({'jobs':jobs,'code':code},sort_keys=True,allow_nan=False).encode()).hexdigest()
     spec=root/'batch.sha256'
-    if spec.exists() and spec.read_text()!=signature:raise ValueError('resume input changed')
-    spec.write_text(signature)
-    (root/'source-manifest.json').write_text(json.dumps({'code_sha256':code,'request_and_code_signature':signature,'native_acceptance':'pending_windows_validation'},indent=2))
+    if spec.exists() and spec.read_text(encoding='utf-8-sig')!=signature:raise ValueError('resume input changed')
+    spec.write_text(signature,encoding='utf-8')
+    (root/'source-manifest.json').write_text(json.dumps({'code_sha256':code,'request_and_code_signature':signature,'native_acceptance':'pending_windows_validation'},indent=2),encoding='utf-8')
     results=[];ids=set()
     for job in jobs:
         name=job['id']
@@ -29,7 +29,7 @@ def _supervise_locked(jobs,root,*,resume=False,timeout=900,stop_requested=lambda
         if attempts:
             latest=attempts[-1]/'supervisor.json'
             if not latest.exists():raise RuntimeError('incomplete worker attempt; inspect PID/logs before retry')
-            old=json.loads(latest.read_text())
+            old=json.loads(latest.read_text(encoding='utf-8-sig'))
             if old.get('worker_may_be_running'):raise RuntimeError('unresolved worker blocks further native work')
             if (old.get('exit_class')=='native_access_violation' or old.get('cleanup') in {'failed','needs_review','unknown',None}) and not old.get('recovery_approved'):
                 raise RuntimeError('crashed worker requires explicit recover-parts review before retry')
@@ -46,19 +46,20 @@ def _supervise_locked(jobs,root,*,resume=False,timeout=900,stop_requested=lambda
         attempt=folder/f'attempt-{len(attempts)+1:06d}';attempt.mkdir()
         request=attempt/'request.json';request.write_text(json.dumps(job),encoding='utf-8')
         output=attempt/'model'
-        command=[sys.executable,'-X','utf8','-m','ql5050px.modeling_worker',str(request),str(output)]
-        with (attempt/'stdout.log').open('x') as out,(attempt/'stderr.log').open('x') as err:
+        from runtime_env_selector import resolve_cli_python,subprocess_hidden_kwargs
+        command=[resolve_cli_python(sys.executable),'-X','utf8','-m','ql5050px.modeling_worker',str(request),str(output)]
+        with (attempt/'stdout.log').open('x',encoding='utf-8') as out,(attempt/'stderr.log').open('x',encoding='utf-8') as err:
             env=dict(os.environ)
             source=str(Path(__file__).resolve().parents[1])
             env['PYTHONPATH']=source+os.pathsep+env.get('PYTHONPATH','')
-            process=subprocess.Popen(command,stdout=out,stderr=err,shell=False,env=env)
-            (attempt/'worker.json').write_text(json.dumps({'pid':process.pid,'command':command,'started':time.time()}))
+            process=subprocess.Popen(command,stdout=out,stderr=err,shell=False,env=env,**subprocess_hidden_kwargs())
+            (attempt/'worker.json').write_text(json.dumps({'pid':process.pid,'command':command,'started':time.time()}),encoding='utf-8')
             try:code=process.wait(timeout=timeout);running=False
             except subprocess.TimeoutExpired:
                 code=None;running=True
                 threading.Thread(target=process.wait,daemon=True).start()
         checkpoint=output/'checkpoint.json'
-        try:model=json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
+        try:model=json.loads(checkpoint.read_text(encoding='utf-8-sig')) if checkpoint.exists() else {}
         except (OSError,ValueError):model={'modeling':'unknown','cleanup':'unknown','checkpoint_error':'unreadable; inspect stage log'}
         crash = code in (139,-11,-1073741819,3221225477)
         row={'id':job['id'],'returncode':code,'exit_class':'native_access_violation' if crash else ('timeout' if running else ('normal' if code==0 else 'worker_error')),'worker_pid':process.pid,'worker_may_be_running':running,
@@ -75,9 +76,9 @@ def _supervise_locked(jobs,root,*,resume=False,timeout=900,stop_requested=lambda
                 if artifact.is_file() and artifact.suffix.lower() in {'.sldprt','.dxf'}:
                     if artifact.is_symlink() or not artifact.resolve().is_relative_to(root):raise ValueError('external artifact link refused')
                     row['artifacts'][str(artifact.relative_to(root))]=hashlib.sha256(artifact.read_bytes()).hexdigest()
-        (attempt/'supervisor.json').write_text(json.dumps(row,indent=2));results.append(row)
+        (attempt/'supervisor.json').write_text(json.dumps(row,indent=2),encoding='utf-8');results.append(row)
         if crash:
-            (attempt/'CRASH_REVIEW.json').write_text(json.dumps({'pid':process.pid,'checkpoint':str(checkpoint),'native_exit':code,'instruction':'Preserve checkpoint/logs. Inspect SW session; do not infer success or kill unknown processes.'},indent=2))
+            (attempt/'CRASH_REVIEW.json').write_text(json.dumps({'pid':process.pid,'checkpoint':str(checkpoint),'native_exit':code,'instruction':'Preserve checkpoint/logs. Inspect SW session; do not infer success or kill unknown processes.'},indent=2),encoding='utf-8')
         if running or crash or model.get('cleanup') in {'failed','needs_review','unknown',None}:
             results.extend({'id':later['id'],'status':'not_run','reason':'previous worker lifetime requires review'} for later in jobs[index+1:])
             break

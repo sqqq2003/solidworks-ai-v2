@@ -2,7 +2,7 @@
 import sys
 
 
-def enable_file_drop(root, widgets, on_files):
+def enable_file_drop(root, widgets, on_files, *, include_root=True):
     if sys.platform != 'win32':
         return None
     import ctypes as ct
@@ -26,35 +26,49 @@ def enable_file_drop(root, widgets, on_files):
     shell.DragQueryFileW.argtypes = (wt.HANDLE, wt.UINT, wt.LPWSTR, wt.UINT)
     shell.DragQueryFileW.restype = wt.UINT
 
+    _def_subclass_proc = controls.DefSubclassProc
+    _remove_subclass = controls.RemoveWindowSubclass
+    _drag_query = shell.DragQueryFileW
+    _drag_finish = shell.DragFinish
+
     @callback_type
     def receive(hwnd, message, wparam, lparam, identifier, _data):
+        # 99.99% 的 Win32 消息（WM_MOUSEMOVE/WM_NCHITTEST/WM_PAINT 等）极速直通，降低后台线程期 GIL 争抢。
+        if message != 0x0233 and message != 0x0082:
+            return _def_subclass_proc(hwnd, message, wparam, lparam)
         if message == 0x0233:  # WM_DROPFILES
             files = []
             try:
-                for index in range(shell.DragQueryFileW(wparam, 0xffffffff, None, 0)):
-                    size = shell.DragQueryFileW(wparam, index, None, 0)
+                for index in range(_drag_query(wparam, 0xffffffff, None, 0)):
+                    size = _drag_query(wparam, index, None, 0)
                     if size:
                         name = ct.create_unicode_buffer(size + 1)
-                        if shell.DragQueryFileW(wparam, index, name, len(name)):
+                        if _drag_query(wparam, index, name, len(name)):
                             files.append(name.value)
                 if files:
                     root.after_idle(on_files, tuple(files))
             except TclError:
                 pass
             finally:
-                shell.DragFinish(wparam)
+                _drag_finish(wparam)
             return 0
-        if message == 0x0082:  # WM_NCDESTROY
-            controls.RemoveWindowSubclass(hwnd, receive, identifier)
-        return controls.DefSubclassProc(hwnd, message, wparam, lparam)
+        _remove_subclass(hwnd, receive, identifier)
+        return _def_subclass_proc(hwnd, message, wparam, lparam)
 
-    # Register the visible child surfaces as well as the outer Tk window.
-    root.update_idletasks()
+    # Register the visible child surfaces and optionally the outer Tk window.
+    if not all(widget.winfo_id() for widget in widgets):
+        root.update_idletasks()
+    seen_hwnds = getattr(root, '_sw_file_drop_hwnds', None)
+    if seen_hwnds is None:
+        seen_hwnds = set()
+        root._sw_file_drop_hwnds = seen_hwnds
     handles = {widget.winfo_id() for widget in widgets}
-    handles.add(int(root.tk.call('wm', 'frame', root._w), 0))
+    if include_root:
+        handles.add(int(root.tk.call('wm', 'frame', root._w), 0))
     registered = False
     for hwnd in handles:
-        if hwnd and controls.SetWindowSubclass(hwnd, receive, 1, 0):
+        if hwnd and hwnd not in seen_hwnds and controls.SetWindowSubclass(hwnd, receive, 1, 0):
             shell.DragAcceptFiles(hwnd, True)
+            seen_hwnds.add(hwnd)
             registered = True
     return receive if registered else None

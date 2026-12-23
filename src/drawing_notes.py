@@ -25,6 +25,10 @@ _MATERIAL_THICKNESS = re.compile(
 )
 # 「t=2.5」「T2.5」「t 1.2」「δ=2.0」「δ4」
 _THICKNESS_LETTER = re.compile(r"(?<![A-Za-z])[tTδΔ]\s*[:：=]?\s*(\d+(?:\.\d+)?)(?![\d.])")
+# 带显式分隔符或毫米单位的字母板厚（如「t=8mm」「T=3」「t2.5mm」「δ=2.0」），不论字号均明确为板厚。
+_THICKNESS_EXPLICIT_LETTER = re.compile(
+    r"(?<![A-Za-z])[tTδΔ]\s*(?:[:：=]\s*(\d+(?:\.\d+)?)\s*(?:mm|MM|毫米)?|(\d+(?:\.\d+)?)\s*(?:mm|MM|毫米))(?![\d.])"
+)
 # 滚筒专用：臂厚 / 壁厚（筒身壁厚，不是钣金板厚，分开记）
 _WALL_THICKNESS = re.compile(r"(?:臂厚|壁厚)\s*[:：=]?\s*(\d+(?:\.\d+)?)")
 
@@ -167,9 +171,10 @@ def hints_from_texts(texts: list[str]) -> DrawingHints:
 _BARE_THICKNESS = re.compile(
     r"^\s*(?:[tTδΔ]\s*[:：=]?\s*)?(\d+(?:\.\d+)?)\s*(?:mm|MM|毫米)?\s*$"
 )
-# 「J1 X 2件」「J1×2件」「×2件」「数量: 3件」「共2件」
+# 「J1 X 2件」「J1×2件」「×2件」「数量: 3件」「共2件」「QTY=2」「QTY: 3」
 _QUANTITY = re.compile(
-    r"(?:(?:(?P<tag>[A-Za-z]+\s*\d+)\s*)?[xX×*]\s*(?P<qty>\d+)\s*件|(?:数量|件数|共)\s*[:：=]?\s*(?P<qty_kw>\d+)\s*件)"
+    r"(?:(?:(?P<tag>[A-Za-z]+\s*\d+)\s*)?[xX×*]\s*(?P<qty>\d+)\s*件|(?:数量|件数|共)\s*[:：=]?\s*(?P<qty_kw>\d+)\s*件|\bQTY\s*[:：=]?\s*(?P<qty_en>\d+)\b)",
+    re.IGNORECASE,
 )
 
 
@@ -184,21 +189,30 @@ class PartAnnotation:
 
 
 def parse_thickness_value(text: str, *, allow_bare: bool) -> tuple[float, str] | None:
-    """从一段文字里读板厚。大字才允许裸数字 /「2mm」；「板厚」关键词不论字号。"""
+    """从一段文字里读板厚。大字才允许裸数字 /「2mm」；「板厚」/「t=8mm」/材质+板厚不论字号。"""
 
     cleaned = _strip_formatting(decode_solidworks_text(text)).strip()
     if not cleaned:
         return None
     match = _THICKNESS_KEYWORD.search(cleaned)
-    if match is None and allow_bare:
-        match = _THICKNESS_LETTER.search(cleaned) or _BARE_THICKNESS.search(cleaned)
-    if match is None:
+    raw_num: str | None = match.group(1) if match is not None else None
+    if raw_num is None:
+        exp_match = _THICKNESS_EXPLICIT_LETTER.search(cleaned)
+        if exp_match is not None:
+            raw_num = exp_match.group(1) or exp_match.group(2)
+    if raw_num is None and allow_bare:
+        bare_match = _THICKNESS_LETTER.search(cleaned) or _BARE_THICKNESS.search(cleaned)
+        if bare_match is not None:
+            raw_num = bare_match.group(1)
+    if raw_num is None:
         # 「碳钢板2.0mm」这种材质+数字写法，不论字号都明确是板厚。
-        match = _MATERIAL_THICKNESS.search(cleaned)
-    if match is None:
+        mat_match = _MATERIAL_THICKNESS.search(cleaned)
+        if mat_match is not None:
+            raw_num = mat_match.group(1)
+    if raw_num is None:
         return None
     try:
-        value = float(match.group(1))
+        value = float(raw_num)
     except ValueError:
         return None
     if not 0.3 <= value <= 12.0:
@@ -213,7 +227,7 @@ def parse_quantity_value(text: str) -> tuple[int, str] | None:
     match = _QUANTITY.search(cleaned)
     if match is None:
         return None
-    quantity = int(match.group("qty") or match.group("qty_kw"))
+    quantity = int(match.group("qty") or match.group("qty_kw") or match.group("qty_en"))
     if quantity <= 0:
         return None
     return quantity, cleaned
@@ -399,14 +413,12 @@ def annotate_sheet_parts(
             parsed = parse_thickness_value(raw, allow_bare=False)
         if parsed is None:
             continue
-        # 裸数字必须是大字；关键词/材质名写法已经足够明确。
-        keyword = _THICKNESS_KEYWORD.search(
-            _strip_formatting(decode_solidworks_text(raw))
-        )
-        material = _MATERIAL_THICKNESS.search(
-            _strip_formatting(decode_solidworks_text(raw))
-        )
-        if keyword is None and material is None and not _is_large_text(height, heights):
+        # 裸数字必须是大字；关键词/显式 t= / 材质名写法已经足够明确。
+        cleaned_raw = _strip_formatting(decode_solidworks_text(raw))
+        keyword = _THICKNESS_KEYWORD.search(cleaned_raw)
+        explicit_letter = _THICKNESS_EXPLICIT_LETTER.search(cleaned_raw)
+        material = _MATERIAL_THICKNESS.search(cleaned_raw)
+        if keyword is None and explicit_letter is None and material is None and not _is_large_text(height, heights):
             continue
         value, source = parsed
         labels.append(
@@ -445,20 +457,124 @@ def annotate_sheet_parts(
                 return position
         return None
 
-    # 第一轮：切了列就按列整列共用；没切列就按行取头顶最近的大字。
-    claimed: set[int] = set()
+    # 非多列模式下，先识别“落在轮廓包围盒（含凹槽）内的自有标题板厚”（如 P01 凹槽中的 PART 1 t=4mm、P03 框内的 PART 8 t=1.5mm）：
+    # 防止下方零件误把上方零件凹槽里的标注当成自己头顶的分区大字。
+    inside_claimed: set[int] = set()
+    if not columns:
+        inside_candidates: dict[int, list[tuple[tuple[int, float], int, float, str]]] = {}
+        for position, (x, y, height, value, source) in enumerate(labels):
+            owners: list[tuple[float, int, tuple[float, float, float, float]]] = []
+            for index, bounds in items:
+                min_x, min_y, max_x, max_y = bounds
+                if min_x <= x <= max_x and min_y <= y <= max_y:
+                    area = max((max_x - min_x) * (max_y - min_y), 0.0)
+                    owners.append((area, index, bounds))
+            if not owners:
+                continue
+            owners.sort(key=lambda entry: entry[0])
+            _area, owner_idx, ob = owners[0]
+            cx = (ob[0] + ob[2]) / 2.0
+            cy = (ob[1] + ob[3]) / 2.0
+            has_part_or_explicit = (
+                bool(re.search(r"\bPART\b", source, re.IGNORECASE))
+                or bool(_THICKNESS_KEYWORD.search(source))
+                or bool(_THICKNESS_EXPLICIT_LETTER.search(source))
+            )
+            priority = 0 if has_part_or_explicit else 1
+            rank = (priority, math.hypot(x - cx, y - cy))
+            inside_candidates.setdefault(owner_idx, []).append((rank, position, value, source))
+        for owner_idx, entries in inside_candidates.items():
+            entries.sort(key=lambda entry: entry[0])
+            _best_rank, best_pos, best_val, best_src = entries[0]
+            thickness_by_index[owner_idx] = (best_val, best_src)
+            for _r, pos, _v, _s in entries:
+                inside_claimed.add(pos)
+
+    # 非多列模式下，再识别“零件正下方紧邻自有标题”（常见 CAD 下置图注，如 PART 4 ... t=3mm）：
+    # 仅当标注横向落在零件投影内、竖向紧贴零件底边，且明显比下方其他零件顶边更近时才认领，
+    # 同时记录为已认领下置标题，防止下一排零件误把上一排底标当成自己头顶的分区大字。
+    bottom_claimed: set[int] = set()
+    if not columns:
+        best_owner_for_label: dict[int, tuple[tuple[float, float], int, float, str]] = {}
+        for index, bounds in items:
+            if index in thickness_by_index:
+                continue
+            min_x, min_y, max_x, max_y = bounds
+            part_w = max_x - min_x
+            part_h = max_y - min_y
+            center_x = (min_x + max_x) / 2.0
+            pad_x = max(25.0, part_w * 0.15)
+            for position, (x, y, height, value, source) in enumerate(labels):
+                if position in inside_claimed:
+                    continue
+                if not (min_x - pad_x <= x <= max_x + pad_x):
+                    continue
+                gap_below = min_y - y
+                below_limit = max(60.0, part_h * 0.45, height * 6.0)
+                if not (0.0 < gap_below <= below_limit):
+                    continue
+                # 若该文字紧挨着其下方某零件的顶边（明显是下一排的顶标），则不作为本件下置标题。
+                closer_to_lower_part = False
+                for other_idx, ob in items:
+                    if other_idx == index:
+                        continue
+                    o_pad = max(25.0, (ob[2] - ob[0]) * 0.15)
+                    if not (ob[0] - o_pad <= x <= ob[2] + o_pad):
+                        continue
+                    if y >= ob[3] - max(height, 2.0):
+                        gap_above_other = max(0.0, y - ob[3])
+                        if gap_above_other <= gap_below * 1.25:
+                            closer_to_lower_part = True
+                            break
+                if closer_to_lower_part:
+                    continue
+                # 若本件正上方已有更近的紧邻标题，则不抢下置标题。
+                has_closer_top = False
+                for other_pos, (ox, oy, oh, _ov, _os) in enumerate(labels):
+                    if other_pos == position or other_pos in inside_claimed:
+                        continue
+                    if not (min_x - pad_x <= ox <= max_x + pad_x):
+                        continue
+                    if oy >= max_y - max(oh, 2.0):
+                        gap_above = max(0.0, oy - max_y)
+                        if gap_above <= gap_below:
+                            has_closer_top = True
+                            break
+                if has_closer_top:
+                    continue
+                rank = (gap_below / max(height, 1.0), abs(x - center_x))
+                prev = best_owner_for_label.get(position)
+                if prev is None or rank < prev[0]:
+                    best_owner_for_label[position] = (rank, index, value, source)
+
+        best_label_for_part: dict[int, tuple[tuple[float, float], int, float, str]] = {}
+        for position, (rank, index, value, source) in best_owner_for_label.items():
+            prev = best_label_for_part.get(index)
+            if prev is None or rank < prev[0]:
+                best_label_for_part[index] = (rank, position, value, source)
+        for index, (_rank, position, value, source) in best_label_for_part.items():
+            thickness_by_index[index] = (value, source)
+            bottom_claimed.add(position)
+
+    # 第一轮：切了列就按列整列共用；没切列就按行取头顶最近的大字（跳过已归属为他件框内或下置标题的字）。
+    claimed: set[int] = set(inside_claimed) | set(bottom_claimed)
     for index, bounds in items:
+        if index in thickness_by_index:
+            continue
         center_x = (bounds[0] + bounds[2]) / 2.0
         top = bounds[3]
         band = band_for(center_x)
         best: tuple[float, str] | None = None
         best_rank: tuple[float, float] | None = None
+        best_position = -1
         for position, (x, y, height, value, source) in enumerate(labels):
             if band is not None:
                 if band_of.get(position) != band:
                     continue
                 rank = (0.0, abs(x - center_x))
             else:
+                if position in claimed:
+                    continue
                 if y + max(height, 0.0) < top - max(2.0, height * 0.25):
                     continue
                 if y - top < -max(height, 2.0):

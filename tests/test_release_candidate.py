@@ -14,7 +14,7 @@ class CandidateTests(unittest.TestCase):
         for name,content in {'app.py':'pass\n','geometry_ir/__init__.py':'','src/mod.py':'pass\n','customer.dwg':'private fixture','.env':'secret fixture'}.items():
             p=self.repo/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(content)
         self.git('add','.');self.git('commit','-qm','fixture')
-    def git(self,*args):return subprocess.check_output(['git','-C',str(self.repo),*args]).decode().strip()
+    def git(self,*args):return subprocess.check_output(['git','-C',str(self.repo),*args],stdin=subprocess.DEVNULL,stderr=subprocess.PIPE).decode().strip()
     def test_pin_and_source_integrity_and_package_dependency_roots(self):
         result=build_candidate(self.repo,self.root/'candidate',expected_revision=self.git('rev-parse','HEAD'))
         self.assertFalse(result['runtime_bundled']);self.assertEqual(result['native_acceptance'],'not_run')

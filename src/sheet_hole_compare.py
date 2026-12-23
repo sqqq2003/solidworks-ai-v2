@@ -130,19 +130,26 @@ def _rectangle_corner_error(corners_a, corners_b):
     return min(max(math.dist(p, q) for p, q in zip(order, corners_b)) for order in orders)
 
 
-def compare_sheet_holes(source, cutting, *, profile, axis_map=None, scale=None, preserve_holes=False, tolerance_mm=.02):
+def compare_sheet_holes(source, cutting, *, profile, axis_map=None, scale=None, preserve_holes=False, part_resize=None, tolerance_mm=.02):
     from cad_analyzer import analyze_cad_file, primitive_bounds
     from profile_selection import outermost_containing_profile_index
     from profile_edit import resize_profile_dimensions
+    from profile_sanitize import densify_closed_profile
     from sheet_cad_delivery import audit_cutting_dxf
     if type(profile) is not int or profile < 1:
         raise ValueError('需要明确的来源外轮廓编号（从1开始）')
     if type(tolerance_mm) not in (float, int) or not math.isfinite(tolerance_mm) or not 0 < tolerance_mm <= .1:
         raise ValueError('对照公差必须大于0且不超过0.1 mm')
+    if part_resize is not None and (scale is not None or preserve_holes):
+        raise ValueError('逐件改尺寸参数与旧版缩放比例不能同时指定')
     if type(preserve_holes) is not bool or (preserve_holes and scale is None):
         raise ValueError('保持孔槽尺寸需要明确缩放比例')
     if scale is not None and (type(scale) not in (float, int) or not math.isfinite(scale) or scale <= 0):
         raise ValueError('缩放倍数须为有限正数')
+    norm_resize = None
+    if part_resize is not None:
+        from sheet_part_resize import normalize_part_resize_spec
+        norm_resize = normalize_part_resize_spec(part_resize, expected_profile=profile)
     if axis_map is not None and axis_map not in AXIS_MAPS:
         raise ValueError('不支持该坐标映射')
     source = Path(source).resolve(strict=True)
@@ -162,7 +169,12 @@ def compare_sheet_holes(source, cutting, *, profile, axis_map=None, scale=None, 
         raise ValueError('请选择来源零件外轮廓')
     bounds = primitive_bounds(analysis.profiles[index])
     w, h = bounds[2] - bounds[0], bounds[3] - bounds[1]
-    if scale is not None:
+    if norm_resize is not None:
+        from sheet_part_resize import apply_part_resize
+        analysis, _ = apply_part_resize(analysis, index, norm_resize)
+        bounds = primitive_bounds(densify_closed_profile(analysis.profiles[index]))
+        w, h = bounds[2] - bounds[0], bounds[3] - bounds[1]
+    elif scale is not None:
         analysis = resize_profile_dimensions(analysis, index, width_mm=w * scale, height_mm=h * scale, preserve_circle_holes=preserve_holes)
         bounds = primitive_bounds(analysis.profiles[index])
         w, h = bounds[2] - bounds[0], bounds[3] - bounds[1]
@@ -171,6 +183,7 @@ def compare_sheet_holes(source, cutting, *, profile, axis_map=None, scale=None, 
         'source': str(source), 'cutting': str(cutting),
         'file_sha256': before, 'profile': profile, 'axis_map': axis_map, 'scale': scale,
         'preserve_holes': preserve_holes, 'tolerance_mm': tolerance_mm,
+        **({'part_resize': norm_resize} if norm_resize is not None else {}),
         'native_frame_verified': False, 'production_approved': False, 'issues': [],
     }
     if axis_map is None:
